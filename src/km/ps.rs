@@ -214,7 +214,13 @@ pub fn make_graphical() -> Status {
     if me().graphical.load(Acquire) == 0 {
         let _one = me().starting.lock();
         if me().graphical.load(Acquire) == 0 {
-            let r = tell(PROCESS, process, 1);
+            // Bit 0 creates the win32k process; bit 1 (Windows-signed, set by
+            // PsConvertToGuiThread) lets win32kbase scan `.imrsiv` so shell
+            // brokers like explorer.exe can create immersive-band windows.
+            let base = me().image.load(Acquire);
+            let image = me().vm.lock().region(base).and_then(|(_, r)| r.held::<crate::nt::section::Image>());
+            let signed = image.is_some_and(|i| i.level() >= wk_signature::level::WINDOWS);
+            let r = tell(PROCESS, process, 1 | u64::from(signed) << 1);
             note!("win32k takes the process: {r:#x}");
             if r >> 30 == 3 {
                 return r;
