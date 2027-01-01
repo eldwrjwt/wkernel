@@ -62,6 +62,6 @@ void start(void) {
   f = CreateFileW(L"C:\\Windows\\System32\\ntdll.dll", 0x80000000, 1, 0, 3, 0, 0); IS(f, -1); IS(GetLastError(), 6801);
   RtlSetCurrentTransaction(0); NtClose(t);
   f = CreateFileW(L"C:\\Windows\\System32\\ntdll.dll", 0x80000000, 1, 0, 3, 0, 0); IS(f == (H)-1, 0);
-  text(bad ? "transactions FAILED\r\n" : "transactions passed\r\n");
+  text(bad ? "transact: FAILED\r\n" : "transact: all passed\r\n");
   ExitProcess(bad);
 }

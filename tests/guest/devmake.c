@@ -107,6 +107,6 @@ void start(void) {
   IS(CM_Locate_DevNodeW(&node, name, 0), 0);
   IS(CM_Get_DevNode_Status(&status, &problem, node, 0), 0); IS(status & 0x408, 0x400); IS(problem, 28);
   SwDeviceClose(h); DevCloseObjectQuery(q);
-  text(bad ? "devices FAILED\r\n" : "devices passed\r\n");
+  text(bad ? "devmake: FAILED\r\n" : "devmake: all passed\r\n");
   ExitProcess(bad);
 }
