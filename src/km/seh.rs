@@ -163,7 +163,9 @@ fn check_stack(f: &Frame, addr: u64) {
 /// Turns a fault in driver code into an exception. False if it is none of theirs.
 pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) -> bool {
     // Our own functions follow the drivers' pointers too.
-    if matches!(sig, libc::SIGSEGV | libc::SIGBUS) && super::mm::fault(addr) {
+    const SEGV_MAPERR: i32 = 1;
+    let absent = sig == libc::SIGSEGV && code == SEGV_MAPERR;
+    if matches!(sig, libc::SIGSEGV | libc::SIGBUS) && super::mm::fault(addr, absent) {
         return true;
     }
     if sig == libc::SIGTRAP && super::debug::trap(f) {

@@ -24,8 +24,8 @@ impl View {
     }
 }
 
-/// Maps a page a driver has touched, if it belongs to a view.
-pub fn fault(addr: u64) -> bool {
+/// Maps a page a driver has touched, if it belongs to a view. `absent`: nothing was there.
+pub fn fault(addr: u64, absent: bool) -> bool {
     if !image::VIEWS.contains(&addr) {
         return false;
     }
@@ -37,10 +37,11 @@ pub fn fault(addr: u64) -> bool {
     };
     let Some(fd) = s.descriptor() else { return false };
     unsafe {
-        // Whether it is there already, and this is another kind of fault.
+        // If it is there already, another thread has touched it at the same time and was faster, or
+        // this is another kind of fault.
         let mut seen = 0u8;
         if libc::mincore((addr & !(PAGE - 1)) as *mut _, 1, &mut seen) == 0 {
-            return false;
+            return absent;
         }
         // All processes have the same copy of an image, which is not for drivers to change.
         let kind = if s.image.is_some() { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
