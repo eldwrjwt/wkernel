@@ -557,7 +557,8 @@ fn create(cx: &mut Cx) -> Result<Status> {
         let b = section::information(&exe.pe).0;
         unsafe { vm::store(image_out, &b) };
     }
-    if info != 0 {
+    // PS_CREATE_INFO as it came, WriteOutputOnExit. Who does not ask does not close the handles.
+    if info != 0 && unsafe { read::<u32>(info + 0x10) } & 1 != 0 {
         let peb = p.peb.load(Acquire);
         let (file, section) = section::open_image(&image, &exe)?;
         // The side-by-side assemblies that the program wants are in its manifest.
