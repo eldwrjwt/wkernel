@@ -38,6 +38,12 @@ pub const PAGE_GUARD: u32 = 0x100;
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
+/// With MEM_RESERVE: as a placeholder, and in the place of one.
+pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+/// With MEM_RELEASE, or when a view goes.
+pub const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 2;
 pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_PRIVATE: u32 = 0x2_0000;
 pub const MEM_MAPPED: u32 = 0x4_0000;
@@ -58,6 +64,16 @@ pub struct Region {
     /// For memory whose writes are watched, whether each page was written to. As long as it was
     /// not, the host lets nobody write there, and the first who does marks it.
     written: Option<Vec<bool>>,
+    placeholder: Placeholder,
+}
+
+/// Programs reserve a place first and put memory or views in parts of it later.
+#[derive(Clone, Copy, PartialEq)]
+enum Placeholder {
+    No,
+    Empty,
+    /// It was one, and can be one again.
+    Filled,
 }
 
 /// A number for each page, kept once for pages that follow one another and have the same.
@@ -272,7 +288,7 @@ impl Vm {
             }
         };
         let pages = Pages::new((size / PAGE) as usize);
-        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None });
+        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None, placeholder: Placeholder::No });
         Ok(base)
     }
     /// Has writes to a new region watched.
@@ -387,6 +403,7 @@ impl Vm {
             file: r.file.clone(),
             holds: r.holds.clone(),
             written: r.written.as_ref().map(|w| w[p].to_vec()),
+            placeholder: r.placeholder,
         };
         if end < all {
             self.regions.insert(addr + size, part(end..all));
@@ -395,6 +412,50 @@ impl Vm {
             self.regions.insert(b, part(0..first));
         }
         Ok(part(first..end))
+    }
+
+    /// Makes a new region a placeholder: it keeps its place until something is put there.
+    pub fn hold_place(&mut self, base: u64) {
+        if let Some(r) = self.regions.get_mut(&base) {
+            r.placeholder = Placeholder::Empty;
+        }
+    }
+    /// Turns a placeholder, all of it, into a reserved region of another kind.
+    pub fn replace(&mut self, base: u64, size: u64, protect: u32, kind: u32) -> Result<()> {
+        host_prot(protect)?;
+        let r = self.regions.get_mut(&base).filter(|r| r.size == size && r.placeholder == Placeholder::Empty);
+        let r = r.ok_or(CONFLICTING_ADDRESSES)?;
+        (r.protect, r.kind, r.placeholder) = (protect, kind, Placeholder::Filled);
+        Ok(())
+    }
+    /// The opposite: what is in a part of a region goes, and a placeholder stays there. Also
+    /// divides placeholders.
+    pub fn empty(&mut self, addr: u64, size: u64) -> Result<(u64, u64)> {
+        let (b, r) = self.find(addr).ok_or(MEMORY_NOT_ALLOCATED)?;
+        let size = if size == 0 { b + r.size - addr } else { size };
+        if r.placeholder == Placeholder::No || addr + size > b + r.size || r.kind != MEM_PRIVATE && (addr, size) != (b, r.size) {
+            return Err(CONFLICTING_ADDRESSES);
+        }
+        if r.placeholder == Placeholder::Filled {
+            self.decommit(addr, size)?;
+        }
+        self.cut(addr, size)?;
+        let pages = Pages::new((size / PAGE) as usize);
+        let placeholder = Placeholder::Empty;
+        self.regions.insert(addr, Region { size, protect: PAGE_NOACCESS, kind: MEM_PRIVATE, pages, file: None, holds: None, written: None, placeholder });
+        Ok((addr, size))
+    }
+    /// Makes one placeholder of those that a range consists of.
+    pub fn join(&mut self, addr: u64, size: u64) -> Result<(u64, u64)> {
+        let parts: Vec<_> = self.regions.range(addr..addr + size).map(|(b, r)| (*b, r.size, r.placeholder)).collect();
+        let end = parts.iter().try_fold(addr, |at, p| (p.0 == at && p.2 == Placeholder::Empty).then_some(at + p.1));
+        if parts.len() < 2 || end != Some(addr + size) {
+            return Err(CONFLICTING_ADDRESSES);
+        }
+        parts[1..].iter().for_each(|p| _ = self.regions.remove(&p.0));
+        let r = self.regions.get_mut(&addr).unwrap();
+        (r.size, r.pages) = (size, Pages::new((size / PAGE) as usize));
+        Ok((addr, size))
     }
 
     /// Puts a mapping of a host file over a reserved region.
@@ -769,6 +830,27 @@ mod tests {
             assert!(p.runs(i..j).flat_map(|(r, v)| r.map(move |k| (k, v))).eq((i..j).map(|k| (k, plain[k]))));
             assert!((0..j - i).all(|k| p.part(i..j).get(k) == plain[i + k]));
         }
+    }
+
+    #[test]
+    fn placeholders_are_divided_filled_and_joined() {
+        let mut vm = Vm::default();
+        let b = vm.reserve(0, 8 * PAGE, PAGE_NOACCESS, MEM_PRIVATE, u64::MAX, 0).unwrap();
+        assert_eq!(vm.empty(b, PAGE), Err(CONFLICTING_ADDRESSES));
+        vm.hold_place(b);
+        vm.empty(b + 2 * PAGE, 3 * PAGE).unwrap();
+        // Only all of one can be filled.
+        assert_eq!(vm.replace(b + 2 * PAGE, 2 * PAGE, PAGE_READWRITE, MEM_PRIVATE), Err(CONFLICTING_ADDRESSES));
+        vm.replace(b + 2 * PAGE, 3 * PAGE, PAGE_READWRITE, MEM_PRIVATE).unwrap();
+        vm.commit(b + 2 * PAGE, 3 * PAGE, PAGE_READWRITE).unwrap();
+        unsafe { write(b + 3 * PAGE, 7u64) };
+        assert_eq!(vm.join(b, 8 * PAGE), Err(CONFLICTING_ADDRESSES));
+        vm.empty(b + 2 * PAGE, 3 * PAGE).unwrap();
+        vm.join(b, 8 * PAGE).unwrap();
+        vm.replace(b, 8 * PAGE, PAGE_READWRITE, MEM_PRIVATE).unwrap();
+        vm.commit(b, 8 * PAGE, PAGE_READWRITE).unwrap();
+        assert_eq!(unsafe { read::<u64>(b + 3 * PAGE) }, 0);
+        vm.release(b, 0).unwrap();
     }
 
     #[test]

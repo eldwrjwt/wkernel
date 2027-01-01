@@ -40,9 +40,12 @@ pub const TABLE: &[(&str, Handler)] = &[
         let (addr, size): (u64, u64) = (cx.at(1)?, cx.at(2)?);
         let start = addr & !(PAGE - 1);
         let len = if size == 0 { 0 } else { align_up(addr + size, PAGE) - start };
-        let kind = cx.d(3) & 0xC000;
+        let how = cx.d(3);
+        let kind = how & 0xC000;
         let (b, s) = in_process(cx.a(0), move |vm| match kind {
             0x4000 => vm.decommit(start, len),
+            0x8000 if how & MEM_COALESCE_PLACEHOLDERS != 0 => vm.join(start, len),
+            0x8000 if how & MEM_PRESERVE_PLACEHOLDER != 0 => vm.empty(start, len),
             0x8000 => vm.release(start, len),
             _ => Err(INVALID_PARAMETER),
         })?;
@@ -177,11 +180,17 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
         return Ok(SUCCESS);
     }
     let (start, len) = in_process(h, move |vm| {
-        let (start, len) = if kind & MEM_RESERVE != 0 || addr == 0 {
+        let (start, len) = if kind & MEM_RESERVE != 0 && kind & MEM_REPLACE_PLACEHOLDER != 0 {
+            vm.replace(addr, align_up(size, PAGE), prot, MEM_PRIVATE)?;
+            (addr, align_up(size, PAGE))
+        } else if kind & MEM_RESERVE != 0 || addr == 0 {
             let b = vm.reserve(addr, size, prot, MEM_PRIVATE, limit, align)?;
             if kind & MEM_WRITE_WATCH != 0 {
                 vm.watch(b);
                 kernel::me().watches.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+                vm.hold_place(b);
             }
             let at = if addr == 0 { b } else { addr & !(GRAIN - 1) };
             (at, align_up(if addr == 0 { size } else { addr + size - at }, PAGE))

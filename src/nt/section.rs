@@ -38,13 +38,13 @@ pub const TABLE: &[(&str, Handler)] = &[
             n @ 1..=63 => u64::MAX >> (n + 32).min(63),
             mask => mask,
         };
-        map(cx.a(1), cx.a(0), cx.a(2), cx.a(5), cx.a(6), cx.d(9), limit)
+        map(cx.a(1), cx.a(0), cx.a(2), cx.a(5), cx.a(6), (cx.d(8), cx.d(9)), limit)
     }),
     ("NtMapViewOfSectionEx", |cx| {
-        map(cx.a(1), cx.a(0), cx.a(2), cx.a(3), cx.a(4), cx.d(6), u64::MAX)
+        map(cx.a(1), cx.a(0), cx.a(2), cx.a(3), cx.a(4), (cx.d(5), cx.d(6)), u64::MAX)
     }),
-    ("NtUnmapViewOfSection", unmap),
-    ("NtUnmapViewOfSectionEx", unmap),
+    ("NtUnmapViewOfSection", |cx| unmap(cx, 0)),
+    ("NtUnmapViewOfSectionEx", |cx| unmap(cx, cx.d(2))),
     ("NtFlushVirtualMemory", |_| Ok(SUCCESS)),
     ("NtQuerySection", |cx| {
         let s = section(cx.a(0))?;
@@ -149,7 +149,7 @@ pub fn make(file: Option<Arc<ob::File>>, max: u64, protect: u32, attributes: u32
     Ok(s)
 }
 
-fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, prot: u32, _limit: u64) -> Result<Status> {
+fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u32, u32), _limit: u64) -> Result<Status> {
     let s = section(h)?;
     let p = super::process::target(process)?;
     let want: u64 = unsafe { vm::read(pbase) };
@@ -161,7 +161,8 @@ fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, prot: u32, _limi
         return Ok(status);
     }
     let off: u64 = if poff == 0 { 0 } else { unsafe { vm::read(poff) } };
-    let off_down = off & !(GRAIN - 1);
+    let fills = kind & MEM_REPLACE_PLACEHOLDER != 0;
+    let off_down = off & !(if fills { PAGE } else { GRAIN } - 1);
     let size: u64 = unsafe { vm::read(psize) };
     if off >= s.size {
         return Err(INVALID_VIEW_SIZE);
@@ -171,7 +172,7 @@ fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, prot: u32, _limi
         return Err(INVALID_VIEW_SIZE);
     }
     let size = align_up(size, PAGE);
-    let base = p.run(move || map_view(&s, want, off_down, size, prot))??;
+    let base = p.run(move || view(&s, want, off_down, size, prot, fills))??;
     note!("{base:#x}+{size:#x} protect {prot:#x}");
     put(pbase, base);
     put(poff, off_down);
@@ -198,12 +199,16 @@ pub fn anonymous(size: u64) -> Result<Section> {
 
 /// Maps a part of a data section into the calling process.
 pub fn map_view(s: &Section, want: u64, offset: u64, size: u64, prot: u32) -> Result<u64> {
+    view(s, want, offset, size, prot, false)
+}
+/// The same, and with `fills` in the place of a placeholder.
+fn view(s: &Section, want: u64, offset: u64, size: u64, prot: u32, fills: bool) -> Result<u64> {
     let size = align_up(size, PAGE);
     let fd = s.descriptor().ok_or(INVALID_PARAMETER)?;
     let mut vm = kernel::vm();
-    let base = vm.reserve(want, size, prot, MEM_MAPPED, u64::MAX, 0)?;
+    let base = if fills { vm.replace(want, size, prot, MEM_MAPPED).map(|()| want) } else { vm.reserve(want, size, prot, MEM_MAPPED, u64::MAX, 0) }?;
     if let Err(e) = vm.map_file(base, size, fd, offset, prot) {
-        let _ = vm.release(base, 0);
+        let _ = if fills { vm.empty(base, size) } else { vm.release(base, 0) };
         return Err(e);
     }
     if let Some(f) = &s.file {
@@ -715,11 +720,12 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
     Ok((file, ob::create(Object::Section(s.into()), None, 0xF_001F).0))
 }
 
-fn unmap(cx: &mut Cx) -> Result<Status> {
+fn unmap(cx: &mut Cx, how: u32) -> Result<Status> {
     let addr = cx.a(1);
     super::memory::in_process(cx.a(0), move |vm| {
         let r = vm.region(addr).filter(|r| r.1.kind != MEM_PRIVATE).map(|r| r.0);
-        vm.release(r.ok_or(NOT_MAPPED_VIEW)?, 0)
+        let base = r.ok_or(NOT_MAPPED_VIEW)?;
+        if how & MEM_PRESERVE_PLACEHOLDER != 0 { vm.empty(base, 0) } else { vm.release(base, 0) }
     })?;
     Ok(SUCCESS)
 }
