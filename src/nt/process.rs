@@ -255,6 +255,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
         31 => b.d(1),
         18 => b.b(0).b(2),
         20 => b.d(tables().count(p.pid)),
+        // The handles, as many as there is room for.
+        58 => tables().values(p.pid).into_iter().take(len as usize / 4).fold(b, Blob::d),
         // I/O counters.
         2 => b.zero(48),
         // Affinity.

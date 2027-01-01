@@ -609,6 +609,11 @@ impl Tables {
         self.table(pid).iter().flatten().count() as u32
     }
 
+    /// The values of a process's handles.
+    pub fn values(&mut self, pid: u32) -> Vec<u32> {
+        self.table(pid).iter().enumerate().filter(|h| h.1.is_some()).map(|h| 4 * (h.0 as u32 + 1)).collect()
+    }
+
     /// Follows symbolic links in a path; the last component only if `last`.
     pub fn follow(&self, path: &str, last: bool) -> String {
         let mut path = path.to_string();
