@@ -14,9 +14,10 @@ A Windows NT kernel written from scratch in Rust, running as an ordinary Linux p
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-<img src="docs/windows11.png" width="820" alt="Notepad, the Registry Editor, cmd and About Windows of Windows 11, drawn by its own window manager on wkernel">
+<img src="docs/windows11.png" width="820" alt="The desktop of Windows 11 with taskbar and two Notepad windows, on wkernel">
 
-<sub>The original, unmodified programs of Windows 11, drawn by its own window manager, on wkernel.</sub>
+<sub>The desktop of Windows 11 after logging on: the original, unmodified Explorer and Notepad, on wkernel.<br>
+From a development build; what it still needs is not all in this repository yet.</sub>
 
 </div>
 
@@ -55,7 +56,7 @@ like NT; to Linux it is a handful of ordinary processes.
 |---|:---:|---|
 | Nano Server x64 | ✅ | starts completely, interactive `cmd.exe` |
 | Server Core x64 | 🟡 | starts to the logon screen |
-| Windows 11 x64 | 🟡 | setup completes, starts to the logon screen |
+| Windows 11 x64 | 🟡 | setup completes, a user is logged on; the desktop comes up in development builds |
 | ARM64 | 🧪 | simple programs on an emulated machine, real hardware untried |
 
 | Feature | |
@@ -66,10 +67,11 @@ like NT; to Linux it is a handful of ordinary processes.
 | Windows, fonts, composition (drawn by the processor) | ✅ |
 | Programs with windows on Windows 11, started without a logon | 🟡 |
 | Keyboard and mouse | 🟡 |
-| Logging on as a user | ❌ |
+| Logging on as a user | 🟡 |
 | Taskbar, Start menu, desktop background | 🚧 |
 | The screen in a window on the host, or for VNC viewers | 🟡 |
-| Graphics hardware | 📋 |
+| Graphics hardware | 🚧 |
+| 32-bit programs | 🚧 |
 | x64 programs on ARM64 | 📋 |
 
 <sub>✅ works · 🟡 works in part · 🧪 barely tried · 🚧 being worked on · 📋 planned · ❌ not yet</sub>
