@@ -1,4 +1,4 @@
-use super::{Blob, Handler, firmware, reply, usage, zone};
+use super::{Blob, Handler, firmware, registry, reply, usage, zone};
 use crate::{
     arch,
     status::*,
@@ -22,6 +22,13 @@ pub const TABLE: &[(&str, Handler)] = &[
             }
             return reply(cx.a(3), cx.d(4), cx.a(5), &cpu_sets(processors()).0)
                 .map_err(|e| if e == INFO_LENGTH_MISMATCH { BUFFER_TOO_SMALL } else { e });
+        }
+        // SystemBuildVersionInformation, of a layer. There is one.
+        if cx.d(0) == 0xDE {
+            if cx.d(2) != 4 || cx.at::<u32>(1)? != 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            return reply(cx.a(3), cx.d(4), cx.a(5), &build().0);
         }
         query(cx.d(0), cx.a(3), cx.d(4), cx.a(5))
     }),
@@ -91,6 +98,39 @@ fn cpu_sets(n: u32) -> Blob {
     })
 }
 
+/// SYSTEM_LOGICAL_PROCESSOR_INFORMATION records: of the same as `topology`, for one group.
+fn logical_processors(n: u32) -> Blob {
+    let all = u64::MAX >> (64 - n);
+    let one = (0..n).fold(Blob::default(), |b, i| {
+        // The core, and its level 2 cache.
+        b.q(1 << i).d(0).d(0).zero(16).q(1 << i).d(2).d(0).b(2).b(8).w(64).d(1 << 20).d(0).zero(4)
+    });
+    // The node and the package.
+    one.q(all).d(1).d(0).zero(16).q(all).d(3).d(0).zero(16)
+}
+
+/// SYSTEM_BUILD_VERSION_INFORMATION, by what setup has noted of the system.
+fn build() -> Blob {
+    const KEY: &str = r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let text = |n| registry::text(KEY, n).unwrap_or_default();
+    version(&text("BuildBranch"), &text("BuildLab"), &text("BuildLabEx"), registry::number(KEY, "UBR").unwrap_or(0))
+}
+
+/// The long form of the laboratory is "build.revision.architecture.branch.time".
+fn version(branch: &str, lab: &str, long: &str, revision: u32) -> Blob {
+    let b = Blob::default().w(0).w(1).d(10).d(0).d(crate::boot::BUILD).d(revision);
+    let (arch, time) = (long.split('.').nth(2).unwrap_or(""), long.rsplit('.').next().unwrap_or(""));
+    // The layer has no name.
+    let texts = [("", 128), (branch, 128), (lab, 128), (long, 128), (time, 26), (arch, 16)];
+    let b = texts.into_iter().fold(b, |mut b, (t, n)| {
+        let end = b.0.len() + n;
+        b.0.extend(t.bytes().take(n - 1));
+        b.0.resize(end, 0);
+        b
+    });
+    b.w(0).d(0)
+}
+
 pub fn memory_pages() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 / PAGE }
 }
@@ -124,6 +164,31 @@ fn entropy() -> Blob {
     }
     b.0.extend(&r[LENGTH..]);
     b
+}
+
+/// SystemSuperfetchInformation: a version, a signature, what is asked, then where and how long
+/// the data of that is.
+fn superfetch(buf: u64, len: u32) -> Result<Status> {
+    const SIGNATURE: [u32; 2] = [45, u32::from_le_bytes(*b"Chuk")];
+    const GPU_TIME: u32 = 28;
+    if len < 0x20 {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let (head, kind) = unsafe { (vm::read::<[u32; 2]>(buf), vm::read::<u32>(buf + 8)) };
+    let (data, n) = unsafe { (vm::read::<u64>(buf + 16), vm::read::<u32>(buf + 24)) };
+    if head != SIGNATURE {
+        return Err(INVALID_PARAMETER);
+    }
+    if kind != GPU_TIME {
+        gap!("superfetch information {kind} length {n:#x}");
+        return Err(INVALID_INFO_CLASS);
+    }
+    if n < 16 {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    // Behind a version and a session: processors draw here, so no time of a GPU is used.
+    unsafe { vm::write(data + 8, 0u64) };
+    Ok(SUCCESS)
 }
 
 fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
@@ -162,15 +227,19 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         }
         // SystemProcessInformation, and with more about each thread.
         5 | 0x39 => usage::list(buf, class == 0x39),
-        // SystemFileCacheInformation: the host's cache takes what memory is free.
-        0x15 => {
+        // SystemFileCacheInformation and its second form: the host's cache takes what memory is free.
+        0x15 | 0x51 => {
             let n = available();
             b.q(n).q(n).d(0).d(0).q(0).q(memory_pages() * PAGE).q(n / PAGE).q(n / PAGE).d(0).d(0)
         }
         0x2C => zone::information(),
         0x66 => zone::dynamic(),
-        // SystemSystemPartitionInformation
-        0x62 => {
+        // SystemTimeAdjustmentInformation: each tick adds as much as it takes, without adjustment.
+        0x1C => b.d(156_250).d(156_250).d(1),
+        // SystemLogicalProcessorInformation
+        0x49 => logical_processors(n),
+        // SystemSystemPartitionInformation, SystemFirmwarePartitionInformation
+        0x62 | 0xC8 => {
             let name = r"\Device\HarddiskVolume1";
             let n = name.len() as u16 * 2;
             b.w(n).w(n + 2).d(0).q(buf + 16).wide(name).w(0)
@@ -183,6 +252,11 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         // no secure kernel.
         0x91 => b.b(0).b(0),
         0xA5 => b.zero(16),
+        0x8F => return Err(SECURE_BOOT_NOT_ENABLED),
+        // SystemCpuQuotaInformation: sessions do not share the processors by quota.
+        0x71 => return Err(QUOTA_NOT_ENABLED),
+        // SystemEnergyEstimationConfigInformation: nobody estimates.
+        0x9E => b.b(0),
         // Features of the kernel that the runtime library keeps for itself: none is changed.
         0xFA if len >= 16 && len.is_multiple_of(8) => b.zero(16),
         // SystemPlatformBinaryInformation: the firmware has no program to run.
@@ -220,12 +294,15 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         // SystemSupportedProcessorArchitectures and its second form: the native machine, for
         // kernel, user mode and processes; then the end of the list.
         0xB5 | 0xE6 => b.d(u32::from(arch::MACHINE) | 0xF << 16).d(0),
-        // SystemVsmProtectionInformation, SystemFlags2Information: nothing of it.
-        0x9D => b.d(0),
+        // SystemManufacturingInformation: not in a factory. SystemVsmProtectionInformation,
+        // SystemFlags2Information: nothing of it.
+        0x9D => b.zero(24),
+        0xA9 => b.d(0),
         0xC3 => b.q(0),
         // SystemFlushInformation
         0xC0 => b.zero(32),
-        // SystemCodeIntegrityInformation: enabled.
+        // SystemCodeIntegrityInformation: enabled. Callers say its length in the structure too.
+        0x67 if len >= 8 && unsafe { vm::read::<u32>(buf) } < 8 => return Err(INFO_LENGTH_MISMATCH),
         0x67 => b.d(8).d(1),
         // SystemCodeIntegrityPolicyInformation: no policy for user mode.
         0xA4 => b.zero(32),
@@ -253,6 +330,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             let rest = (len as usize).clamp(0x138, 0x158) - b.0.len();
             b.zero(rest)
         }
+        0x4F => return superfetch(buf, len),
         c => {
             gap!("NtQuerySystemInformation class {c:#x} length {len:#x}");
             return Err(INVALID_INFO_CLASS);
@@ -273,6 +351,24 @@ mod tests {
         assert_eq!((a[8], a[0x18], a[0x28]), (2, 4, 64));
         assert_ne!(a[0x2C..0x6C], b[0x2C..0x6C]);
         assert_ne!(a[0x418..], b[0x418..]);
+    }
+
+    #[test]
+    fn versions_by_the_laboratory() {
+        let b = super::version("ge_release", "26100.ge_release.240331-1435", "26100.1.amd64fre.ge_release.240331-1435", 1742).0;
+        assert_eq!(b.len(), 0x244);
+        assert_eq!(b[..0x14], [0, 0, 1, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0xF4, 0x65, 0, 0, 0xCE, 6, 0, 0]);
+        assert!(b[0x94..].starts_with(b"ge_release\0") && b[0x194..].starts_with(b"26100.1.amd64fre"));
+        assert!(b[0x214..].starts_with(b"240331-1435\0") && b[0x22E..].starts_with(b"amd64fre\0"));
+    }
+
+    #[test]
+    fn logical_processors() {
+        let b = super::logical_processors(3).0;
+        assert_eq!(b.len(), 32 * 8);
+        // What each record is about, and the processors of the last.
+        assert_eq!([0, 1, 2, 5, 6, 7].map(|i| b[32 * i + 8]), [0, 2, 0, 2, 1, 3]);
+        assert_eq!(b[32 * 7], 7);
     }
 
     #[test]
