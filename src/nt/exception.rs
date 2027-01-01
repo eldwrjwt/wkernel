@@ -9,6 +9,11 @@ use crate::{
 
 const RECORD_SIZE: usize = 0x98;
 
+thread_local! {
+    /// The last exception of the thread: its status, where it was, and for what address.
+    static LAST: std::cell::Cell<(u32, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
 /// Why the kernel cannot access an address. `None` if it can now: it was the page that makes a
 /// stack grow.
 pub fn refusal(addr: u64) -> Option<Status> {
@@ -33,8 +38,14 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
         _ if let Some(t) = trap => match t {
             // Not even handlers run after this one.
             arch::Trap::FailFast(code) => {
-                say!("wkernel: fail fast {code} at {}", boot::symbol(f.pc()));
+                let p = kernel::me();
+                say!("wkernel: fail fast {code} in {:x} {} at {}", p.pid, p.path, boot::symbol(f.pc()));
                 say!("    {}", f.dump());
+                // It is often a handler that gives up, and this is what it was called for.
+                if let (status @ 1.., pc, addr) = LAST.get() {
+                    say!("    last exception {status:#010x} for {addr:#x} at {}", boot::symbol(pc));
+                }
+                boot::callers(f.sp()).take(40).for_each(|a| say!("    from {}", boot::symbol(a)));
                 process::exit(0xC000_0409);
             }
             arch::Trap::Assert => 0xC000_0420,
@@ -73,6 +84,7 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
         say!("    {}", f.dump());
         boot::trace_callers(f.sp());
     }
+    LAST.set((status, f.pc(), info.get(1).copied().unwrap_or(0)));
     let mut rec = [0u8; RECORD_SIZE];
     rec[..4].copy_from_slice(&status.to_le_bytes());
     rec[16..24].copy_from_slice(&f.pc().to_le_bytes());
