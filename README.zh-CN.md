@@ -14,9 +14,10 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-<img src="docs/windows11.png" width="820" alt="Windows 11 的记事本、注册表编辑器、cmd 和「关于 Windows」，由系统自己的窗口管理器在 wkernel 上画出">
+<img src="docs/windows11.png" width="820" alt="Windows 11 的桌面、任务栏和两个记事本窗口，运行在 wkernel 上">
 
-<sub>未经修改的 Windows 11 自带程序，由它自己的窗口管理器绘制，运行在 wkernel 上。</sub>
+<sub>登录后的 Windows 11 桌面：未经修改的原版资源管理器和记事本，运行在 wkernel 上。<br>
+截图来自开发版，所需的改动还没有全部进入本仓库。</sub>
 
 </div>
 
@@ -51,7 +52,7 @@ wkernel 只替换 Windows 的一个部分：内核。上面的一切都是原版
 |---|:---:|---|
 | Nano Server x64 | ✅ | 完整启动，可交互的 `cmd.exe` |
 | Server Core x64 | 🟡 | 启动到登录画面 |
-| Windows 11 x64 | 🟡 | 安装完成，启动到登录画面 |
+| Windows 11 x64 | 🟡 | 安装完成，用户能登录；开发版已能进入桌面 |
 | ARM64 | 🧪 | 在模拟的机器上跑过简单程序，还没上过真机 |
 
 | 功能 | |
@@ -62,10 +63,11 @@ wkernel 只替换 Windows 的一个部分：内核。上面的一切都是原版
 | 窗口、字体、桌面合成（由 CPU 绘制） | ✅ |
 | 在 Windows 11 上不登录、直接启动窗口程序 | 🟡 |
 | 键盘和鼠标 | 🟡 |
-| 用户登录 | ❌ |
+| 用户登录 | 🟡 |
 | 任务栏、开始菜单、桌面背景 | 🚧 |
 | 宿主上的实时窗口，或用 VNC 查看 | 🟡 |
-| 显卡加速 | 📋 |
+| 显卡加速 | 🚧 |
+| 32 位程序 | 🚧 |
 | 在 ARM64 上运行 x64 程序 | 📋 |
 
 <sub>✅ 可用 · 🟡 部分可用 · 🧪 初步尝试 · 🚧 正在做 · 📋 计划中 · ❌ 还不行</sub>
