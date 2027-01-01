@@ -40,6 +40,7 @@ pub use sync::deadline;
 pub mod sysinfo;
 pub mod thread;
 pub mod token;
+pub mod zone;
 
 use crate::{arch, arch::Frame, guard::boundary, kernel, log, ob, pe::Pe, status::*, vm};
 use std::{collections::HashMap, sync::OnceLock};

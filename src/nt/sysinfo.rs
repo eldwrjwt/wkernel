@@ -1,8 +1,8 @@
-use super::{Blob, Handler, firmware, registry, reply, usage};
+use super::{Blob, Handler, firmware, reply, usage, zone};
 use crate::{
     arch,
     status::*,
-    vm::{GRAIN, GUEST_END, PAGE},
+    vm::{self, GRAIN, GUEST_END, PAGE},
 };
 
 pub const TABLE: &[(&str, Handler)] = &[
@@ -34,6 +34,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             return crate::km::load(cx.a(1));
         }
         match cx.d(0) {
+            0x2C | 0x66 => return zone::set(cx.a(1), cx.d(2)),
             // State of crash dumps, how long time slices are, who decides on thread priorities,
             // the port for errors: nothing here has use for them.
             0x22 | 0x27 | 0x52 | 0x59 => note!("system information class {:#x} is not needed", cx.d(0)),
@@ -105,36 +106,6 @@ fn available() -> u64 {
     line.and_then(|l| l.trim().trim_end_matches(" kB").parse::<u64>().ok()).unwrap_or(1 << 20) << 10
 }
 
-const TIME_ZONE: &str = r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
-
-/// RTL_DYNAMIC_TIME_ZONE_INFORMATION: with the name of the key that has the zone's rules.
-fn dynamic_time_zone() -> Blob {
-    let mut b = time_zone();
-    let end = b.0.len() + 256;
-    b = b.wide(&registry::text(TIME_ZONE, "TimeZoneKeyName").unwrap_or_default());
-    b.0.resize(end, 0);
-    b.d(registry::number(TIME_ZONE, "DynamicDaylightTimeDisabled").unwrap_or(0))
-}
-
-/// RTL_TIME_ZONE_INFORMATION, as it is configured.
-fn time_zone() -> Blob {
-    const KEY: &str = TIME_ZONE;
-    let number = |n| registry::number(KEY, n).unwrap_or(0);
-    let mut b = Blob::default().d(number("Bias"));
-    for (name, start, bias) in
-        [("StandardName", "StandardStart", "StandardBias"), ("DaylightName", "DaylightStart", "DaylightBias")]
-    {
-        let end = b.0.len() + 64;
-        b = b.wide(&registry::text(KEY, name).unwrap_or_default());
-        b.0.resize(end, 0);
-        let mut start = registry::bytes(KEY, start).unwrap_or_default();
-        start.resize(16, 0);
-        b.0.extend(start);
-        b = b.d(number(bias));
-    }
-    b
-}
-
 /// BOOT_ENTROPY_NT_RESULT: what each of ten sources gave at the start, and a seed for the kernel's
 /// cryptography. There is one source, the host's generator.
 fn entropy() -> Blob {
@@ -179,7 +150,9 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         // SystemTimeOfDayInformation
         3 => {
             let now = crate::fs::nt_time(std::time::SystemTime::now());
-            b.q(now).q(now).q(0).d(0).d(0).q(0).q(0)
+            let shared = crate::boot::SHARED_DATA;
+            let (bias, id) = unsafe { (vm::read::<u64>(shared + 0x20), vm::read::<u32>(shared + 0x240)) };
+            b.q(now - crate::kernel::uptime()).q(now).q(bias).d(id).d(0).q(0).q(0)
         }
         // SystemProcessInformation, and with more about each thread.
         5 | 0x39 => usage::list(buf, class == 0x39),
@@ -188,8 +161,8 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             let n = available();
             b.q(n).q(n).d(0).d(0).q(0).q(memory_pages() * PAGE).q(n / PAGE).q(n / PAGE).d(0).d(0)
         }
-        0x2C => time_zone(),
-        0x66 => dynamic_time_zone(),
+        0x2C => zone::information(),
+        0x66 => zone::dynamic(),
         // SystemSystemPartitionInformation
         0x62 => {
             let name = r"\Device\HarddiskVolume1";

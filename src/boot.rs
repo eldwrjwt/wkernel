@@ -18,7 +18,10 @@ use std::{
     convert::Infallible,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, atomic::Ordering::*},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU32, Ordering::*},
+    },
 };
 
 pub const SHARED_DATA: u64 = 0x7FFE_0000;
@@ -196,21 +199,54 @@ fn shared_data() -> Result<()> {
     Ok(())
 }
 
+/// Writes a KSYSTEM_TIME, of which readers compare both high parts.
+///
+/// # Safety
+/// `at` is in the kernel's mapping of the shared page.
+unsafe fn put_time(at: u64, v: u64) {
+    let (lo, hi) = (v as u32, (v >> 32) as u32);
+    unsafe {
+        ((at + 8) as *mut u32).write_volatile(hi);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        (at as *mut u32).write_volatile(lo);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        ((at + 4) as *mut u32).write_volatile(hi);
+    }
+}
+
+/// When the clocks change next, in the shared page.
+const ZONE_UNTIL: u64 = 0x3D0;
+
+/// Writes what holds of the time zone at a time, and until when.
+pub fn set_zone(now: u64) {
+    let Some(&(_, page)) = kernel().shared.get() else { return };
+    let z = nt::zone::at(now);
+    // TimeZoneBiasStamp: readers wait while it is odd, and read again if it has changed.
+    let stamp = unsafe { &*((page + 0x25C) as *const AtomicU32) };
+    while stamp.try_update(Acquire, Relaxed, |n| (n & 1 == 0).then(|| n.wrapping_add(1))).is_err() {
+        std::hint::spin_loop();
+    }
+    std::sync::atomic::fence(Release);
+    unsafe {
+        put_time(page + 0x20, z.bias as u64);
+        vm::write(page + 0x240, z.id);
+        vm::write(page + 0x3C8, z.from);
+        vm::write(page + ZONE_UNTIL, z.until);
+    }
+    stamp.fetch_add(1, Release);
+}
+
 /// Brings the clocks in the shared page up to date.
 pub fn tick() {
     let Some(&(_, page)) = kernel().shared.get() else { return };
-    let up = uptime();
-    let put = |at: u64, v: u64| unsafe {
-        // Readers compare both high parts.
-        let (lo, hi) = (v as u32, (v >> 32) as u32);
-        ((page + at + 8) as *mut u32).write_volatile(hi);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        ((page + at) as *mut u32).write_volatile(lo);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        ((page + at + 4) as *mut u32).write_volatile(hi);
-    };
+    let (up, now) = (uptime(), fs::nt_time(std::time::SystemTime::now()));
+    let put = |at, v| unsafe { put_time(page + at, v) };
     put(0x08, up);
-    put(0x14, fs::nt_time(std::time::SystemTime::now()));
+    put(0x14, now);
+    // Before the first time that is zero.
+    if now >= unsafe { vm::read(page + ZONE_UNTIL) } {
+        set_zone(now);
+    }
     // Clock interrupts of 15.625 ms.
     put(0x320, up / 156_250);
 }
