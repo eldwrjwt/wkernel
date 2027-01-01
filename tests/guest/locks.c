@@ -19,6 +19,7 @@ API int CloseHandle(H);
 API U32 GetLastError(void);
 API H GetStdHandle(U32);
 API int WriteFile(H, const void *, U32, U32 *, void *);
+API int ReadFile(H, void *, U32, U32 *, O *);
 API void ExitProcess(U32);
 
 static int bad;
@@ -40,6 +41,8 @@ static H file(U32 access, U32 share, U32 flags) { return CreateFileW(F, access, 
 static O part(U32 at, H event) { O o = {0}; o.at = at; o.event = event; return o; }
 static int lock(H h, U32 flags, U32 at, U32 n) { O o = part(at, 0); return LockFileEx(h, flags, 0, n, 0, &o); }
 static int unlock(H h, U32 at, U32 n) { O o = part(at, 0); return UnlockFileEx(h, 0, n, 0, &o); }
+static int get(H h, U32 at, U32 n) { O o = part(at, 0); char b[32]; return ReadFile(h, b, n, &n, &o); }
+static int put(H h, U32 at, U32 n) { O o = part(at, 0); static char b[32]; return WriteFile(h, b, n, &n, &o); }
 static U32 waits(void *h) { lock(h, ALONE, 0, 10); return 7; }
 
 void start(void) {
@@ -58,6 +61,13 @@ void start(void) {
   IS(lock(a, AT_ONCE, 0, 10), 1); IS(lock(b, AT_ONCE, 5, 10), 1); IS(lock(b, AT_ONCE | ALONE, 0, 10), 0); IS(GetLastError(), 33);
   IS(lock(b, AT_ONCE | ALONE, 20, 10), 1); IS(unlock(b, 20, 9), 0); IS(GetLastError(), 158); IS(unlock(b, 20, 10), 1);
   IS(unlock(b, 5, 10), 1);
+  // Who reads and writes is held to them too: 33 is ERROR_LOCK_VIOLATION.
+  H c = file(READ | WRITE, 7, 0);
+  IS(unlock(a, 0, 10), 1); IS(put(a, 0, 32), 1); IS(lock(a, AT_ONCE | ALONE, 8, 8), 1); IS(lock(a, AT_ONCE, 20, 4), 1);
+  IS(get(c, 0, 8), 1); IS(get(c, 0, 9), 0); IS(GetLastError(), 33); IS(put(c, 15, 1), 0); IS(GetLastError(), 33); IS(put(c, 16, 4), 1);
+  IS(get(a, 0, 32), 1); IS(put(a, 8, 8), 1); IS(get(c, 20, 4), 1); IS(put(c, 20, 1), 0); IS(put(a, 23, 1), 0); IS(GetLastError(), 33);
+  IS(unlock(a, 8, 8), 1); IS(unlock(a, 20, 4), 1); IS(get(c, 0, 32), 1); IS(put(c, 0, 32), 1); CloseHandle(c);
+  IS(lock(a, AT_ONCE, 0, 10), 1);
   // One that waits gets it from the other handle.
   H e = CreateEventW(0, 1, 0, 0); O o = part(0, e);
   IS(LockFileEx(b, ALONE, 0, 10, 0, &o), 0); IS(GetLastError(), 997); IS(WaitForSingleObject(e, 50), 258);

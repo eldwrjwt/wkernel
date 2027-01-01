@@ -513,6 +513,20 @@ fn place(cx: &Cx, f: &File, pos: u64, write: bool) -> Result<u64> {
     })
 }
 
+/// Whether no lock is in the way of a transfer. `key` is where the key is that it has for locks, if
+/// it has one. Views of the file are not asked.
+fn unlocked(f: &File, key: u64, start: u64, len: u64, write: bool) -> Result<()> {
+    let locks = &kernel().file_locks;
+    if f.shared || len == 0 || locks.files.load(Acquire) == 0 {
+        return Ok(());
+    }
+    let key = if key == 0 { 0 } else { unsafe { vm::read(key) } };
+    let m = stat(f)?;
+    let l = ByteLock::new(f as *const File as usize, key, start, len, write);
+    let map = locks.map.lock();
+    if map.get(&(m.dev(), m.ino())).is_some_and(|all| all.hinders(&l)) { Err(FILE_LOCK_CONFLICT) } else { Ok(()) }
+}
+
 /// Cuts a transfer into the pages it is from or to; the last may be used in part.
 fn pages(len: usize, page: impl Fn(u64) -> u64) -> Vec<libc::iovec> {
     let part = |i: usize| libc::iovec {
@@ -536,6 +550,7 @@ fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
     let fd = f.fd.as_raw_fd();
     let mut pos = f.pos.lock();
     let at = place(cx, &f, *pos, write)?;
+    unlocked(&f, cx.a(8), at, len as u64, write)?;
     let mut n = 0;
     for v in v.chunks(libc::UIO_MAXIOV as usize) {
         let (p, count, off) = (v.as_ptr(), v.len() as i32, (at + n as u64) as i64);
@@ -569,6 +584,7 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
     let fd = f.fd.as_raw_fd();
     let mut pos = f.pos.lock();
     let at = place(cx, f, *pos, write)?;
+    unlocked(f, cx.a(8), at, len as u64, write)?;
     let mut to = Landing::new(buf, if write { 0 } else { len });
     let (p, off) = (to.at() as *mut libc::c_void, at as i64);
     let mut n = match write {
@@ -629,6 +645,13 @@ struct Locked {
     waiting: Vec<(Arc<Request>, ByteLock)>,
 }
 impl Locked {
+    /// Whether a transfer, which is like a lock for a moment, has to fail: who holds a range alone
+    /// may do anything there, but nobody writes to one that is held by several, not even they.
+    fn hinders(&self, l: &ByteLock) -> bool {
+        let own = |h: &ByteLock| h.owner == l.owner && h.key == l.key;
+        let stops = |h: &ByteLock| if h.exclusive { !own(h) } else { l.exclusive };
+        self.held.iter().any(|h| l.start < h.end && h.start < l.end && stops(h))
+    }
     fn grant(&mut self, l: ByteLock) -> bool {
         // An empty range is in nobody's way.
         let free = l.start == l.end
@@ -822,6 +845,8 @@ fn copy(cx: &mut Cx) -> Result<Status> {
     let len = cx.d(4) as usize;
     let (mut i, mut o) = (cx.at::<i64>(5)?, cx.at::<i64>(6)?);
     let (a, b) = (from.fd.as_raw_fd(), to.fd.as_raw_fd());
+    unlocked(&from, cx.a(7), i as u64, len as u64, false)?;
+    unlocked(&to, cx.a(8), o as u64, len as u64, true)?;
     let mut done = 0;
     while done < len {
         let n = unsafe { libc::copy_file_range(a, &mut i, b, &mut o, len - done, 0) };
@@ -1408,7 +1433,7 @@ fn control(cx: &mut Cx) -> Result<Status> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ASKED, ByteLock, DELETE_ON_CLOSE, FileLocks, ON_CLOSE, Share, ShareMask, Shares, allowed, doom, fits, is_volume, pages,
+        ASKED, ByteLock, DELETE_ON_CLOSE, FileLocks, Locked, ON_CLOSE, Share, ShareMask, Shares, allowed, doom, fits, is_volume, pages,
     };
     use crate::{
         catalog::{HIDDEN, READ_ONLY},
@@ -1471,6 +1496,16 @@ mod tests {
         lock(1, 0, 128, 2, true, true).unwrap();
         locks.unlock_all(1);
         assert!(locks.map.lock().is_empty());
+    }
+    #[test]
+    fn transfers_keep_out_of_locked_ranges() {
+        let all = Locked { held: vec![ByteLock::new(1, 0, 10, 10, true), ByteLock::new(1, 0, 30, 10, false)], waiting: vec![] };
+        let fails = |owner, key, start, len, write| all.hinders(&ByteLock::new(owner, key, start, len, write));
+        // Held by one alone.
+        assert!(fails(2, 0, 19, 5, false) && fails(2, 0, 5, 6, true) && fails(1, 7, 12, 1, false));
+        assert!(!fails(1, 0, 0, 25, true) && !fails(2, 0, 20, 10, true) && !fails(2, 0, 0, 10, false));
+        // Shared: everybody reads and nobody writes.
+        assert!(fails(1, 0, 35, 1, true) && fails(2, 0, 35, 1, true) && !fails(2, 0, 35, 1, false));
     }
     #[test]
     fn share_access_rules() {
