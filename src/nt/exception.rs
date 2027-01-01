@@ -157,7 +157,7 @@ fn deliver(f: &mut Frame, rec: &[u8; RECORD_SIZE], ctx: Option<u64>) {
         process::exit(u32::from_le_bytes(rec[..4].try_into().unwrap()));
     };
     let mut frame = [0u8; arch::EXCEPTION_FRAME_SIZE as usize];
-    unsafe { f.save_context(frame.as_mut_ptr()) };
+    f.save_exception(&mut frame);
     frame[arch::EXCEPTION_RECORD_OFFSET as usize..][..RECORD_SIZE].copy_from_slice(rec);
     unsafe { vm::write(at, frame) };
     f.redirect(entry, at);
@@ -196,7 +196,8 @@ pub fn raise(cx: &mut Cx) -> Result<Status> {
     let at = u64::from_le_bytes(rec[16..24].try_into().unwrap());
     note!("raise {code:#010x} at {} first={first}", boot::symbol(at));
     if !first {
-        say!("wkernel: unhandled exception {code:#010x} at {}", boot::symbol(at));
+        let p = kernel::me();
+        say!("wkernel: unhandled exception {code:#010x} in {:x} {} at {}", p.pid, p.path, boot::symbol(at));
         if crate::clock::on() {
             boot::callers(cx.frame.sp()).take(70).for_each(|a| say!("    from {}", boot::symbol(a)));
         }

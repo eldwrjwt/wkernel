@@ -8,7 +8,7 @@ cargo build; cargo test --workspace
 scripts/guests.sh "$out/guests" x64 "$nano/Windows/System32/ntdll.dll"
 scripts/terminal.sh "$out/terminal" x64 "$nano/Windows/System32"
 scripts/pipes.sh $exe "$out/guests" "$nano"
-scripts/pipes.sh $exe "$out/guests" "$nano" tokens
+for t in tokens unwind; do scripts/pipes.sh $exe "$out/guests" "$nano" $t; done
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
   for t in jobs devmake transact writes conopen counters ports disconnect stubs places deletes attributes handles locks sockets; do echo "$t $nano"; done

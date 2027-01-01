@@ -7,10 +7,10 @@ case $arch in x64) t=x86_64 m=x64;; arm64) t=aarch64 m=arm64;; esac
 mkdir -p "$out"
 { echo "LIBRARY ntdll.dll"; echo EXPORTS; llvm-readobj --coff-exports "$ntdll" | sed -n 's/^ *Name: \([A-Za-z_].*\)/\1/p'; } > "$out/ntdll.def"
 llvm-lib /def:"$out/ntdll.def" /machine:$m /out:"$out/ntdll.lib" >/dev/null
-cflags="--target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe"
+cflags="--target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -fasynchronous-unwind-tables -mno-stack-arg-probe"
 clang $cflags -c "$here/tests/guest/bare.S" -o "$out/bare.obj"
 lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:"$out/bare.exe" "$out/bare.obj"
-names="hello bench pipes load faults entry system tokens"; if [ $arch = x64 ]; then names="$names pku"; fi
+names="hello bench pipes load faults entry system tokens unwind"; if [ $arch = x64 ]; then names="$names pku"; fi
 for n in $names; do
   clang $cflags -c "$here/tests/guest/$n.c" -o "$out/$n.obj"
   lld-link /nologo /nodefaultlib /entry:start /subsystem:native /out:"$out/$n.exe" "$out/$n.obj" "$out/ntdll.lib"

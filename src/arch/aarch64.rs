@@ -279,6 +279,12 @@ impl Frame {
         }
     }
 
+    /// What KiUserExceptionDispatcher finds at its stack pointer, but for the record. Who unwinds
+    /// goes on from the CONTEXT.
+    pub fn save_exception(&self, f: &mut [u8; EXCEPTION_FRAME_SIZE as usize]) {
+        unsafe { self.save_context(f.as_mut_ptr()) };
+    }
+
     /// # Safety
     /// `ctx` points to `CONTEXT_SIZE` readable bytes.
     pub unsafe fn load_context(&mut self, ctx: *const u8) {

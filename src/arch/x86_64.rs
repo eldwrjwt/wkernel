@@ -272,8 +272,9 @@ impl Frame {
 
     /// Calls KiUserApcDispatcher, which continues with the present registers afterwards.
     pub fn apc(&mut self, entry: u64, [routine, a, b, c]: [u64; 4]) {
-        let at = (self.sp() - 0x80 - 0x540) & !0xF;
-        let mut f = [0u8; 0x540];
+        const SIZE: usize = 0x560;
+        let at = (self.sp() - 0x80 - SIZE as u64) & !0xF;
+        let mut f = [0u8; SIZE];
         unsafe { self.save_context(f.as_mut_ptr()) };
         // The home area of the CONTEXT carries the call.
         for (to, v) in f.as_chunks_mut::<8>().0.iter_mut().zip([a, b, c, routine]) {
@@ -281,6 +282,7 @@ impl Frame {
         }
         // KCONTINUE_ARGUMENT: unwind, and test for more APCs.
         f[0x4F4] = 1;
+        self.save_machine(&mut f[0x530..]);
         unsafe { vm::write(at, f) };
         self.redirect(entry, at);
     }
@@ -326,6 +328,18 @@ impl Frame {
                     .write_unaligned((fp.add(24) as *const u32).read_unaligned());
             }
         }
+    }
+
+    /// What KiUserExceptionDispatcher finds at its stack pointer, but for the record.
+    pub fn save_exception(&self, f: &mut [u8; EXCEPTION_FRAME_SIZE as usize]) {
+        unsafe { self.save_context(f.as_mut_ptr()) };
+        self.save_machine(&mut f[0x590..]);
+    }
+    /// MACHINE_FRAME, as the processor leaves one behind: who unwinds goes on from there, not from
+    /// the CONTEXT.
+    fn save_machine(&self, to: &mut [u8]) {
+        let all = [self.reg(REG_RIP), u64::from(self.segments() as u16), self.reg(REG_EFL), self.reg(REG_RSP), 0x2B];
+        to.as_chunks_mut::<8>().0.iter_mut().zip(all).for_each(|(to, v)| *to = v.to_le_bytes());
     }
 
     /// # Safety
