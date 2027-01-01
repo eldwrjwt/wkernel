@@ -42,7 +42,7 @@ mod power;
 pub mod process;
 pub mod redirector;
 pub mod registry;
-mod reparse;
+pub mod reparse;
 pub mod section;
 pub mod swdevice;
 mod sync;

@@ -51,6 +51,28 @@ Only the user who started the system can open `vnc.sock`. `--vnc :1` listens on 
 for this machine only, but then for all its users. Other addresses are refused, as there is neither
 a password nor encryption.
 
+Windows keeps more of a file than a host's directory can hold: whether it is hidden or belongs to the
+system, its short name, and its security descriptor. Unpacking an image loses them. A table brings
+them back, which is made once from the image (with `wimlib-imagex` of wimlib; 1 is the number of the
+edition in it):
+
+    wimlib-imagex dir install.wim 1 --detailed | scripts/files.py win11.files
+    scripts/boot.sh DIR STATE --files /path/of/win11.files
+
+What programs change is kept with the files in `STATE` and counts more than the table: attributes in
+the extended attribute `user.DOSATTRIB`, as text such as `0x26`, and the data of reparse points in
+`user.SmbReparse`. Samba reads both. It writes the first in another form, which `wkernel` takes for
+none, so change attributes from one side only. The descriptors are not used yet. The table, in little endian:
+
+| offset | size | |
+|---|---|---|
+| 0 | 8 | `wkfiles1` |
+| 8 | 4 | number of files, n |
+| 12 | 4 | number of descriptors, d |
+| 16 | 8 | size of the table |
+| 24 | 32 n | the files, in the order of their first field: FNV-1a hash (8) of the path in lower case, as in `/windows/system32`; attributes (4); number of the descriptor, from 1, or 0 (4); short name, filled up with zeros (12); zero (4) |
+| | 8 d | the descriptors: offset (4) and size (4), then their bytes |
+
 Images of Server Core that are made for containers start no session with a screen by themselves,
 and the picture stays black. They need one more option:
 

@@ -1,7 +1,8 @@
 //! Drive C: is a host directory. Names are looked up exactly first, then without case.
-use crate::{ob, status::*};
+use crate::{catalog, ob, status::*};
 use std::{
     collections::HashMap,
+    fs::Metadata,
     path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, SystemTime},
@@ -32,13 +33,22 @@ pub fn set_root(p: &Path) {
     let _ = ROOT.set(p.to_path_buf());
 }
 
-/// The host's name for `name` in `dir`, from an index that is rebuilt when `dir` changes.
+pub fn root() -> &'static Path {
+    ROOT.get().expect("root is set")
+}
+
+/// The host's name for `name` in `dir`, which may be the short one, from an index that is rebuilt when `dir` changes.
 /// An error if there is no such directory.
 pub fn lookup(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
-    if dir.join(name).symlink_metadata().is_ok() {
-        return Ok(Some(name.into()));
+    look(dir, name).map(|found| found.0)
+}
+
+/// Gives what the host says of the file as well, if that took no further look.
+fn look(dir: &Path, name: &str) -> std::io::Result<(Option<String>, Option<Metadata>)> {
+    if let Ok(m) = dir.join(name).symlink_metadata() {
+        return Ok((Some(name.into()), Some(m).filter(|m| !m.is_symlink())));
     }
-    in_index(&mut crate::kernel::kernel().names.lock().indexes, dir, name)
+    Ok((in_index(&mut crate::kernel::kernel().names.lock().indexes, dir, name)?, None))
 }
 
 fn in_index(all: &mut HashMap<PathBuf, Index>, dir: &Path, name: &str) -> std::io::Result<Option<String>> {
@@ -52,14 +62,20 @@ fn in_index(all: &mut HashMap<PathBuf, Index>, dir: &Path, name: &str) -> std::i
             .collect();
         all.insert(dir.into(), Index { stamp, sure, names });
     }
-    Ok(all[dir].names.get(&name.to_lowercase()).cloned())
+    let names = &all[dir].names;
+    let is_short = |p: &Path| name.contains('~') && catalog::short(p).eq_ignore_ascii_case(name);
+    Ok(names.get(&name.to_lowercase()).or_else(|| names.values().find(|n| is_short(&dir.join(n)))).cloned())
 }
 
 /// The directory at the end of a path on the drive.
 fn walk(parts: &[&str]) -> Result<PathBuf> {
-    let mut p = ROOT.get().expect("root is set").clone();
+    let mut p = root().to_path_buf();
     for c in parts {
         p.push(lookup(&p, c).ok().flatten().ok_or(OBJECT_PATH_NOT_FOUND)?);
+        // What is known of files goes by their own path.
+        if p.is_symlink() {
+            p = p.canonicalize().map_err(|_| OBJECT_PATH_NOT_FOUND)?;
+        }
     }
     Ok(p)
 }
@@ -94,6 +110,17 @@ pub fn on_drive(nt: &str) -> Option<&str> {
 
 /// The host path of an NT path. The last component may be missing; then it is as given.
 pub fn resolve(nt: &str) -> Result<PathBuf> {
+    find(nt).map(|found| found.0)
+}
+
+/// The host path of an NT path, and what the host says of the file if it is there.
+pub fn stat(nt: &str) -> Result<(PathBuf, std::io::Result<Metadata>)> {
+    let (host, known) = find(nt)?;
+    let m = known.map_or_else(|| host.metadata(), Ok);
+    Ok((host, m))
+}
+
+fn find(nt: &str) -> Result<(PathBuf, Option<Metadata>)> {
     // There is no way to other machines; see nt/redirector.rs.
     let of = |p: &str| nt.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
     if [r"\??\UNC\", r"\Device\Mup\", r"\Device\LanmanRedirector\"].into_iter().any(of) {
@@ -112,18 +139,18 @@ pub fn resolve(nt: &str) -> Result<PathBuf> {
     if !rest.starts_with('\\') && parts.first().is_some_and(|c| c.eq_ignore_ascii_case("systemroot")) {
         parts[0] = "Windows";
     }
-    let Some((name, dir)) = parts.split_last() else { return walk(&[]) };
+    let Some((name, dir)) = parts.split_last() else { return Ok((walk(&[])?, None)) };
     let key = dir.join("\\");
     let names = || crate::kernel::kernel().names.lock();
     let known = names().places.get(&key).cloned();
     if let Some(mut p) = known
-        && let Ok(real) = lookup(&p, name)
+        && let Ok((real, m)) = look(&p, name)
     {
         p.push(real.as_deref().unwrap_or(name));
-        return Ok(p);
+        return Ok((p, m));
     }
     let mut p = walk(dir)?;
-    let real = lookup(&p, name).ok().flatten();
+    let (real, m) = look(&p, name).unwrap_or_default();
     let places = &mut names().places;
     // Many programs make directories with names that come only once.
     if places.len() >= 10_000 {
@@ -131,7 +158,7 @@ pub fn resolve(nt: &str) -> Result<PathBuf> {
     }
     places.insert(key, p.clone());
     p.push(real.as_deref().unwrap_or(name));
-    Ok(p)
+    Ok((p, m))
 }
 
 /// 100 ns units since 1601.

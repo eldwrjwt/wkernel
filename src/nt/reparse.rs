@@ -1,10 +1,10 @@
 //! Reparse points: data by which whoever opens a file is to find something else. They are in an
-//! extended attribute of the host's file, and its sticky bit, which means nothing for files,
-//! tells of them, so that the attributes of a file need no further look at it.
+//! extended attribute of the host's file, the one that Samba uses, and the attributes of the file
+//! tell of them; see catalog.rs.
 //!
 //! Links are the host's: those are followed, and making one this way is refused.
 use super::{Cx, file::metadata};
-use crate::{ob::File, status::*, vm};
+use crate::{catalog, ob::File, status::*, vm};
 use std::{
     ffi::{CStr, CString},
     fs::{Metadata, Permissions},
@@ -20,7 +20,9 @@ const SET: u32 = 0x9_00A4;
 const GET: u32 = 0x9_00A8;
 const DELETE: u32 = 0x9_00AC;
 
-const NAME: &CStr = c"user.wkernel.reparse";
+const NAME: &CStr = c"user.SmbReparse";
+/// The name in directories from before, where the sticky bit told of it.
+const OLD: &CStr = c"user.wkernel.reparse";
 /// The most that a reparse point may have.
 const MOST: usize = 16 * 1024;
 /// A tag and the length of what follows; those that are not Microsoft's have a GUID as well.
@@ -30,43 +32,56 @@ const MICROSOFT: u32 = 1 << 31;
 /// The file stands for another name: a link.
 const SURROGATE: u32 = 1 << 29;
 
-pub fn is_one(m: &Metadata) -> bool {
+fn is_old(m: &Metadata) -> bool {
     m.is_file() && m.mode() & libc::S_ISVTX != 0
 }
 
+/// Whether a file is one; `said` is whether its own attributes say so.
+pub fn is_one(host: &Path, m: &Metadata, said: bool) -> bool {
+    (said || is_old(m)) && get(host).is_ok()
+}
+
 /// The tag of a file, zero if it has none.
-pub fn tag(host: &Path, m: &Metadata) -> u32 {
-    if !is_one(m) {
+pub fn tag(host: &Path, attributes: u32) -> u32 {
+    if attributes & catalog::REPARSE_POINT == 0 {
         return 0;
     }
     get(host).ok().and_then(|d| d.first_chunk().copied()).map_or(0, u32::from_le_bytes)
 }
 
 fn get(host: &Path) -> io::Result<Vec<u8>> {
-    let (path, mut b) = (CString::new(host.as_os_str().as_bytes())?, vec![0u8; MOST]);
-    let n = unsafe { libc::getxattr(path.as_ptr(), NAME.as_ptr(), b.as_mut_ptr().cast(), MOST) };
-    b.truncate(usize::try_from(n).map_err(|_| io::Error::last_os_error())?);
-    Ok(b)
+    catalog::get(host, NAME, MOST).or_else(|_| catalog::get(host, OLD, MOST))
 }
 
-fn mark(host: &Path, m: &Metadata, on: bool) -> io::Result<()> {
-    let mode = if on { m.mode() | libc::S_ISVTX } else { m.mode() & !libc::S_ISVTX };
-    std::fs::set_permissions(host, Permissions::from_mode(mode & 0o7777))
-}
-
-/// The data come first, so that what is marked has some.
+/// The attributes come last, so that a file that says it is one has data.
 fn set(host: &Path, m: &Metadata, data: &[u8]) -> io::Result<()> {
-    let path = CString::new(host.as_os_str().as_bytes())?;
-    if unsafe { libc::setxattr(path.as_ptr(), NAME.as_ptr(), data.as_ptr().cast(), data.len(), 0) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    mark(host, m, true)
+    let attributes = catalog::of(host, m);
+    renew(host, m)?;
+    catalog::set(host, NAME, data)?;
+    catalog::change(host, || host.into(), &host.metadata()?, attributes | catalog::REPARSE_POINT)
 }
 
 fn remove(host: &Path, m: &Metadata) -> io::Result<()> {
-    mark(host, m, false)?;
-    let path = CString::new(host.as_os_str().as_bytes())?;
-    match unsafe { libc::removexattr(path.as_ptr(), NAME.as_ptr()) } {
+    catalog::change(host, || host.into(), m, catalog::of(host, m) & !catalog::REPARSE_POINT)?;
+    take(host, NAME)
+}
+
+/// Called before the attributes of a file are written: what it has in the old way gets the name of
+/// now.
+pub fn renew(at: &Path, m: &Metadata) -> io::Result<()> {
+    if !is_old(m) {
+        return Ok(());
+    }
+    if let (Err(_), Ok(data)) = (catalog::get(at, NAME, MOST), catalog::get(at, OLD, MOST)) {
+        catalog::set(at, NAME, &data)?;
+        take(at, OLD)?;
+    }
+    std::fs::set_permissions(at, Permissions::from_mode(m.mode() & 0o6777))
+}
+
+fn take(at: &Path, name: &CStr) -> io::Result<()> {
+    let path = CString::new(at.as_os_str().as_bytes())?;
+    match unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
@@ -93,7 +108,8 @@ pub fn control(cx: &Cx, f: &File, access: u32) -> Option<Result<(Status, u64)>> 
 fn perform(cx: &Cx, f: &File, access: u32, code: u32) -> Result<(Status, u64)> {
     let failed = |e: io::Error| from_errno(e.raw_os_error().unwrap_or(0));
     let m = metadata(&f.host)?;
-    let old = || if is_one(&m) { get(&f.host).map_err(failed) } else { Err(NOT_A_REPARSE_POINT) };
+    let is_one = catalog::of(&f.host, &m) & catalog::REPARSE_POINT != 0;
+    let old = || if is_one { get(&f.host).map_err(failed) } else { Err(NOT_A_REPARSE_POINT) };
     if code == GET {
         let (old, room) = (old()?, cx.d(9) as usize);
         if room < HEADER {
@@ -118,7 +134,7 @@ fn perform(cx: &Cx, f: &File, access: u32, code: u32) -> Result<(Status, u64)> {
         gap!("reparse point {tag:#x} for {}", f.path);
         return Err(NOT_SUPPORTED);
     }
-    if (code == DELETE || is_one(&m)) && !old()?.starts_with(&tag.to_le_bytes()) {
+    if (code == DELETE || is_one) && !old()?.starts_with(&tag.to_le_bytes()) {
         return Err(IO_REPARSE_TAG_MISMATCH);
     }
     let done = if code == SET { set(&f.host, &m, &data) } else { remove(&f.host, &m) };
@@ -146,13 +162,41 @@ mod tests {
         let file = std::env::temp_dir().join(format!("wkernel-reparse-{}", std::process::id()));
         std::fs::write(&file, b"").unwrap();
         let m = || metadata(&file).unwrap();
-        assert!(!is_one(&m()) && tag(&file, &m()) == 0);
+        let tag = || tag(&file, catalog::of(&file, &m()));
+        assert_eq!(tag(), 0);
         let data = [0x1B, 0, 0, 0x80, 1, 0, 0, 0, 9];
         set(&file, &m(), &data).unwrap();
-        assert!(is_one(&m()) && tag(&file, &m()) == 0x8000_001B);
+        assert_eq!(tag(), 0x8000_001B);
         assert_eq!(get(&file).unwrap(), data);
+        assert_eq!(catalog::get(&file, c"user.DOSATTRIB", 16).unwrap(), b"0x420");
         remove(&file, &m()).unwrap();
-        assert!(!is_one(&m()) && get(&file).is_err());
+        assert!(tag() == 0 && get(&file).is_err());
+        assert_eq!(catalog::of(&file, &m()), catalog::ARCHIVE);
+
+        // The attributes alone do not make one.
+        catalog::set(&file, c"user.DOSATTRIB", b"0x400").unwrap();
+        assert_eq!(catalog::of(&file, &m()), 0);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn the_old_name_is_read_until_something_changes() {
+        let file = std::env::temp_dir().join(format!("wkernel-reparse-old-{}", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let m = || metadata(&file).unwrap();
+        let data = [0x1B, 0, 0, 0x80, 1, 0, 0, 0, 9];
+        catalog::set(&file, OLD, &data).unwrap();
+        assert_eq!(catalog::of(&file, &m()), catalog::ARCHIVE);
+        std::fs::set_permissions(&file, Permissions::from_mode(0o1644)).unwrap();
+        let point = catalog::ARCHIVE | catalog::REPARSE_POINT;
+        assert_eq!((catalog::of(&file, &m()), tag(&file, point)), (point, 0x8000_001B));
+        assert!(catalog::get(&file, NAME, MOST).is_err());
+
+        let point = catalog::HIDDEN | catalog::REPARSE_POINT;
+        catalog::change(&file, || file.clone(), &m(), point).unwrap();
+        assert_eq!((catalog::of(&file, &m()), tag(&file, point)), (point, 0x8000_001B));
+        assert_eq!(catalog::get(&file, NAME, MOST).unwrap(), data);
+        assert!(catalog::get(&file, OLD, MOST).is_err() && !is_old(&m()));
         std::fs::remove_file(&file).unwrap();
     }
 }

@@ -4,6 +4,7 @@ mod log;
 
 mod arch;
 mod boot;
+mod catalog;
 mod clock;
 mod fs;
 mod gpu;
@@ -27,9 +28,12 @@ mod win32k;
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
-               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--bare]
+               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
+  --files TABLE
+              attributes and short names of the files that came with the image; docs/running.md
+              says how to make such a table
   --trace     log every system call
   --trace-from SECONDS
               as --trace, but only from so long after the start
@@ -76,6 +80,7 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
 
 pub struct Options {
     pub root: PathBuf,
+    pub files: Option<PathBuf>,
     pub bare: bool,
     pub kill: Option<String>,
     pub net: bool,
@@ -119,11 +124,12 @@ fn main() {
         eprintln!("wkernel: {why}");
         std::process::exit(1);
     }
-    let mut o = Options { root: "/".into(), bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
+    let mut o = Options { root: "/".into(), files: None, bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--root" => o.root = it.next().unwrap_or_default().into(),
+            "--files" => o.files = it.next().map(Into::into),
             "--trace" => log::set_trace(),
             "--clock" => clock::set(250),
             "--clock-long" => clock::set(it.next().and_then(|s| s.parse().ok()).unwrap_or(250)),

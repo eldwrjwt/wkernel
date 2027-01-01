@@ -1,7 +1,7 @@
 //! Makes the first process: what the NT kernel puts into a new address space before the
 //! first user-mode instruction runs.
 use crate::{
-    Options, arch, fs,
+    Options, arch, catalog, fs,
     kernel::{self, Plan, kernel, me, uptime},
     nt::{
         self,
@@ -576,6 +576,9 @@ fn kill(what: &str) {
 pub fn start(o: &Options) -> Result<Infallible> {
     let net = o.net;
     fs::set_root(&o.root.canonicalize().map_err(|_| OBJECT_PATH_NOT_FOUND)?);
+    if let Some(f) = &o.files {
+        catalog::load(f).inspect_err(|_| say!("wkernel: {} is not a table of files", f.display()))?;
+    }
     let (bare, args) = (o.bare, o.args.clone());
     let (victim, input) = (o.kill.clone(), o.input.clone());
     let vnc = o.vnc.clone();

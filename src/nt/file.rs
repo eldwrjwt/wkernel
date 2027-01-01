@@ -1,5 +1,5 @@
 //! Files are host files, by descriptor. What the host has no notion of gets a fixed answer:
-//! no alternate streams, no short names, no extended attributes.
+//! no alternate streams, no extended attributes.
 use super::{
     Attributes, Blob, Cx, Handler, afd, condrv, devquery,
     input,
@@ -8,6 +8,7 @@ use super::{
     pipe, put, put_status, redirector, reparse, reply, ustr, watch,
 };
 use crate::{
+    catalog,
     fs,
     kernel::kernel,
     lock::Mutex,
@@ -31,20 +32,18 @@ use std::{
 };
 
 const ATTR_DIRECTORY: u32 = 0x10;
-const ATTR_ARCHIVE: u32 = 0x20;
-const ATTR_REPARSE_POINT: u32 = 0x400;
 
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateFile", |cx| match condrv::open(cx, cx.d(8), cx.d(6), (cx.a(9), cx.d(10)))? {
         Some(s) => Ok(s),
         None => match afd::open(cx, cx.d(8), (cx.a(9), cx.d(10)))? {
             Some(s) => Ok(s),
-            None => open(cx, cx.d(6), cx.d(7), cx.d(8)),
+            None => open(cx, cx.d(5), cx.d(6), cx.d(7), cx.d(8)),
         },
     }),
     ("NtOpenFile", |cx| match condrv::open(cx, cx.d(5), cx.d(4), (0, 0))? {
         Some(s) => Ok(s),
-        None => open(cx, cx.d(4), 1, cx.d(5)),
+        None => open(cx, 0, cx.d(4), 1, cx.d(5)),
     }),
     ("NtReadFile", |cx| transfer(cx, false)),
     ("NtWriteFile", |cx| transfer(cx, true)),
@@ -66,13 +65,13 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtQueryDirectoryFileEx", |cx| io::at_once(cx, |cx| list(cx, cx.d(8)))),
     ("NtQueryAttributesFile", |cx| {
-        let m = by_name(cx.a(0))?;
-        cx.put(1, <[u8; 40]>::try_from(basic(&m).0).unwrap());
+        let (m, attributes) = by_name(cx.a(0))?;
+        cx.put(1, <[u8; 40]>::try_from(basic(&m, attributes).0).unwrap());
         Ok(SUCCESS)
     }),
     ("NtQueryFullAttributesFile", |cx| {
-        let m = by_name(cx.a(0))?;
-        cx.put(1, <[u8; 56]>::try_from(network(&m).0).unwrap());
+        let (m, attributes) = by_name(cx.a(0))?;
+        cx.put(1, <[u8; 56]>::try_from(network(&m, attributes).0).unwrap());
         Ok(SUCCESS)
     }),
     ("NtQueryInformationByName", |cx| {
@@ -166,11 +165,14 @@ fn no_transaction() -> Result<()> {
     Err(NOT_STARTED)
 }
 
-fn by_name(oa: u64) -> Result<Metadata> {
+fn by_name(oa: u64) -> Result<(Metadata, u32)> {
     no_transaction()?;
     let path = fs::by_letter(Attributes::read(oa).full()?.ok_or(OBJECT_NAME_INVALID)?);
     note!("path {path}");
-    metadata(&fs::resolve(&path)?)
+    let (host, m) = fs::stat(&path)?;
+    let m = m.map_err(from_host)?;
+    let attributes = shown(&m, catalog::of(&host, &m));
+    Ok((m, attributes))
 }
 
 /// Whether a path names the volume itself. Only with a backslash behind it is it the root
@@ -290,7 +292,22 @@ impl Drop for Share {
     }
 }
 
-fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Result<Status> {
+const DELETE_ON_CLOSE: u32 = 0x1000;
+
+/// Whether a file that is there may be opened, as far as its attributes have a say in it:
+/// what is read-only is not written to, and who replaces a hidden or system file has to know that
+/// it is one.
+fn allowed(now: u32, given: u32, write: bool, replace: bool, options: u32) -> Result<()> {
+    let special = now & (catalog::HIDDEN | catalog::SYSTEM);
+    match now & catalog::READ_ONLY != 0 {
+        true if write || replace => Err(ACCESS_DENIED),
+        true if options & DELETE_ON_CLOSE != 0 => Err(CANNOT_DELETE),
+        _ if replace && given & special != special => Err(ACCESS_DENIED),
+        _ => Ok(()),
+    }
+}
+
+fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u32) -> Result<Status> {
     if let Some(s) = pipe::open(cx, disposition, options)? {
         return Ok(s);
     }
@@ -313,11 +330,12 @@ fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Resul
     // Stands in for the directories of the mailslot file system.
     let slots = path.to_ascii_lowercase().starts_with(r"\device\mailslot\");
     let dev = device(&path).or((slots && (options & 1 != 0 || path.ends_with('\\'))).then_some("/dev/null"));
-    let host = match dev {
-        Some(d) => d.into(),
-        None => fs::resolve(path.strip_suffix(REPARSE_INDEX).unwrap_or(&path))?,
+    let (host, before) = match dev {
+        Some(d) => (d.into(), Path::new(d).metadata()),
+        None => fs::stat(path.strip_suffix(REPARSE_INDEX).unwrap_or(&path))?,
     };
-    let before = host.metadata().ok();
+    let before = before.ok();
+    let attributes = before.as_ref().filter(|_| dev.is_none()).map_or(0, |m| catalog::of(&host, m));
     if dev.is_none() {
         let trailing = path.ends_with('\\') && before.is_none() && options & 1 == 0;
         match &before {
@@ -325,7 +343,7 @@ fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Resul
             None if matches!(disposition, 1 | 4) => return Err(OBJECT_NAME_NOT_FOUND),
             Some(_) if disposition == 2 => return Err(OBJECT_NAME_COLLISION),
             // Who can make something of its data opens the point itself.
-            Some(m) if options & OPEN_REPARSE_POINT == 0 && reparse::is_one(m) => {
+            Some(_) if options & OPEN_REPARSE_POINT == 0 && attributes & catalog::REPARSE_POINT != 0 => {
                 return Err(IO_REPARSE_TAG_NOT_HANDLED);
             }
             Some(m) if options & 1 != 0 && !m.is_dir() => return Err(NOT_A_DIRECTORY),
@@ -341,8 +359,13 @@ fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Resul
     }
     let read = access & 0xB000_0021 != 0;
     let write = access & 0x5000_0006 != 0;
-    let maximum = access & 0x0200_0000 != 0;
-    let share_bits = access | if options & 0x1000 != 0 { 0x1_0000 } else { 0 };
+    let replace = matches!(disposition, 0 | 4 | 5) && dev.is_none() && !dir;
+    let mut maximum = access & 0x0200_0000 != 0;
+    if before.is_some() && dev.is_none() {
+        allowed(attributes, given, write && !dir, replace, options)?;
+        maximum &= attributes & catalog::READ_ONLY == 0;
+    }
+    let share_bits = access | if options & DELETE_ON_CLOSE != 0 { 0x1_0000 } else { 0 };
     let mask = dev.is_none().then(|| ShareMask::from(share_bits, share_access)).flatten();
     let mut share_guard = None;
     if let (Some(m), Some(mask)) = (before.as_ref(), mask) {
@@ -405,6 +428,18 @@ fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Resul
             writer = Some(super::section::writer(&m)?);
         }
     }
+    if dev.is_none() && (before.is_none() || replace) {
+        // Only what is superseded loses those that it had.
+        let kept = if disposition == 0 { catalog::REPARSE_POINT } else { !0 };
+        let attributes = attributes & kept | given & catalog::SETTABLE | if dir { 0 } else { catalog::ARCHIVE };
+        let done = match &before {
+            Some(m) => catalog::change(&host, || host.clone(), m, attributes),
+            None => catalog::made(&host, dir, attributes),
+        };
+        if let Err(e) = done {
+            gap!("attributes {given:#x} of {path} are lost: {e}");
+        }
+    }
     let file = File {
         fd: fd.into(),
         path,
@@ -415,7 +450,7 @@ fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Resul
         shared: ours.is_some(),
         listing: Mutex::new(None),
         watcher: Mutex::new(None),
-        doomed: (if options & 0x1000 != 0 && dev.is_none() { ON_CLOSE } else { 0 }).into(),
+        doomed: (if options & DELETE_ON_CLOSE != 0 && dev.is_none() { ON_CLOSE } else { 0 }).into(),
         writer: writer.map(Arc::new),
         share: Mutex::new(share_guard),
         io: io::Io::new(options),
@@ -808,10 +843,16 @@ fn copy(cx: &mut Cx) -> Result<Status> {
     c.end(cx, Ok((SUCCESS, done as u64)))
 }
 
-fn attributes(m: &Metadata) -> u32 {
-    let ro = u32::from(m.mode() & 0o222 == 0);
-    let point = if reparse::is_one(m) { ATTR_REPARSE_POINT } else { 0 };
-    ro | point | if m.is_dir() { ATTR_DIRECTORY } else { ATTR_ARCHIVE }
+fn from_host(e: std::io::Error) -> Status {
+    from_errno(e.raw_os_error().unwrap_or(0))
+}
+
+/// The attributes of a file as programs see them.
+fn shown(m: &Metadata, attributes: u32) -> u32 {
+    match attributes | if m.is_dir() { ATTR_DIRECTORY } else { 0 } {
+        0 => catalog::NORMAL,
+        a => a,
+    }
 }
 
 fn times(m: &Metadata) -> [u64; 4] {
@@ -825,8 +866,8 @@ fn sizes(m: &Metadata) -> (u64, u64) {
     if m.is_dir() { (0, 0) } else { (m.blocks() * 512, m.len()) }
 }
 
-fn basic(m: &Metadata) -> Blob {
-    times(m).into_iter().fold(Blob::default(), Blob::q).d(attributes(m)).d(0)
+fn basic(m: &Metadata, attributes: u32) -> Blob {
+    times(m).into_iter().fold(Blob::default(), Blob::q).d(attributes).d(0)
 }
 
 fn standard(m: &Metadata) -> Blob {
@@ -834,15 +875,25 @@ fn standard(m: &Metadata) -> Blob {
     Blob::default().q(alloc).q(size).d(m.nlink() as u32).b(0).b(m.is_dir().into()).w(0)
 }
 
-fn network(m: &Metadata) -> Blob {
+fn network(m: &Metadata, attributes: u32) -> Blob {
     let (alloc, size) = sizes(m);
     let b = times(m).into_iter().fold(Blob::default(), Blob::q);
-    b.q(alloc).q(size).d(attributes(m)).d(0)
+    b.q(alloc).q(size).d(attributes).d(0)
+}
+
+/// A path by the descriptor, since the name may have gone.
+fn place_of(f: &File) -> PathBuf {
+    format!("/proc/self/fd/{}", f.fd.as_raw_fd()).into()
 }
 
 fn stat(f: &File) -> Result<Metadata> {
-    // The descriptor, since the name may have gone.
-    metadata(Path::new(&format!("/proc/self/fd/{}", f.fd.as_raw_fd())))
+    // Only borrowed: the file stays open.
+    let fd = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(f.fd.as_raw_fd()) });
+    fd.metadata().map_err(from_host)
+}
+
+fn attributes_of(f: &File, m: &Metadata) -> u32 {
+    catalog::of_open(&place_of(f), || current(f).unwrap_or_default(), m)
 }
 
 /// The path without the drive, as the file system driver sees it.
@@ -867,9 +918,10 @@ fn query(cx: &mut Cx) -> Result<Status> {
         b.0.extend(&name);
         b
     };
+    let attributes = || shown(&m, attributes_of(&f, &m));
     let b = Blob::default();
     let (b, partial) = match class {
-        4 => (basic(&m), false),
+        4 => (basic(&m, attributes()), false),
         5 => (standard(&m), false),
         6 => (b.q(m.ino()), false),
         7 => (b.d(0), false),
@@ -879,14 +931,18 @@ fn query(cx: &mut Cx) -> Result<Status> {
         16 => (b.d(if f.io.sync { 0x20 } else { 0 }), false),
         17 => (b.d(0), false),
         18 => {
-            let mut b = basic(&m);
+            let mut b = basic(&m, attributes());
             b.0.extend(standard(&m).0);
             (named(b.q(m.ino()).d(0).d(0x1F_01FF).q(*pos).d(0x20).d(0)), true)
         }
         // Not compressed.
         28 => (b.q(sizes(&m).0).q(0), false),
-        34 => (network(&m), false),
-        35 => (b.d(attributes(&m)).d(reparse::tag(&f.host, &m)), false),
+        21 => match current(&f).map_or("", |p| catalog::short(&p)) {
+            "" => return Err(OBJECT_NAME_NOT_FOUND),
+            n => (b.d(2 * n.len() as u32).wide(n), true),
+        },
+        34 => (network(&m, attributes()), false),
+        35 => (b.d(attributes()).d(reparse::tag(&place_of(&f), attributes())), false),
         // No streams but the unnamed one.
         22 => {
             let (alloc, size) = sizes(&m);
@@ -949,7 +1005,19 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 }
                 _ => libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
             };
-            let path = CString::new(f.host.as_os_str().as_bytes()).unwrap();
+            let new: u32 = unsafe { vm::read(buf + 32) };
+            let m = stat(&f)?;
+            // A directory stays one, and only files are temporary.
+            if !f.dir && new & ATTR_DIRECTORY != 0 || f.dir && new & 0x100 != 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            let at = place_of(&f);
+            if new != 0 {
+                let to = new & catalog::SETTABLE | attributes_of(&f, &m) & catalog::REPARSE_POINT;
+                catalog::change(&at, || current(&f).unwrap_or_default(), &m, to).map_err(from_host)?;
+                watch::report(watch::MODIFIED, f.dir, &f.host);
+            }
+            let path = CString::new(at.as_os_str().as_bytes()).unwrap();
             let ts = [spec(t[1]), spec(t[2])];
             host_ok(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), ts.as_ptr(), 0) })?;
         }
@@ -958,6 +1026,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             // Flags or a boolean, root, name.
             let (replace, root, n): (u32, u64, u32) =
                 unsafe { (vm::read(buf), vm::read(buf + 8), vm::read(buf + 16)) };
+            let ignores = matches!(class, 65 | 72) && replace & 0x40 != 0;
             let w: Vec<u16> =
                 (0..u64::from(n / 2)).map(|i| unsafe { vm::read(buf + 20 + 2 * i) }).collect();
             let name = String::from_utf16_lossy(&w);
@@ -968,7 +1037,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             } else {
                 format!("{}\\{name}", f.path.rsplit_once('\\').map_or("", |p| p.0))
             };
-            let host = |e: std::io::Error| from_errno(e.raw_os_error().unwrap_or(0));
+            let host = from_host;
             let (from, to) = (current(&f).map_err(host)?, fs::resolve(&to)?);
             if link && f.dir {
                 return Err(FILE_IS_A_DIRECTORY);
@@ -976,6 +1045,10 @@ fn set(cx: &mut Cx) -> Result<Status> {
             if to != from && to.symlink_metadata().is_ok() {
                 if replace & 1 == 0 {
                     return Err(OBJECT_NAME_COLLISION);
+                }
+                let read_only = |m: Metadata| catalog::of(&to, &m) & catalog::READ_ONLY != 0;
+                if !ignores && to.metadata().is_ok_and(read_only) {
+                    return Err(ACCESS_DENIED);
                 }
                 if link {
                     std::fs::remove_file(&to).map_err(host)?;
@@ -987,6 +1060,11 @@ fn set(cx: &mut Cx) -> Result<Status> {
                     watch::report(watch::ADDED, false, &to);
                 }
             } else {
+                if !f.dir {
+                    let m = stat(&f)?;
+                    catalog::change(&from, || from.clone(), &m, catalog::of(&from, &m) | catalog::ARCHIVE).map_err(host)?;
+                }
+                catalog::moves(&from, &to).map_err(host)?;
                 std::fs::rename(&from, &to).map_err(host)?;
                 if from.parent() == to.parent() {
                     watch::report(watch::OLD_NAME, f.dir, &from);
@@ -1001,10 +1079,13 @@ fn set(cx: &mut Cx) -> Result<Status> {
             // A boolean, or the low byte of the flags.
             let flags: u8 = unsafe { vm::read(buf) };
             let flags = if class == 13 { u8::from(flags != 0) } else { flags };
+            const IGNORE_READ_ONLY: u8 = 0x10;
+            if flags & 1 != 0 && flags & IGNORE_READ_ONLY == 0 && attributes_of(&f, &stat(&f)?) & catalog::READ_ONLY != 0 {
+                return Err(CANNOT_DELETE);
+            }
             let now = doom(f.doomed.load(Relaxed), flags)?;
             if now & ASKED != 0 && f.dir {
-                let host = |e: std::io::Error| from_errno(e.raw_os_error().unwrap_or(0));
-                if current(&f).and_then(std::fs::read_dir).map_err(host)?.next().is_some() {
+                if current(&f).and_then(std::fs::read_dir).map_err(from_host)?.next().is_some() {
                     return Err(DIRECTORY_NOT_EMPTY);
                 }
             }
@@ -1127,13 +1208,19 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
         return Err(if first { NO_SUCH_FILE } else { NO_MORE_FILES });
     }
     let (mut used, mut last) = (0u64, None);
+    let dir = current(&f).unwrap_or_else(|_| f.host.clone());
     while let Some(name) = names.get(*at) {
         // A name that has gone meanwhile is left out.
-        let Ok(m) = f.host.join(name).symlink_metadata() else {
+        let host = match name.as_str() {
+            "." => dir.clone(),
+            ".." => dir.parent().unwrap_or(&dir).into(),
+            n => dir.join(n),
+        };
+        let Ok(m) = host.symlink_metadata() else {
             *at += 1;
             continue;
         };
-        let m = f.host.join(name).metadata().unwrap_or(m);
+        let m = if m.is_symlink() { host.metadata().unwrap_or(m) } else { m };
         let n = name.encode_utf16().count() as u32 * 2;
         let (alloc, size) = sizes(&m);
         let b = Blob::default().d(0).d(0);
@@ -1141,17 +1228,22 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
             b.d(n)
         } else {
             let b = times(&m).into_iter().fold(b, Blob::q);
-            let b = b.q(size).q(alloc).d(attributes(&m)).d(n);
+            let attributes = catalog::of(&host, &m);
+            let b = b.q(size).q(alloc).d(shown(&m, attributes)).d(n);
             // In place of the size of extended attributes, of which there are none.
-            let tag = reparse::tag(&f.host.join(name), &m);
+            let tag = reparse::tag(&host, attributes);
+            let short = |b: Blob| {
+                let s = if matches!(name.as_str(), "." | "..") { "" } else { catalog::short(&host) };
+                b.b(2 * s.len() as u8).b(0).wide(s).zero(24 - 2 * s.len())
+            };
             match class {
                 1 => b,
                 2 => b.d(tag),
-                3 => b.d(tag).zero(26),
-                37 => b.d(tag).zero(28).q(m.ino()),
+                3 => short(b.d(tag)),
+                37 => short(b.d(tag)).w(0).q(m.ino()),
                 38 => b.d(tag).d(0).q(m.ino()),
                 60 => b.d(0).d(tag).q(m.ino()).q(0),
-                63 => b.d(0).d(tag).q(m.ino()).q(0).zero(26),
+                63 => short(b.d(0).d(tag).q(m.ino()).q(0)),
                 c => {
                     gap!("NtQueryDirectoryFile class {c}");
                     return Err(INVALID_INFO_CLASS);
@@ -1292,8 +1384,24 @@ fn control(cx: &mut Cx) -> Result<Status> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ASKED, ByteLock, FileLocks, ON_CLOSE, Share, ShareMask, Shares, doom, fits, is_volume, pages};
-    use crate::{lock::Mutex, status::{LOCK_NOT_GRANTED, PENDING, RANGE_NOT_LOCKED, SHARING_VIOLATION}};
+    use super::{
+        ASKED, ByteLock, DELETE_ON_CLOSE, FileLocks, ON_CLOSE, Share, ShareMask, Shares, allowed, doom, fits, is_volume, pages,
+    };
+    use crate::{
+        catalog::{HIDDEN, READ_ONLY},
+        lock::Mutex,
+        status::*,
+    };
+    #[test]
+    fn attributes_have_a_say_in_opening() {
+        assert_eq!(allowed(READ_ONLY, 0, false, false, 0), Ok(()));
+        assert_eq!(allowed(READ_ONLY, READ_ONLY, true, false, 0), Err(ACCESS_DENIED));
+        assert_eq!(allowed(READ_ONLY, 0, false, false, DELETE_ON_CLOSE), Err(CANNOT_DELETE));
+        assert_eq!(allowed(HIDDEN, 0, true, false, DELETE_ON_CLOSE), Ok(()));
+        assert_eq!(allowed(HIDDEN, 0, false, true, 0), Err(ACCESS_DENIED));
+        assert_eq!(allowed(HIDDEN, HIDDEN, false, true, 0), Ok(()));
+    }
+
     #[test]
     fn a_deletion_is_taken_back_by_the_way_it_was_asked_for() {
         assert_eq!(doom(0, 1), Ok(ASKED));
