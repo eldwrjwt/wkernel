@@ -522,11 +522,18 @@ pub fn rewrite(code: &mut [u8], _: &mut [u8]) -> bool {
     const TAIL: [u8; 16] = [
         0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3,
     ];
+    // The one stub of wow64cpu.dll has the page's address in r11, and other registers from its callers.
+    const NARROW_TAIL: [u8; 16] = [
+        0x41, 0xF6, 0x83, 0x08, 0x03, 0x00, 0x00, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3,
+    ];
     let mut call = [0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3];
     call[3..7].copy_from_slice(&(ENTRY_SLOT as u32).to_le_bytes());
     for at in (0..code.len().saturating_sub(23)).step_by(16) {
         if code[at..].starts_with(&[0x4C, 0x8B, 0xD1, 0xB8]) && code[at + 8..at + 24] == TAIL {
             code[at + 8..at + 16].copy_from_slice(&call);
+            found = true;
+        } else if code[at..].starts_with(&[0x4C, 0x8B, 0x1D]) && code[at + 7..at + 23] == NARROW_TAIL {
+            code[at + 7..at + 15].copy_from_slice(&call);
             found = true;
         }
     }
@@ -768,6 +775,24 @@ wk_test_end:
             close_kernel();
             syscall(SYS_tgkill, getpid(), getpid(), SIGUSR2);
             _exit(4)
+        }
+    }
+
+    #[test]
+    fn stubs_call_the_kernel() {
+        let stub = [0x4C, 0x8B, 0xD1, 0xB8, 7, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01];
+        let narrow = [0x4C, 0x8B, 0x1D, 1, 2, 3, 4, 0x41, 0xF6, 0x83, 0x08, 0x03, 0x00, 0x00, 0x01];
+        let tail = [0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3];
+        for (stub, at) in [(&stub[..], 8), (&narrow[..], 7)] {
+            let mut code = [stub, &tail, &[0xCC; 16]].concat();
+            let old = code.clone();
+            assert!(rewrite(&mut code, &mut []));
+            assert_eq!(code[at..at + 8], [0xFF, 0x14, 0x25, 0xF8, 0x0F, 0xFE, 0x7F, 0xC3]);
+            assert_eq!((&code[..at], &code[at + 8..]), (&old[..at], &old[at + 8..]));
+            // The kernel takes it that the return address is 5 bytes before the end of `syscall`.
+            assert_eq!(code[at + 7 + 5 - 2..at + 7 + 5], [0x0F, 0x05]);
+            // Not anywhere else.
+            assert!(!rewrite(&mut old[4..].to_vec(), &mut []));
         }
     }
 
