@@ -6,6 +6,10 @@
 - System call stubs are rewritten when an image is loaded and call the kernel directly. Seccomp
   catches every other system call instruction. With `--pku` a memory protection key keeps guest
   code out of the kernel's heap.
+  This is against mistakes, not against code that means to get in: the instructions that open the
+  lock or set the base of a segment are free for all, so a guest can take the thread data of the
+  kernel (FS) from it or give it other. In a process with 32-bit code the address of these data
+  is even in the TEB (offset 0x180), as FS belongs to the guest while that runs.
 - Memory is the host's: `mmap` and `mprotect`, no page tables in software. Images are laid out
   once and mapped by all processes, copied only where they are written to.
 - Drive `C:` is a host directory, with no layer in between.

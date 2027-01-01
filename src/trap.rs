@@ -172,12 +172,11 @@ extern "C" fn on_syscall(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
         crate::nt::exception::refused_call(&mut f);
     } else if crate::gpu::owned::trapped(uc) {
         return;
-    } else if f.syscall_number() & crate::win32k::TABLE_BIT != 0 {
-        // The guest may be called back, for which the signal stack is of no use.
+    } else {
+        // The guest may be called back, for which the signal stack is of no use, and others look for
+        // the registers of a thread that waits where the fast way leaves them.
         unsafe { arch::move_call(uc) };
         return;
-    } else {
-        crate::nt::dispatch(&mut f);
     }
     unsafe { arch::sigreturn(uc) };
 }

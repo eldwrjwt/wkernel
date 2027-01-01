@@ -273,6 +273,8 @@ pub unsafe fn move_call(uc: *mut c_void) {
         e.gregs.copy_from_slice(&m.gregs);
         std::ptr::copy_nonoverlapping(m.fpregs.cast::<u8>(), e.fp.as_mut_ptr(), 512);
         e.whole = 1;
+        // The guest may be single-stepping, or have set the direction of string instructions.
+        m.gregs[REG_EFL as usize] &= !0x500;
         m.gregs[REG_RSP as usize] = &raw mut *e as i64;
         m.gregs[REG_RIP as usize] = wk_slow as *const () as i64;
     }
