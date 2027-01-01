@@ -704,7 +704,7 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
         shared: false,
         listing: Default::default(),
         watcher: Default::default(),
-        doomed: false,
+        doomed: 0.into(),
         writer: None,
         io: Default::default(),
     });

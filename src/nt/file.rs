@@ -15,15 +15,14 @@ use crate::{
     vm,
 };
 use std::{
-    path::PathBuf,
     ffi::CString,
     fs::Metadata,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering::Relaxed},
 };
 
 const ATTR_DIRECTORY: u32 = 0x10;
@@ -292,7 +291,7 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
         shared: ours.is_some(),
         listing: Mutex::new(None),
         watcher: Mutex::new(None),
-        doomed: options & 0x1000 != 0 && dev.is_none(),
+        doomed: (if options & 0x1000 != 0 && dev.is_none() { ON_CLOSE } else { 0 }).into(),
         writer: writer.map(Arc::new),
         io: io::Io::new(options),
     };
@@ -446,16 +445,36 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
 /// Called with the last handle.
 pub fn closed(t: &mut ob::Tables, f: &File) {
     watch::closed(t, f);
-    if f.doomed && let Ok(name) = remove(f) {
+    if f.doomed.load(Relaxed) != 0 && let Ok(name) = remove(f) {
         let done = watch::changed(watch::REMOVED, f.dir, &name);
         done.iter().for_each(|r| io::finish_in(t, r));
     }
 }
 
-/// Removes a file by the name it has now; it may have got another since it was opened, and some
-/// other file its old one. Returns the name.
+/// Why a file goes with its last handle: somebody asked for it, or it was opened that way.
+const ASKED: u8 = 1;
+const ON_CLOSE: u8 = 8;
+
+/// What is to become of a file with its last handle, from the flags of a request (DELETE and
+/// ON_CLOSE). Each of the two reasons is taken back on its own.
+fn doom(was: u8, flags: u8) -> Result<u8> {
+    let bit = if flags & ON_CLOSE != 0 { ON_CLOSE } else { ASKED };
+    match flags & 1 {
+        // Only who opened it that way has this to change.
+        _ if bit & !was & ON_CLOSE != 0 => Err(NOT_SUPPORTED),
+        0 => Ok(was & !bit),
+        _ => Ok(was | bit),
+    }
+}
+
+/// The name that a file has now; it may have got another since it was opened, and some other
+/// file its old one.
+fn current(f: &File) -> std::io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", f.fd.as_raw_fd()))
+}
+
 fn remove(f: &File) -> std::io::Result<PathBuf> {
-    let now = std::fs::read_link(format!("/proc/self/fd/{}", f.fd.as_raw_fd()))?;
+    let now = current(f)?;
     if f.dir { std::fs::remove_dir(&now)? } else { std::fs::remove_file(&now)? }
     Ok(now)
 }
@@ -571,6 +590,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
             b.0.extend(standard(&m).0);
             (named(b.q(m.ino()).d(0).d(0x1F_01FF).q(*pos).d(0x20).d(0)), true)
         }
+        // Not compressed.
+        28 => (b.q(sizes(&m).0).q(0), false),
         34 => (network(&m), false),
         35 => (b.d(attributes(&m)).d(reparse::tag(&f.host, &m)), false),
         // No streams but the unnamed one.
@@ -584,11 +605,15 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // Remote protocol, case sensitivity.
         55 => return Err(INVALID_PARAMETER),
         71 => (b.d(0), false),
+        58 => {
+            let n = super::mount::DEVICE;
+            (b.d(2 * n.len() as u32).wide(n), true)
+        }
         // Is it on another machine?
         51 => (b.b(0), false),
         // Space that is set aside for the system: none.
         74 => (b.d(0), false),
-        41 => (b.d(f.io.modes.load(std::sync::atomic::Ordering::Relaxed)), false),
+        41 => (b.d(f.io.modes.load(Relaxed)), false),
         c => {
             gap!("NtQueryInformationFile class {c}");
             return Err(INVALID_INFO_CLASS);
@@ -635,8 +660,9 @@ fn set(cx: &mut Cx) -> Result<Status> {
             let ts = [spec(t[1]), spec(t[2])];
             host_ok(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), ts.as_ptr(), 0) })?;
         }
-        10 | 65 => {
-            // FileRenameInformation(Ex): flags or a boolean, root, name.
+        10 | 65 | 11 | 72 => {
+            let link = matches!(class, 11 | 72);
+            // Flags or a boolean, root, name.
             let (replace, root, n): (u32, u64, u32) =
                 unsafe { (vm::read(buf), vm::read(buf + 8), vm::read(buf + 16)) };
             let w: Vec<u16> =
@@ -649,26 +675,47 @@ fn set(cx: &mut Cx) -> Result<Status> {
             } else {
                 format!("{}\\{name}", f.path.rsplit_once('\\').map_or("", |p| p.0))
             };
-            let to = fs::resolve(&to)?;
-            if to.symlink_metadata().is_ok() && replace & 1 == 0 && to != f.host {
-                return Err(OBJECT_NAME_COLLISION);
+            let host = |e: std::io::Error| from_errno(e.raw_os_error().unwrap_or(0));
+            let (from, to) = (current(&f).map_err(host)?, fs::resolve(&to)?);
+            if link && f.dir {
+                return Err(FILE_IS_A_DIRECTORY);
             }
-            std::fs::rename(&f.host, &to).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
-            if f.host.parent() == to.parent() {
-                watch::report(watch::OLD_NAME, f.dir, &f.host);
-                watch::report(watch::NEW_NAME, f.dir, &to);
+            if to != from && to.symlink_metadata().is_ok() {
+                if replace & 1 == 0 {
+                    return Err(OBJECT_NAME_COLLISION);
+                }
+                if link {
+                    std::fs::remove_file(&to).map_err(host)?;
+                }
+            }
+            if link {
+                if to != from {
+                    std::fs::hard_link(&from, &to).map_err(host)?;
+                    watch::report(watch::ADDED, false, &to);
+                }
             } else {
-                watch::report(watch::REMOVED, f.dir, &f.host);
-                watch::report(watch::ADDED, f.dir, &to);
+                std::fs::rename(&from, &to).map_err(host)?;
+                if from.parent() == to.parent() {
+                    watch::report(watch::OLD_NAME, f.dir, &from);
+                    watch::report(watch::NEW_NAME, f.dir, &to);
+                } else {
+                    watch::report(watch::REMOVED, f.dir, &from);
+                    watch::report(watch::ADDED, f.dir, &to);
+                }
             }
         }
         13 | 64 => {
-            // The name goes at once; the content lives until the last handle is closed.
-            let on = unsafe { vm::read::<u8>(buf) } & 1 != 0;
-            if on {
-                let name = remove(&f).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
-                watch::report(watch::REMOVED, f.dir, &name);
+            // A boolean, or the low byte of the flags.
+            let flags: u8 = unsafe { vm::read(buf) };
+            let flags = if class == 13 { u8::from(flags != 0) } else { flags };
+            let now = doom(f.doomed.load(Relaxed), flags)?;
+            if now & ASKED != 0 && f.dir {
+                let host = |e: std::io::Error| from_errno(e.raw_os_error().unwrap_or(0));
+                if current(&f).and_then(std::fs::read_dir).map_err(host)?.next().is_some() {
+                    return Err(DIRECTORY_NOT_EMPTY);
+                }
             }
+            f.doomed.store(now, Relaxed);
         }
         14 => *f.pos.lock() = unsafe { vm::read(buf) },
         19 => {}
@@ -952,7 +999,18 @@ fn control(cx: &mut Cx) -> Result<Status> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fits, is_volume, pages};
+    use super::{ASKED, ON_CLOSE, doom, fits, is_volume, pages};
+    #[test]
+    fn a_deletion_is_taken_back_by_the_way_it_was_asked_for() {
+        assert_eq!(doom(0, 1), Ok(ASKED));
+        assert_eq!(doom(ASKED, 0), Ok(0));
+        assert_eq!(doom(ON_CLOSE, 0), Ok(ON_CLOSE));
+        // With POSIX semantics and no regard to the read-only attribute.
+        assert_eq!(doom(0, 0x13), Ok(ASKED));
+        assert_eq!(doom(ON_CLOSE | ASKED, ON_CLOSE), Ok(ASKED));
+        assert_eq!(doom(0, ON_CLOSE | 1), Err(crate::status::NOT_SUPPORTED));
+    }
+
     #[test]
     fn page_lists() {
         let sizes = |n| pages(n, |i| i).iter().map(|p| (p.iov_base as u64, p.iov_len)).collect::<Vec<_>>();

@@ -134,8 +134,8 @@ pub struct File {
     pub listing: crate::lock::Mutex<Option<(Vec<String>, usize)>>,
     /// Whether changes in the directory are of interest to who opened it.
     pub watcher: crate::lock::Mutex<Option<Arc<crate::nt::watch::Watcher>>>,
-    /// To be deleted with the last handle.
-    pub doomed: bool,
+    /// Why it is to be deleted with the last handle, if it is.
+    pub doomed: std::sync::atomic::AtomicU8,
     /// Set if it is open for writing.
     pub writer: Option<Arc<crate::nt::section::Writer>>,
     pub io: Io,

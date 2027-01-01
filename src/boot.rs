@@ -128,7 +128,7 @@ fn std_handles() -> Result<()> {
             shared: true,
             listing: Default::default(),
             watcher: Default::default(),
-            doomed: false,
+            doomed: 0.into(),
             writer: None,
             io: Default::default(),
         };
