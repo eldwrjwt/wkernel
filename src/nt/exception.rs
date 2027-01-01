@@ -44,7 +44,7 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
     if f.read_processor(sig) {
         return;
     }
-    let mut info = vec![];
+    let (mut info, mut at) = (vec![], None);
     let trap = if sig == arch::TRAP_SIGNAL { f.trap() } else { None };
     let status = match sig {
         _ if let Some(t) = trap => match t {
@@ -71,6 +71,10 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
             arch::Trap::Debug => {
                 f.set_ret(0);
                 return;
+            }
+            arch::Trap::Break(pc) => {
+                (info, at) = (vec![0], Some(pc));
+                0x8000_0003
             }
         },
         libc::SIGSEGV if let Some(privileged) = f.is_privileged() => {
@@ -104,7 +108,7 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
             0x8000_0003
         }
     };
-    raise_here(f, status, &info);
+    raise_here(f, status, &info, at);
 }
 
 /// 32-bit code has made a system call of the host's. Of Windows' there are none for it.
@@ -113,10 +117,11 @@ pub fn refused_call(f: &mut Frame) {
         say!("wkernel: a system call from 32-bit code");
         process::exit(ILLEGAL_INSTRUCTION);
     }
-    raise_here(f, ACCESS_VIOLATION, &[0, u64::MAX]);
+    raise_here(f, ACCESS_VIOLATION, &[0, u64::MAX], None);
 }
 
-fn raise_here(f: &mut Frame, status: Status, info: &[u64]) {
+/// `at` is where, if that is not where the program goes on.
+fn raise_here(f: &mut Frame, status: Status, info: &[u64], at: Option<u64>) {
     if crate::log::trace() || status == ILLEGAL_INSTRUCTION {
         say!("exception {status:#010x} {info:x?} at {}", boot::symbol(f.pc()));
         say!("    {}", f.dump());
@@ -125,7 +130,7 @@ fn raise_here(f: &mut Frame, status: Status, info: &[u64]) {
     LAST.set((status, f.pc(), info.get(1).copied().unwrap_or(0)));
     let mut rec = [0u8; RECORD_SIZE];
     rec[..4].copy_from_slice(&status.to_le_bytes());
-    rec[16..24].copy_from_slice(&f.pc().to_le_bytes());
+    rec[16..24].copy_from_slice(&at.unwrap_or(f.pc()).to_le_bytes());
     rec[24..28].copy_from_slice(&(info.len() as u32).to_le_bytes());
     for (i, v) in info.iter().enumerate() {
         rec[32 + 8 * i..40 + 8 * i].copy_from_slice(&v.to_le_bytes());

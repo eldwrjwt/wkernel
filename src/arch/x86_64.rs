@@ -14,7 +14,6 @@ pub use entry::{
     ENTRY_SLOT, call_on, close_kernel, entry, handler, is_narrow, open_kernel, protect, rewrite, set_stack, sigreturn,
     stack,
 };
-#[cfg_attr(not(test), allow(unused_imports))]
 pub use entry::{narrow_runs, set_narrow};
 use entry::{Entry, SEGMENTS};
 
@@ -32,6 +31,12 @@ pub const CONTEXT_SIZE: usize = 0x4D0;
 const CONTEXT_FULL: u32 = 0x0010_000B;
 pub const CONTEXT_FLAGS: usize = 0x30;
 const CTX_FLAGS: usize = CONTEXT_FLAGS;
+/// What is in a CONTEXT, by the flags for it: for control, integers, segments, the x87 and SSE
+/// units, debugging.
+pub const CONTEXT_PARTS: &[(u32, std::ops::Range<usize>)] = &[
+    (1, 0x38..0x3A), (1, 0x42..0x48), (1, 0x98..0xA0), (1, 0xF8..0x100), (2, 0x78..0x98), (2, 0xA0..0xF8),
+    (4, 0x3A..0x42), (8, 0x34..0x38), (8, 0x100..0x300), (0x10, 0x48..0x78),
+];
 const CTX_FLTSAVE: usize = 0x100;
 
 /// CONTEXT offsets of the integer registers and the matching `gregs` index.
@@ -126,8 +131,10 @@ impl Frame {
     pub fn sp(&self) -> u64 {
         self.reg(REG_RSP)
     }
+    /// Only the table and the place in it count. The stubs for 32-bit code have in the upper half
+    /// how wow64cpu.dll is to pass the arguments on.
     pub fn syscall_number(&self) -> u32 {
-        self.reg(REG_RAX) as u32
+        self.reg(REG_RAX) as u32 & 0x3FFF
     }
     pub fn arg(&self, i: usize) -> u64 {
         match i {
@@ -238,10 +245,16 @@ impl Frame {
             0x29 => super::Trap::FailFast(self.reg(REG_RCX)),
             0x2C => super::Trap::Assert,
             0x2D => {
-                // An `int3` follows, which the kernel skips too.
-                self.set_reg(REG_RIP, pc + 3);
-                let (service, text, len) = (self.reg(REG_RAX), self.reg(REG_RCX), self.reg(REG_RDX) & 0xFFFF);
-                if service == 1 { super::Trap::Print(text, len) } else { super::Trap::Debug }
+                let (service, text, len) = (self.reg(REG_RAX) as u32, self.reg(REG_RCX), self.reg(REG_RDX) & 0xFFFF);
+                let serves = (1..=5).contains(&service);
+                // An `int3` follows, which the kernel skips too. If there is no such service, this is
+                // a breakpoint, and as after one of a byte, a byte back from where it is reported.
+                self.set_reg(REG_RIP, pc + if serves { 3 } else { 1 });
+                match service {
+                    1 => super::Trap::Print(text, len),
+                    _ if serves => super::Trap::Debug,
+                    _ => super::Trap::Break(pc + 2),
+                }
             }
             _ => return None,
         })
@@ -406,6 +419,35 @@ pub const EXCEPTION_FRAME_SIZE: u64 = 0x5C0;
 pub fn decode_stub(code: &[u8]) -> Option<u32> {
     let n = code.strip_prefix(&[0x4C, 0x8B, 0xD1, 0xB8])?;
     Some(u32::from_le_bytes(n.get(..4)?.try_into().ok()?))
+}
+
+/// Where registers are in the CONTEXT of 32 bits, the other one, and how many bytes they have there.
+const NARROW: [(usize, usize, usize); 12] = [
+    (0x9C, 0xB0, 4), (0xA0, 0xA8, 4), (0xA4, 0x90, 4), (0xA8, 0x88, 4), (0xAC, 0x80, 4), (0xB0, 0x78, 4),
+    (0xB4, 0xA0, 4), (0xB8, 0xF8, 4), (0xBC, 0x38, 2), (0xC0, 0x44, 4), (0xC4, 0x98, 4),
+    // What `fxsave` writes.
+    (0xCC, CTX_FLTSAVE, 512),
+];
+/// Writes the registers of a thread that is in 32-bit code to a CONTEXT of 32 bits. False if it is
+/// in other code.
+pub fn narrow_context(ctx: &[u8], narrow: &mut [u8]) -> bool {
+    if ctx[0x38..0x3A] != (NARROW_CS as u16).to_le_bytes() {
+        return false;
+    }
+    for (to, from, n) in NARROW {
+        narrow[to..to + n].copy_from_slice(&ctx[from..from + n]);
+    }
+    true
+}
+/// The other way round. The thread stays in 32-bit code.
+pub fn set_narrow_context(ctx: &mut [u8], narrow: &[u8]) {
+    for (from, to, n) in NARROW.into_iter().filter(|r| r.1 != 0x38) {
+        // The upper halves of registers are not there for such code.
+        ctx[to..to + n.next_multiple_of(8).min(if to == 0x44 { 4 } else { 512 })].fill(0);
+        ctx[to..to + n].copy_from_slice(&narrow[from..from + n]);
+    }
+    ctx[0x34..0x38].copy_from_slice(&narrow[0xCC + 24..0xCC + 28]);
+    ctx[CTX_FLAGS..CTX_FLAGS + 4].copy_from_slice(&CONTEXT_FULL.to_le_bytes());
 }
 
 /// Who made the processor.

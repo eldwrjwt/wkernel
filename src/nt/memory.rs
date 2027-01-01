@@ -17,23 +17,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         allocate(cx.a(0), cx.a(1), cx.a(3), cx.d(4), cx.d(5), limit, 0)
     }),
     ("NtAllocateVirtualMemoryEx", |cx| {
-        let (mut limit, mut align) = (u64::MAX, 0);
-        for i in 0..u64::from(cx.d(6)) {
-            let p = cx.a(5) + 16 * i;
-            let (kind, v): (u64, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
-            match kind & 0xFF {
-                1 => unsafe {
-                    let [_, high, a] = vm::read::<[u64; 3]>(v);
-                    if high != 0 {
-                        limit = high;
-                    }
-                    align = a;
-                },
-                // NUMA node and attribute flags do not change what is allocated.
-                2 | 5 => {}
-                k => gap!("extended memory parameter {k}"),
-            }
-        }
+        let (limit, align) = requirements(cx.a(5), cx.d(6));
         allocate(cx.a(0), cx.a(1), cx.a(2), cx.d(3), cx.d(4), limit, align)
     }),
     ("NtFreeVirtualMemory", |cx| {
@@ -117,6 +101,27 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
 ];
 
+/// The highest address and the alignment that extended parameters ask for.
+pub fn requirements(list: u64, n: u32) -> (u64, u64) {
+    let (mut limit, mut align) = (u64::MAX, 0);
+    for p in (0..u64::from(n)).map(|i| list + 16 * i) {
+        let (kind, v): (u64, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
+        match kind & 0xFF {
+            1 => unsafe {
+                let [_, high, a] = vm::read::<[u64; 3]>(v);
+                if high != 0 {
+                    limit = high;
+                }
+                align = a;
+            },
+            // NUMA node and attribute flags do not change what is allocated.
+            2 | 5 => {}
+            k => gap!("extended memory parameter {k}"),
+        }
+    }
+    (limit, align)
+}
+
 /// Runs a change of an address space in the process that has it.
 pub fn in_process<R: Send + 'static>(
     h: u64,
@@ -172,6 +177,7 @@ impl Landing {
 #[allow(clippy::too_many_arguments)]
 fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, align: u64) -> Result<Status> {
     let (addr, size): (u64, u64) = unsafe { (vm::read(pbase), vm::read(psize)) };
+    note!("wants {addr:#x}+{size:#x} up to {limit:#x} by {align:#x}");
     if size == 0 {
         return Err(INVALID_PARAMETER);
     }
@@ -184,7 +190,12 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
             vm.replace(addr, align_up(size, PAGE), prot, MEM_PRIVATE)?;
             (addr, align_up(size, PAGE))
         } else if kind & MEM_RESERVE != 0 || addr == 0 {
-            let b = vm.reserve(addr, size, prot, MEM_PRIVATE, limit, align)?;
+            let high = if addr == 0 && kind & MEM_TOP_DOWN != 0 { vm.highest_free(size, limit, align)? } else { addr };
+            // The host may have something at the highest free place.
+            let b = match vm.reserve(high, size, prot, MEM_PRIVATE, limit, align) {
+                Err(_) if high != addr => vm.reserve(addr, size, prot, MEM_PRIVATE, limit, align)?,
+                r => r?,
+            };
             if kind & MEM_WRITE_WATCH != 0 {
                 vm.watch(b);
                 kernel::me().watches.store(true, std::sync::atomic::Ordering::Release);

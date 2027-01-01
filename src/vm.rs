@@ -47,6 +47,7 @@ pub const MEM_PRESERVE_PLACEHOLDER: u32 = 2;
 pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_PRIVATE: u32 = 0x2_0000;
 pub const MEM_MAPPED: u32 = 0x4_0000;
+pub const MEM_TOP_DOWN: u32 = 0x10_0000;
 pub const MEM_WRITE_WATCH: u32 = 0x20_0000;
 pub const MEM_IMAGE: u32 = 0x100_0000;
 
@@ -140,6 +141,8 @@ pub struct Vm {
     regions: BTreeMap<u64, Region>,
     /// Where images are that are still as in their files, until the process first runs.
     pub fresh: Vec<u64>,
+    /// There is a 32-bit program: addresses are looked for from the lowest.
+    low: bool,
 }
 
 pub fn align_up(v: u64, a: u64) -> u64 {
@@ -225,6 +228,15 @@ pub fn drop_view(at: u64, size: u64) {
 }
 
 impl Vm {
+    /// Makes this the address space of a 32-bit program.
+    pub fn set_low(&mut self) {
+        self.low = true;
+    }
+    /// The highest address for what the kernel makes for the program itself.
+    pub fn highest(&self) -> u64 {
+        if self.low { u32::MAX.into() } else { GUEST_END - 1 }
+    }
+
     fn find(&self, addr: u64) -> Option<(u64, &Region)> {
         let (&b, r) = self.regions.range(..=addr).next_back()?;
         (addr < b + r.size).then_some((b, r))
@@ -271,7 +283,7 @@ impl Vm {
             base
         } else {
             let align = align.max(GRAIN);
-            let mut at = align_up(if limit < SEARCH { LOWEST } else { SEARCH }, align);
+            let mut at = align_up(if self.low || limit < SEARCH { LOWEST } else { SEARCH }, align);
             loop {
                 if at + size - 1 > limit {
                     return Err(NO_MEMORY);
@@ -291,6 +303,21 @@ impl Vm {
         self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None, placeholder: Placeholder::No });
         Ok(base)
     }
+    /// The highest free place for a range up to `limit`. Somebody may still have to be asked for it.
+    pub fn highest_free(&self, size: u64, limit: u64, align: u64) -> Result<u64> {
+        let (size, align) = (align_up(size, PAGE), align.max(GRAIN));
+        let mut end = limit.min(GUEST_END - 1) + 1;
+        loop {
+            let at = end.checked_sub(size).ok_or(NO_MEMORY)? & !(align - 1);
+            if at < LOWEST {
+                return Err(NO_MEMORY);
+            }
+            match self.regions.range(..at + size).next_back().filter(|(b, r)| **b + r.size > at) {
+                Some((&b, _)) => end = b,
+                None => return Ok(at),
+            }
+        }
+    }
     /// Has writes to a new region watched.
     pub fn watch(&mut self, base: u64) {
         if let Some(r) = self.regions.get_mut(&base) {
@@ -299,7 +326,7 @@ impl Vm {
     }
 
     pub fn alloc(&mut self, addr: u64, size: u64, protect: u32) -> Result<u64> {
-        let b = self.reserve(addr, size, protect, MEM_PRIVATE, u64::MAX, 0)?;
+        let b = self.reserve(addr, size, protect, MEM_PRIVATE, self.highest(), 0)?;
         self.commit(b, align_up(size, PAGE), protect)?;
         Ok(b)
     }
@@ -813,6 +840,20 @@ fn missing(p: u64) -> ! {
 mod tests {
     use super::*;
     use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+    #[test]
+    fn from_the_top_down() {
+        let mut vm = Vm::default();
+        let limit = 0x7FFE_FFFF;
+        let at = vm.highest_free(0x1_2000, limit, 0).unwrap();
+        assert_eq!(at, 0x7FFD_0000);
+        assert_eq!(vm.reserve(at, 0x1_2000, PAGE_READWRITE, MEM_PRIVATE, u64::MAX, 0), Ok(at));
+        // Right below, where it begins at a multiple of the granularity.
+        assert_eq!(vm.highest_free(PAGE, limit, 0), Ok(0x7FFC_0000));
+        assert_eq!(vm.highest_free(PAGE, limit, 0x100_0000), Ok(0x7F00_0000));
+        assert_eq!(vm.highest_free(limit, limit, 0), Err(NO_MEMORY));
+        vm.release(at, 0).unwrap();
+    }
 
     #[test]
     fn pages_as_runs() {

@@ -30,6 +30,13 @@ pub const TABLE: &[(&str, Handler)] = &[
             }
             return reply(cx.a(3), cx.d(4), cx.a(5), &build().0);
         }
+        if matches!(cx.d(0), 0xB5 | 0xE6) {
+            let h: u64 = cx.at(1)?;
+            let own = if h == 0 { None } else { Some(super::narrow::peb(&*super::process::target(h)?) != 0) };
+            let r = reply(cx.a(3), cx.d(4), cx.a(5), &architectures(own).0);
+            // The caller asks for the size with another error in mind.
+            return r.map_err(|_| BUFFER_TOO_SMALL);
+        }
         query(cx.d(0), cx.a(3), cx.d(4), cx.a(5))
     }),
     ("NtSetSystemInformation", |cx| {
@@ -243,6 +250,24 @@ fn superfetch(buf: u64, len: u32, ret: u64) -> Result<Status> {
     Ok(SUCCESS)
 }
 
+/// SystemSupportedProcessorArchitectures and its second form: the machines that programs can be for,
+/// and for which of them a process is, if it is about one; then the end of the list.
+fn architectures(narrow: Option<bool>) -> Blob {
+    const KERNEL: u32 = 1;
+    const USER: u32 = 2;
+    const NATIVE: u32 = 4;
+    const PROCESS: u32 = 8;
+    const WOW64: u32 = 0x10;
+    let own = |is| if narrow == Some(is) { PROCESS } else { 0 };
+    let one = |b: Blob, machine: u16, flags: u32| b.d(u32::from(machine) | flags << 16);
+    let b = one(Blob::default(), arch::MACHINE, KERNEL | USER | NATIVE | own(false));
+    match super::narrow::machine() {
+        Some(m) => one(b, m, USER | WOW64 | own(true)),
+        None => b,
+    }
+    .d(0)
+}
+
 fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
     let (n, pages) = (processors(), memory_pages());
     let mask = u64::MAX >> (64 - n);
@@ -259,7 +284,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             .d(GRAIN as u32)
             .d(0)
             .q(GRAIN)
-            .q(GUEST_END - GRAIN - 1)
+            .q(if class == 0x3E { super::narrow::highest() } else { GUEST_END - GRAIN - 1 })
             .q(mask)
             .b(n as u8)
             .zero(7),
@@ -268,7 +293,8 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             // Kept, since in a virtual machine asking the processor is slow.
             static LEVEL: OnceLock<(u16, u16)> = OnceLock::new();
             let (level, revision) = *LEVEL.get_or_init(arch::processor_level);
-            b.w(arch::PROCESSOR_ARCHITECTURE).w(level).w(revision).w(n as u16).d(0)
+            // To 32-bit programs it is one for x86, whatever it is.
+            b.w(if class == 1 { arch::PROCESSOR_ARCHITECTURE } else { 0 }).w(level).w(revision).w(n as u16).d(0)
         }
         // SystemTimeOfDayInformation
         3 => {
@@ -349,9 +375,6 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             use crate::km::pnp::*;
             b.q(SCREEN).d(WIDTH).d(HEIGHT).d(WIDTH).d(0).d(4).d(0)
         }
-        // SystemSupportedProcessorArchitectures and its second form: the native machine, for
-        // kernel, user mode and processes; then the end of the list.
-        0xB5 | 0xE6 => b.d(u32::from(arch::MACHINE) | 0xF << 16).d(0),
         // SystemManufacturingInformation: not in a factory. SystemVsmProtectionInformation,
         // SystemFlags2Information: nothing of it.
         0x9D => b.zero(24),
@@ -396,9 +419,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             return Err(INVALID_INFO_CLASS);
         }
     };
-    let status = reply(buf, len, ret, &b.0);
-    // The caller of these two asks for the size with another error in mind.
-    if matches!(class, 0xB5 | 0xE6) && status.is_err() { Err(BUFFER_TOO_SMALL) } else { status }
+    reply(buf, len, ret, &b.0)
 }
 
 #[cfg(test)]

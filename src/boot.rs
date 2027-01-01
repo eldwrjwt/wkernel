@@ -48,6 +48,7 @@ pub fn prepare() -> Result<()> {
     crate::gpu::host::answer();
     crate::km::init()?;
     let _ = SYSTEM.set((image.clone(), image.pe.exports(&mem)?.into_iter().collect()));
+    nt::narrow::prepare();
     shared_data()?;
     nt::etw::at_boot();
     Ok(())
@@ -95,7 +96,9 @@ pub fn trace_callers(sp: u64) {
 /// What looks like the addresses that calls return to, from `sp` up to the stack's end.
 pub fn callers(sp: u64) -> impl Iterator<Item = u64> {
     let end = kernel::vm().query(sp).map_or(sp, |i| i.base + i.size);
-    let words = (sp..end.saturating_sub(7)).step_by(8).map(|p| unsafe { vm::read::<u64>(p) });
+    let narrow = crate::nt::narrow::is_stack(sp);
+    let word = move |p| unsafe { if narrow { vm::read::<u32>(p).into() } else { vm::read::<u64>(p) } };
+    let words = (sp..end.saturating_sub(7)).step_by(if narrow { 4 } else { 8 }).map(word);
     words.filter(|a| returns_to(*a))
 }
 
@@ -397,7 +400,8 @@ fn map_api_sets() -> Result<u64> {
 }
 
 fn new_peb(image: u64, pe: &Pe, params: u64) -> Result<u64> {
-    let peb = kernel::vm().alloc(0, PAGE, PAGE_READWRITE)?;
+    // The second page is for that of 32 bits.
+    let peb = kernel::vm().alloc(0, if nt::narrow::here() { 2 * PAGE } else { PAGE }, PAGE_READWRITE)?;
     unsafe {
         // The bit field: relocated image, protected process, and whether that is the light form.
         // user32 tells win32k what it finds here, which refuses a process that is wrong.
@@ -426,6 +430,9 @@ fn new_peb(image: u64, pe: &Pe, params: u64) -> Result<u64> {
         vm::write(peb + 0x130, u32::from(pe.subsystem_version.1));
         vm::write(peb + 0x2C0, me().session.load(Relaxed));
     }
+    if nt::narrow::here() {
+        nt::narrow::fill_peb(peb)?;
+    }
     Ok(peb)
 }
 
@@ -443,23 +450,26 @@ pub fn populate(plan: Plan) -> Result<(arch::Start, u64)> {
         let teb = thread::new_teb(0, (0, 0, 0))?;
         return Ok((arch::Start { pc: 0, sp: 0, args: [0; 2], teb }, 0));
     }
+    nt::narrow::begin(&plan.exe)?;
     let (image, _) = section::map_fresh(&section::image(&plan.host)?, &plan.path)?;
     let system = &SYSTEM.get().ok_or(UNSUCCESSFUL)?.0;
     let (ntdll, _) = section::map_fresh(system, NTDLL)?;
     p.image.store(image, Release);
     p.ntdll.store(ntdll, Release);
+    if nt::narrow::begun() {
+        nt::narrow::map_system((ntdll, &system.pe))?;
+    }
     let peb = new_peb(image, &plan.exe, (plan.params)()?)?;
     p.peb.store(peb, Release);
     let entry = image + u64::from(plan.exe.entry);
-    let stack = thread::new_stack(plan.exe.stack_reserve, plan.exe.stack_commit)?;
-    let teb = thread::new_teb(peb, stack)?;
+    let own = nt::narrow::peb(p);
+    let first = thread::prepare(peb, entry, if own == 0 { peb } else { own }, (plan.exe.stack_reserve, plan.exe.stack_commit))?;
     // InitialThread, for which the loader puts the start of .NET in the place of the entry point.
-    unsafe { vm::write(teb + 0x17EE, 0x400u16) };
-    let first = if plan.bare {
-        arch::Start { pc: entry, sp: arch::entry_sp(stack.0), args: [peb, 0], teb }
-    } else {
-        thread::first_frame(stack.0, entry, peb, teb)?
-    };
+    thread::set_flags(first.teb, 0x400);
+    if plan.bare && own == 0 {
+        let sp = arch::entry_sp(unsafe { vm::read(first.teb + 8) });
+        return Ok((arch::Start { pc: entry, sp, args: [peb, 0], ..first }, entry));
+    }
     Ok((first, entry))
 }
 
@@ -474,7 +484,7 @@ fn namespace(alone: bool) {
     ];
     if alone {
         dirs.extend([
-            r"\KnownDlls", r"\BaseNamedObjects", r"\BaseNamedObjects\Restricted", r"\Windows", r"\RPC Control",
+            r"\KnownDlls", r"\KnownDlls32", r"\BaseNamedObjects", r"\BaseNamedObjects\Restricted", r"\Windows", r"\RPC Control",
             r"\Sessions", r"\Sessions\0", r"\Sessions\0\BaseNamedObjects", r"\Sessions\0\DosDevices",
         ]);
     }
@@ -495,6 +505,7 @@ fn namespace(alone: bool) {
     if alone {
         links.extend([
             (r"\KnownDlls\KnownDllPath", r"C:\Windows\System32"),
+            (r"\KnownDlls32\KnownDllPath", r"C:\Windows\SysWOW64"),
             (r"\BaseNamedObjects\Global", r"\BaseNamedObjects"),
             (r"\BaseNamedObjects\Local", r"\BaseNamedObjects"),
         ]);
@@ -574,7 +585,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
         namespace(!first);
         let (host, path) = locate(&program)?;
         let exe = section::image(&host)?;
-        if !exe.pe.runs() {
+        if !nt::narrow::runs(&exe.pe) {
             return Err(INVALID_IMAGE_FORMAT);
         }
         // The session manager starts copies of itself by the name it was given.

@@ -92,33 +92,45 @@ pub fn alone(p: &Process, ms: u32) -> bool {
 fn thread_data(cx: &Cx, p: &Process) -> Result<Status> {
     /// ThreadLocalStoragePointer.
     const VECTOR: u64 = 0x58;
+    const NARROW_VECTOR: u64 = super::narrow::TEB + 0x2C;
+    /// This is about the 32-bit side: pointers in its TEB and in its vectors have half the size.
+    const NARROW: u32 = 1;
     const TAKEN: u32 = 2;
     if !p.is_me() {
         return Err(NOT_SUPPORTED);
     }
     // PROCESS_TLS_INFORMATION: flags, operation, entries, index or length of the old vector.
-    let [_, whole, n, index] = cx.at::<[u32; 4]>(2)?;
+    let [flags, whole, n, index] = cx.at::<[u32; 4]>(2)?;
     if (cx.d(3) as usize) < 16 + 24 * n as usize {
         return Err(INFO_LENGTH_MISMATCH);
     }
+    let narrow = flags & NARROW != 0 && super::narrow::here();
+    let (vector, size) = if narrow { (NARROW_VECTOR, 4) } else { (VECTOR, 8) };
     let mut entries = (0..u64::from(n)).map(|i| cx.a(2) + 16 + 24 * i);
     for t in p.threads() {
         // A thread without a vector has not got as far as making its own.
         if t.teb == 0 {
             continue;
         }
-        let slot = t.teb + VECTOR;
-        let old: u64 = unsafe { read(slot) };
+        let slot = t.teb + vector;
+        let old: u64 = unsafe { if narrow { read::<u32>(slot).into() } else { read(slot) } };
         if old == 0 {
             continue;
         }
         let e = entries.next().ok_or(INFO_LENGTH_MISMATCH)?;
-        let (new, slot) = (unsafe { read::<u64>(e + 8) }, if whole != 0 { slot } else { old + 8 * u64::from(index) });
+        let (new, slot) = (unsafe { read::<u64>(e + 8) }, if whole != 0 { slot } else { old + size * u64::from(index) });
         unsafe {
             if whole != 0 && old != slot {
-                vm::copy(new, old, 8 * index as usize);
+                vm::copy(new, old, size as usize * index as usize);
             }
-            let was = vm::swap(slot, new);
+            let was = if narrow {
+                // Only the loader changes it, for which there is a lock.
+                let was = read::<u32>(slot);
+                write(slot, new as u32);
+                was.into()
+            } else {
+                vm::swap(slot, new)
+            };
             // A pointer to itself stands for no vector.
             write(e + 8, if was == slot { 0 } else { was });
             write(e + 16, u64::from(t.tid));
@@ -243,8 +255,10 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let u = usage::of_process(&p);
             b.q(p.started).q(p.used.lock()[0]).q(u.kernel).q(u.user)
         }
-        // Debug port, WOW64 information, debug object.
-        7 | 26 => b.q(0),
+        // Debug port.
+        7 => b.q(0),
+        // The PEB for 32 bits, if it has one.
+        26 => b.q(super::narrow::peb(&p)),
         // Owner: whoever created it, until a console host takes over. csrss accepts new
         // processes from their owner only.
         49 => b.q(p.parent.into()),
@@ -503,7 +517,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
     let job = super::job::inherited(&parent, pflags & BREAKAWAY != 0)?;
     let host = crate::fs::resolve(&image)?;
     let exe = section::image(&host)?;
-    if !exe.pe.runs() {
+    if !super::narrow::runs(&exe.pe) {
         return Err(0xC000_0131);
     }
     if exe.pe.characteristics & 0x2000 != 0 {
@@ -575,7 +589,13 @@ fn create(cx: &mut Cx) -> Result<Status> {
         g.unref(h.id);
         drop(g);
         let peb = p.peb.load(Acquire);
-        p.run(move || unsafe { write(read::<u64>(peb + 0x20) + 0x10, own) })?;
+        let other = super::narrow::peb(&p);
+        p.run(move || unsafe {
+            write(read::<u64>(peb + 0x20) + 0x10, own);
+            if other != 0 {
+                write(u64::from(read::<u32>(other + 0x10)) + super::narrow::CONSOLE, own as u32);
+            }
+        })?;
     }
     let flags = |i| Attributes::read(cx.a(i)).handle();
     let process = ob::give_held(*p.id.get().unwrap(), cx.d(2), flags(4));
@@ -595,10 +615,12 @@ fn create(cx: &mut Cx) -> Result<Status> {
         // The side-by-side assemblies that the program wants are in its manifest.
         const MANIFEST: u32 = 24;
         let pe = exe.pe.clone();
-        let (params, manifest) = p.run(move || unsafe {
+        let other = super::narrow::peb(&p);
+        let (params, others, manifest) = p.run(move || unsafe {
             let base: u64 = read(peb + 0x10);
             let found = pe.resource(vm::slice(base, pe.image_size as usize), MANIFEST, 1);
-            (read::<u64>(peb + 0x20), found.map(|(at, size)| (base + u64::from(at), size)))
+            let others = if other == 0 { 0 } else { read::<u32>(other + 0x10) };
+            (read::<u64>(peb + 0x20), others, found.map(|(at, size)| (base + u64::from(at), size)))
         })?;
         const MANIFEST_DETECTED: u32 = 8;
         // The program's file is one for another machine, but the process is not.
@@ -610,8 +632,8 @@ fn create(cx: &mut Cx) -> Result<Status> {
             write(info + 0x08, 6u32);
             write(info + 0x10, flags);
             write(info + 0x18, [file, section, params]);
-            write(info + 0x30, [0u32, 1]);
-            write(info + 0x38, [peb, 0, at, u64::from(size)]);
+            write(info + 0x30, [others, 1]);
+            write(info + 0x38, [peb, other, at, u64::from(size)]);
         }
     }
     note!("process {} thread {} of {image}", p.pid, t.tid);

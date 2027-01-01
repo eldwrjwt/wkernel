@@ -40,6 +40,9 @@ pub fn processor_identifier() -> String {
 pub const CONTEXT_SIZE: usize = 0x390;
 const CONTEXT_FULL: u32 = 0x0040_0007;
 pub const CONTEXT_FLAGS: usize = 0;
+/// What is in a CONTEXT, by the flags for it: for control, integers, the vector unit, debugging.
+pub const CONTEXT_PARTS: &[(u32, std::ops::Range<usize>)] =
+    &[(1, 0x4..0x8), (1, 0xF0..0x110), (2, 0x8..0xF0), (4, 0x110..0x318), (8, 0x318..0x390)];
 const CTX_X0: usize = 0x8;
 const CTX_SP: usize = 0x100;
 const CTX_PC: usize = 0x108;
@@ -393,6 +396,12 @@ pub fn open_kernel() {}
 pub const NARROW_MACHINE: Option<u16> = None;
 pub fn narrow_runs() -> bool {
     false
+}
+pub fn narrow_context(_: &[u8], _: &mut [u8]) -> bool {
+    false
+}
+pub fn set_narrow_context(_: &mut [u8], _: &[u8]) {
+    unreachable!()
 }
 pub fn set_narrow() {
     unreachable!()

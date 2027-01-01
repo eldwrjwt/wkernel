@@ -24,6 +24,16 @@ pub struct Start {
     pub teb: u64,
 }
 
+/// Takes over what a CONTEXT has, by its flags.
+pub fn merge_context(to: &mut [u8], from: &[u8]) {
+    let flags = |c: &[u8]| u32::from_le_bytes(*c[CONTEXT_FLAGS..].first_chunk().unwrap());
+    let both = flags(to) | flags(from);
+    for (_, r) in CONTEXT_PARTS.iter().filter(|p| flags(from) & p.0 != 0) {
+        to[r.clone()].copy_from_slice(&from[r.clone()]);
+    }
+    to[CONTEXT_FLAGS..CONTEXT_FLAGS + 4].copy_from_slice(&both.to_le_bytes());
+}
+
 /// What code asks of the kernel with a trap instruction instead of a system call.
 pub enum Trap {
     /// The process has found itself corrupted; the code says how.
@@ -32,6 +42,8 @@ pub enum Trap {
     /// Text for a debugger: address and length.
     Print(u64, u64),
     Debug,
+    /// A breakpoint, reported at this address.
+    Break(u64),
 }
 
 /// A piece of a function's code, as offsets in its image, and where the function starts.
@@ -136,6 +148,20 @@ mod tests {
         let f = ten as *const () as u64;
         let f = export_stub(f).map_or(f, |c| place(&c));
         assert_eq!(unsafe { call(f, [1, 2, 3, 4, 5, 6, 7, 8, 9, 1]) }, 1234567891);
+    }
+
+    #[test]
+    fn a_context_takes_over_what_another_has() {
+        let (mut to, mut from) = (vec![1u8; CONTEXT_SIZE], vec![2u8; CONTEXT_SIZE]);
+        to[CONTEXT_FLAGS..CONTEXT_FLAGS + 4].copy_from_slice(&0x10_0003u32.to_le_bytes());
+        from[CONTEXT_FLAGS..CONTEXT_FLAGS + 4].copy_from_slice(&0x10_0001u32.to_le_bytes());
+        merge_context(&mut to, &from);
+        let control: Vec<_> = CONTEXT_PARTS.iter().filter(|p| p.0 == 1).map(|p| p.1.clone()).collect();
+        let flags = CONTEXT_FLAGS..CONTEXT_FLAGS + 4;
+        for (i, b) in to.iter().enumerate().filter(|(i, _)| !flags.contains(i)) {
+            assert_eq!(*b == 2, control.iter().any(|r| r.contains(&i)), "{i:#x}");
+        }
+        assert_eq!(to[flags], 0x10_0003u32.to_le_bytes());
     }
 
     #[test]

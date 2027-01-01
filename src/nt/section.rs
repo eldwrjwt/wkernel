@@ -41,7 +41,8 @@ pub const TABLE: &[(&str, Handler)] = &[
         map(cx.a(1), cx.a(0), cx.a(2), cx.a(5), cx.a(6), (cx.d(8), cx.d(9)), limit)
     }),
     ("NtMapViewOfSectionEx", |cx| {
-        map(cx.a(1), cx.a(0), cx.a(2), cx.a(3), cx.a(4), (cx.d(5), cx.d(6)), u64::MAX)
+        let (limit, _) = super::memory::requirements(cx.a(7), cx.d(8));
+        map(cx.a(1), cx.a(0), cx.a(2), cx.a(3), cx.a(4), (cx.d(5), cx.d(6)), limit)
     }),
     ("NtUnmapViewOfSection", |cx| unmap(cx, 0)),
     ("NtUnmapViewOfSectionEx", |cx| unmap(cx, cx.d(2))),
@@ -149,13 +150,13 @@ pub fn make(file: Option<Arc<ob::File>>, max: u64, protect: u32, attributes: u32
     Ok(s)
 }
 
-fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u32, u32), _limit: u64) -> Result<Status> {
+fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u32, u32), limit: u64) -> Result<Status> {
     let s = section(h)?;
     let p = super::process::target(process)?;
     let want: u64 = unsafe { vm::read(pbase) };
     if let (Some(i), Some(f)) = (s.image.clone(), &s.file) {
         let (path, size) = (f.path.clone(), u64::from(i.pe.image_size));
-        let (base, status) = p.run(move || map_image(&i, &path, want))??;
+        let (base, status) = p.run(move || map_image(&i, &path, want, limit))??;
         put(pbase, base);
         put(psize, size);
         return Ok(status);
@@ -172,7 +173,7 @@ fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u
         return Err(INVALID_VIEW_SIZE);
     }
     let size = align_up(size, PAGE);
-    let base = p.run(move || view(&s, want, off_down, size, prot, fills))??;
+    let base = p.run(move || view(&s, want, off_down, size, prot, fills, limit))??;
     note!("{base:#x}+{size:#x} protect {prot:#x}");
     put(pbase, base);
     put(poff, off_down);
@@ -199,14 +200,14 @@ pub fn anonymous(size: u64) -> Result<Section> {
 
 /// Maps a part of a data section into the calling process.
 pub fn map_view(s: &Section, want: u64, offset: u64, size: u64, prot: u32) -> Result<u64> {
-    view(s, want, offset, size, prot, false)
+    view(s, want, offset, size, prot, false, u64::MAX)
 }
-/// The same, and with `fills` in the place of a placeholder.
-fn view(s: &Section, want: u64, offset: u64, size: u64, prot: u32, fills: bool) -> Result<u64> {
+/// The same, and with `fills` in the place of a placeholder, or if there is no wish up to `limit`.
+fn view(s: &Section, want: u64, offset: u64, size: u64, prot: u32, fills: bool, limit: u64) -> Result<u64> {
     let size = align_up(size, PAGE);
     let fd = s.descriptor().ok_or(INVALID_PARAMETER)?;
     let mut vm = kernel::vm();
-    let base = if fills { vm.replace(want, size, prot, MEM_MAPPED).map(|()| want) } else { vm.reserve(want, size, prot, MEM_MAPPED, u64::MAX, 0) }?;
+    let base = if fills { vm.replace(want, size, prot, MEM_MAPPED).map(|()| want) } else { vm.reserve(want, size, prot, MEM_MAPPED, limit, 0) }?;
     if let Err(e) = vm.map_file(base, size, fd, offset, prot) {
         let _ = if fills { vm.empty(base, size) } else { vm.release(base, 0) };
         return Err(e);
@@ -350,6 +351,12 @@ pub fn writer(m: &std::fs::Metadata) -> Result<Writer> {
 /// Images are not put below this, where programs have what wants to be at a certain address.
 const FIRST_IMAGE: u64 = 0x1000_0000;
 
+/// Whether an image has to be where 32 bits reach it: also those for 64 bits that want to, such as
+/// wow64cpu.dll, which both sides of a process call.
+fn is_low(pe: &Pe) -> bool {
+    pe.narrow || pe.base <= u32::MAX.into()
+}
+
 /// The shared copy of an image file, which is made if this is its first use.
 pub fn image(host: &Path) -> Result<Arc<Image>> {
     image_of(&kernel().images, host)
@@ -384,7 +391,7 @@ fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
     let size = align_up(pe.image_size.into(), GRAIN);
     let movable = pe.dirs.get(5).is_some_and(|d| d.1 != 0) && pe.dll_characteristics & 0x40 != 0;
     let place = || {
-        let next = if pe.narrow { &kernel().next_narrow } else { &kernel().next_image };
+        let next = if is_low(&pe) { &kernel().next_narrow } else { &kernel().next_image };
         let below = |n: u64| n.checked_sub(size).filter(|n| *n >= FIRST_IMAGE);
         next.try_update(AcqRel, Acquire, below).ok().map(|n| n - size)
     };
@@ -538,7 +545,7 @@ impl Stubs {
 /// Maps an image into a process that does not run yet. Until it does, its system call stubs are as
 /// in the file: who makes the process may read them and put others in their place.
 pub fn map_fresh(i: &Arc<Image>, nt: &str) -> Result<(u64, Status)> {
-    let r = map_image(i, nt, 0)?;
+    let r = map_image(i, nt, 0, u64::MAX)?;
     if let Some(s) = i.stubs.as_ref().filter(|_| r.0 == i.base) {
         let mut vm = kernel::vm();
         s.map(&mut vm, r.0, &s.original)?;
@@ -631,14 +638,15 @@ fn write_all(fd: &OwnedFd, mut data: &[u8], at: usize) -> Result<()> {
 
 /// Maps an image into the calling process. The base in its header is the one it has, so
 /// that the loader has nothing left to do.
-pub fn map_image(i: &Arc<Image>, nt: &str, want: u64) -> Result<(u64, Status)> {
+pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64, Status)> {
     let pe = &i.pe;
     let size = align_up(pe.image_size.into(), PAGE);
     let mut vm = kernel::vm();
-    let limit = if pe.narrow { u32::MAX.into() } else { u64::MAX };
+    let limit = limit.min(if is_low(pe) { u32::MAX.into() } else { GUEST_END - 1 });
     let mut reserve = |at| vm.reserve(at, size, PAGE_EXECUTE_WRITECOPY, MEM_IMAGE, limit, 0);
     let base = match want {
-        0 => reserve(i.base).or_else(|_| reserve(0))?,
+        0 if i.base + size - 1 <= limit => reserve(i.base).or_else(|_| reserve(0))?,
+        0 => reserve(0)?,
         w => reserve(w)?,
     };
     let shared = base == i.base;
@@ -688,7 +696,8 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64) -> Result<(u64, Status)> {
     drop(vm);
     crate::km::debug::mapped(nt, base);
     // STATUS_IMAGE_MACHINE_TYPE_MISMATCH
-    Ok((base, if pe.machine == arch::MACHINE { SUCCESS } else { 0x4000_000E }))
+    let fits = pe.machine == arch::MACHINE || super::narrow::here() && Some(pe.machine) == arch::NARROW_MACHINE;
+    Ok((base, if fits { SUCCESS } else { 0x4000_000E }))
 }
 
 /// A file handle and a section handle for an image, as process creation returns them.

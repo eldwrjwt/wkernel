@@ -25,6 +25,7 @@ pub mod cng;
 pub mod counterset;
 pub mod etw;
 pub mod job;
+pub mod narrow;
 mod nsi;
 pub mod firmware;
 pub mod keywatch;

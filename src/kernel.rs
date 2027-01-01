@@ -52,7 +52,7 @@ pub struct Kernel {
     pub images: Mutex<crate::nt::section::Images>,
     /// Images are placed from here down, at one address for all processes.
     pub next_image: AtomicU64,
-    /// The same for images with 32-bit addresses.
+    /// The same for images that are to have 32-bit addresses.
     pub next_narrow: AtomicU64,
     /// Uptime at which the next timer is due.
     pub next_timer: AtomicU64,
@@ -122,6 +122,8 @@ pub struct Process {
     pub peb: AtomicU64,
     pub image: AtomicU64,
     pub ntdll: AtomicU64,
+    /// Where the ntdll for 32 bits is, if the program is one.
+    pub narrow: AtomicU64,
     pub session: AtomicU32,
     /// PS_PROTECTION: type in bits 0-2, signer in bits 4-7.
     pub protection: u8,
@@ -474,6 +476,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         peb: AtomicU64::new(0),
         image: AtomicU64::new(0),
         ntdll: AtomicU64::new(0),
+        narrow: AtomicU64::new(0),
         session: AtomicU32::new(plan.session),
         protection: plan.protection,
         token: Mutex::new(plan.token.clone()),
@@ -645,6 +648,7 @@ fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
     crate::km::adopt();
     while t.suspended.load(Acquire) != 0 && !t.dying() {
         let n = t.bell.count();
+        crate::nt::thread::show_first(&start);
         if t.suspended.load(Acquire) != 0 {
             t.bell.sleep(n, None);
         }
@@ -652,6 +656,7 @@ fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
     if t.dying() {
         crate::nt::thread::exit(t.exit_code.load(Acquire));
     }
+    crate::nt::thread::take_first(&start);
     // Drivers may have been loaded meanwhile.
     crate::km::adopt();
     crate::nt::section::before_running();

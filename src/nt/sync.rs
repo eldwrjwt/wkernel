@@ -82,6 +82,16 @@ fn waited(cx: &mut Cx, wait: impl FnOnce(bool) -> Result<Status>, alertable: u32
     Ok(status)
 }
 
+fn wait_for(cx: &mut Cx, handle: impl Fn(u64, u64) -> u64) -> Result<Status> {
+    let n = u64::from(cx.d(0));
+    if n == 0 || n > 64 {
+        return Err(INVALID_PARAMETER);
+    }
+    let hs: Vec<u64> = (0..n).map(|i| handle(cx.a(1), i)).collect();
+    let (all, until, a) = (cx.d(2) == 0, deadline(cx.a(4)), cx.d(3));
+    waited(cx, |alertable| ob::wait(&hs, all, until, alertable), a)
+}
+
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateEvent", |cx| {
         create(cx, Object::Event { manual: cx.d(3) == 0, signaled: cx.d(4) & 0xFF != 0 })
@@ -203,15 +213,9 @@ pub const TABLE: &[(&str, Handler)] = &[
         let (h, until, a) = (cx.a(1), deadline(cx.a(3)), cx.d(2));
         waited(cx, |alertable| ob::wait(&[h], false, until, alertable), a)
     }),
-    ("NtWaitForMultipleObjects", |cx| {
-        let n = cx.d(0) as u64;
-        if n == 0 || n > 64 {
-            return Err(INVALID_PARAMETER);
-        }
-        let hs: Vec<u64> = (0..n).map(|i| unsafe { vm::read(cx.a(1) + 8 * i) }).collect();
-        let (all, until, a) = (cx.d(2) == 0, deadline(cx.a(4)), cx.d(3));
-        waited(cx, |alertable| ob::wait(&hs, all, until, alertable), a)
-    }),
+    ("NtWaitForMultipleObjects", |cx| wait_for(cx, |at, i| unsafe { vm::read(at + 8 * i) })),
+    // From 32-bit programs.
+    ("NtWaitForMultipleObjects32", |cx| wait_for(cx, |at, i| unsafe { vm::read::<i32>(at + 4 * i) } as u64)),
     ("NtDelayExecution", |cx| {
         let until = deadline(cx.a(1));
         if until.is_some_and(|u| u <= Instant::now()) {

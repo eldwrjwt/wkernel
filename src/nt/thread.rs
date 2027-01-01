@@ -1,4 +1,4 @@
-use super::{Attributes, Blob, Cx, Handler, put, reply, sync, usage};
+use super::{Attributes, Blob, Cx, Handler, narrow, put, reply, sync, usage};
 use crate::{
     arch, boot,
     kernel::{self, RUNNING, Thread, guest_thread, me, new_id, thread},
@@ -86,8 +86,15 @@ pub const TABLE: &[(&str, Handler)] = &[
             cx.replaced = true;
             return Ok(SUCCESS);
         }
-        let new = unsafe { vm::bytes(cx.a(1), arch::CONTEXT_SIZE) };
-        *t.context.lock() = Some((new, true));
+        let mut new = unsafe { vm::bytes(cx.a(1), arch::CONTEXT_SIZE) };
+        let mut c = t.context.lock();
+        // It need not have all registers.
+        if let Some((mut old, _)) = c.take() {
+            arch::merge_context(&mut old, &new);
+            new = old;
+        }
+        *c = Some((new, true));
+        drop(c);
         Ok(SUCCESS)
     }),
     ("NtSetInformationThread", |cx| {
@@ -105,6 +112,16 @@ pub const TABLE: &[(&str, Handler)] = &[
             3 if cx.d(3) != 4 => return Err(INFO_LENGTH_MISMATCH),
             3 => target(cx.a(0))?.priority.store(cx.at(2)?, Relaxed),
             10 => clear_slot(cx.at(2)?)?,
+            WOW64_CONTEXT => {
+                let t = target(cx.a(0))?;
+                if (cx.d(3) as usize) < narrow::CONTEXT {
+                    return Err(INFO_LENGTH_MISMATCH);
+                }
+                let (saved, new) = (narrow_side(&t)?, unsafe { vm::bytes(cx.a(2), narrow::CONTEXT) });
+                if let Some(c) = narrow::set_registers(&t, saved.as_deref(), new)? {
+                    *t.context.lock() = Some((c, true));
+                }
+            }
             38 => {
                 let name = super::ustr(cx.a(2));
                 note!("name {name}");
@@ -118,6 +135,15 @@ pub const TABLE: &[(&str, Handler)] = &[
         let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
         let t = target(cx.a(0))?;
         let exit = t.exit.load(Acquire);
+        if class == WOW64_CONTEXT {
+            if (len as usize) < narrow::CONTEXT {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let saved = narrow_side(&t)?;
+            let mut c = unsafe { vm::bytes(buf, narrow::CONTEXT) };
+            narrow::registers(&t, saved.as_deref(), &mut c)?;
+            return reply(buf, len, ret, &c);
+        }
         let b = Blob::default();
         let b = match class {
             0 => {
@@ -193,6 +219,17 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtGetCurrentProcessorNumber", |_| Ok(unsafe { libc::sched_getcpu() } as u32)),
 ];
+/// The class for registers of 32 bits.
+const WOW64_CONTEXT: u32 = 29;
+/// The registers of 64 bits of a thread with a 32-bit side, except for the calling one, which is not
+/// there now.
+fn narrow_side(t: &Thread) -> Result<Option<Vec<u8>>> {
+    let p = tables().processes.get(&t.pid).cloned().ok_or(PROCESS_IS_TERMINATING)?;
+    if narrow::peb(&p) == 0 {
+        return Err(INVALID_INFO_CLASS);
+    }
+    if t.tid == kernel::tid() { Ok(None) } else { context(t).map(Some) }
+}
 const INVALID_CID: Status = 0xC000_000B;
 
 pub fn resume(t: &Thread) -> u32 {
@@ -285,6 +322,25 @@ pub fn show() {
     }
     save(&unsafe { arch::Frame::entered(e) }, &mut thread().context.lock());
 }
+/// The same for one that has not run yet. Its registers are those with which the loader will let it
+/// go on, and which others may change before.
+pub fn show_first(s: &arch::Start) {
+    let mut c = thread().context.lock();
+    if let (None, Some(at)) = (&*c, first(s)) {
+        *c = Some((unsafe { vm::bytes(at, arch::CONTEXT_SIZE) }, false));
+    }
+}
+/// Takes them over when it runs.
+pub fn take_first(s: &arch::Start) {
+    let c = thread().context.lock().take();
+    if let (Some((c, true)), Some(at)) = (c, first(s)) {
+        unsafe { vm::store(at, &c) };
+    }
+}
+/// Where they are, if the thread begins with the loader.
+fn first(s: &arch::Start) -> Option<u64> {
+    (s.pc != 0 && s.args[1] != 0).then_some(s.args[0])
+}
 fn save(f: &arch::Frame, c: &mut Option<(Vec<u8>, bool)>) {
     if !matches!(c, Some((_, true))) {
         let mut b = vec![0; arch::CONTEXT_SIZE];
@@ -293,22 +349,31 @@ fn save(f: &arch::Frame, c: &mut Option<(Vec<u8>, bool)>) {
     }
 }
 
-/// Clears a slot of thread-local storage in all threads of the process, for its next user.
+/// Clears a slot of thread-local storage in all threads of the process, for its next user. In
+/// a process with 32-bit code that is a slot of that code: those of the 64-bit TEB belong to
+/// wow64.dll, which hands the call through as it is.
 fn clear_slot(slot: u32) -> Result<()> {
-    const SLOTS: u64 = 0x1480;
-    const MORE: u64 = 0x1780;
+    // TlsSlots, TlsExpansionSlots and the size of a slot.
+    let (slots, more, size) = if super::narrow::here() {
+        (super::narrow::TEB + 0xE10, super::narrow::TEB + 0xF94, 4)
+    } else {
+        (0x1480, 0x1780, 8)
+    };
     if slot >= 64 + 1024 {
         return Err(INVALID_PARAMETER);
     }
     for t in me().threads().iter().filter(|t| t.teb != 0) {
         let at = match slot {
-            0..64 => t.teb + SLOTS + 8 * u64::from(slot),
-            _ => match unsafe { vm::read::<u64>(t.teb + MORE) } {
-                0 => continue,
-                more => more + 8 * u64::from(slot - 64),
-            },
+            0..64 => t.teb + slots + size * u64::from(slot),
+            _ => {
+                let more: u64 = unsafe { if size == 4 { vm::read::<u32>(t.teb + more).into() } else { vm::read(t.teb + more) } };
+                if more == 0 {
+                    continue;
+                }
+                more + size * u64::from(slot - 64)
+            }
         };
-        unsafe { vm::write(at, 0u64) };
+        unsafe { vm::fill(at, size as usize) };
     }
     Ok(())
 }
@@ -463,7 +528,8 @@ fn free_memory(teb: u64) {
     let mut vm = kernel::vm();
     // DeallocationStack; the page may be gone already.
     let stack = crate::guard::guarded(|| unsafe { vm::read::<u64>(teb + 0x1478) }).unwrap_or(0);
-    for at in [stack, teb] {
+    let other = if narrow::here() { crate::guard::guarded(|| unsafe { vm::read::<u32>(teb + narrow::BOTTOM) }).unwrap_or(0) } else { 0 };
+    for at in [stack, other.into(), teb] {
         if vm.region(at).is_some_and(|(base, r)| base == at && r.kind == MEM_PRIVATE) {
             let _ = vm.release(at, 0);
         }
@@ -475,7 +541,8 @@ pub fn new_stack(reserve: u64, commit: u64) -> Result<(u64, u64, u64)> {
     let reserve = align_up(if reserve == 0 { 0x10_0000 } else { reserve }, GRAIN);
     let commit = align_up(commit.max(0x4000), PAGE).min(reserve - 2 * PAGE);
     let mut vm = kernel::vm();
-    let base = vm.reserve(0, reserve, PAGE_READWRITE, MEM_PRIVATE, u64::MAX, 0)?;
+    let highest = vm.highest();
+    let base = vm.reserve(0, reserve, PAGE_READWRITE, MEM_PRIVATE, highest, 0)?;
     let top = base + reserve;
     vm.commit(top - commit, commit, PAGE_READWRITE)?;
     vm.commit(top - commit - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD)?;
@@ -489,16 +556,25 @@ pub fn grow_stack(addr: u64) -> bool {
         return false;
     }
     let t = thread().teb;
-    let (limit, base): (u64, u64) = unsafe { (vm::read(t + 0x10), vm::read(t + 0x1478)) };
     let page = addr & !(PAGE - 1);
-    if page >= limit || page < base + 2 * PAGE {
+    let within = |limit: u64, base: u64| page < limit && page >= base + 2 * PAGE;
+    let limit: u64 = unsafe { vm::read(t + 0x10) };
+    let (limit, other) = if within(limit, unsafe { vm::read(t + 0x1478) }) {
+        (limit, false)
+    } else if narrow::here() {
+        let [limit, base] = [narrow::LIMIT, narrow::BOTTOM].map(|at| unsafe { vm::read::<u32>(t + at) }.into());
+        if !within(limit, base) {
+            return false;
+        }
+        (limit, true)
+    } else {
         return false;
-    }
+    };
     let mut vm = kernel::vm();
     let ok = vm.commit(page, limit - page, PAGE_READWRITE).is_ok()
         && vm.commit(page - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD).is_ok();
     if ok {
-        unsafe { vm::write(t + 0x10, page) };
+        unsafe { if other { vm::write(t + narrow::LIMIT, page as u32) } else { vm::write(t + 0x10, page) } };
     }
     ok
 }
@@ -515,10 +591,10 @@ pub fn reach_stack(sp: u64, to: u64) {
     }
 }
 
-/// A TEB for a new thread of this process.
+/// A TEB for a new thread of this process, with room for a second one if it has those.
 pub fn new_teb(peb: u64, (top, limit, base): (u64, u64, u64)) -> Result<u64> {
     let ids = [u64::from(me().pid), u64::from(new_id())];
-    let t = kernel::vm().alloc(0, TEB_SIZE, PAGE_READWRITE)?;
+    let t = kernel::vm().alloc(0, if narrow::here() { 2 * TEB_SIZE } else { TEB_SIZE }, PAGE_READWRITE)?;
     unsafe {
         vm::write(t + 0x08, top);
         vm::write(t + 0x10, limit);
@@ -535,9 +611,34 @@ pub fn new_teb(peb: u64, (top, limit, base): (u64, u64, u64)) -> Result<u64> {
     Ok(t)
 }
 
+/// Makes what a new thread of this process needs: its stacks, sizes of 0 being those the program
+/// wants, and its TEBs.
+pub fn prepare(peb: u64, entry: u64, arg: u64, (reserve, commit): (u64, u64)) -> Result<arch::Start> {
+    let exe = &me().exe;
+    let pick = |v, d| if v == 0 { d } else { v };
+    let (reserve, commit) = (pick(reserve, exe.stack_reserve), pick(commit, exe.stack_commit));
+    if !narrow::here() {
+        let stack = new_stack(reserve, commit)?;
+        let teb = new_teb(peb, stack)?;
+        return first_frame(stack.0, entry, arg, teb);
+    }
+    let (stack, own) = narrow::new_stacks(reserve, commit)?;
+    let teb = new_teb(peb, stack)?;
+    narrow::fill_teb(teb, own, entry, arg)?;
+    first_frame(stack.0, entry, arg, teb)
+}
+
+/// Sets flags in a TEB that tell the loader what to do with the thread.
+pub fn set_flags(teb: u64, flags: u16) {
+    unsafe { vm::write(teb + 0x17EE, vm::read::<u16>(teb + 0x17EE) | flags) };
+    if narrow::here() {
+        narrow::copy_flags(teb);
+    }
+}
+
 /// The registers of a thread that starts in LdrInitializeThunk, which then continues with
 /// a CONTEXT for RtlUserThreadStart(entry, argument).
-pub fn first_frame(top: u64, entry: u64, arg: u64, teb: u64) -> Result<arch::Start> {
+fn first_frame(top: u64, entry: u64, arg: u64, teb: u64) -> Result<arch::Start> {
     let export = |n| boot::ntdll_export(n).ok_or(PROCEDURE_NOT_FOUND);
     let ctx = (top - 0x80 - arch::CONTEXT_SIZE as u64) & !0xF;
     unsafe {
@@ -590,15 +691,11 @@ pub fn run_kernel(t: Arc<Thread>, teb: u64, f: impl FnOnce() + 'static) {
 
 /// Makes a guest thread of this process.
 pub fn spawn(entry: u64, arg: u64, stack: (u64, u64), suspended: bool, quiet: bool) -> Result<Arc<Thread>> {
-    let exe = &me().exe;
-    let pick = |v, d| if v == 0 { d } else { v };
-    let stack = new_stack(pick(stack.0, exe.stack_reserve), pick(stack.1, exe.stack_commit))?;
-    let teb = new_teb(me().peb.load(Relaxed), stack)?;
     if quiet {
         // LoaderWorker is bit 13: a thread that the loader is not told about.
         note!("pool worker");
     }
-    let start = first_frame(stack.0, entry, arg, teb)?;
+    let start = prepare(me().peb.load(Relaxed), entry, arg, stack)?;
     let t = kernel::new_thread(start, entry, suspended)?;
     let run = t.clone();
     let made = kernel::host_thread(1 << 17, move || guest_thread(run, start));
@@ -615,11 +712,11 @@ fn create(cx: &mut Cx) -> Result<Status> {
         let t = spawn(entry, arg, stack, true, false)?;
         if flags & 2 != 0 {
             // SkipThreadAttach
-            unsafe { vm::write(t.teb + 0x17EE, vm::read::<u16>(t.teb + 0x17EE) | 0x8) };
+            set_flags(t.teb, 0x8);
         }
         if flags & 0x10 != 0 {
             // SkipLoaderInit
-            unsafe { vm::write(t.teb + 0x17EE, vm::read::<u16>(t.teb + 0x17EE) | 0x4000) };
+            set_flags(t.teb, 0x4000);
         }
         Ok::<_, Status>(t)
     })??;
