@@ -679,7 +679,7 @@ impl Entry {
 impl Frame {
     /// # Safety
     /// `e` is what the calling thread entered the kernel with.
-    pub(super) unsafe fn entered(e: *mut Entry) -> Self {
+    pub unsafe fn entered(e: *mut Entry) -> Self {
         unsafe { Frame { m: &raw mut (*e).m, number: Some((*e).number as u32), entry: e } }
     }
 
