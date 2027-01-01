@@ -43,7 +43,17 @@ pub const TABLE: &[(&str, Handler)] = &[
             None => t.handle(from.pid, h)?,
         };
         if !same_access {
-            new.access = cx.d(4);
+            let to = to.as_ref().unwrap_or(&from).token.lock().clone();
+            match super::security::widen(&mut t, &new, cx.d(4), &to) {
+                Ok(a) => new.access = a,
+                Err(e) => {
+                    drop(t);
+                    if options & 1 != 0 && own.is_none() {
+                        let _ = ob::close_of(from.pid, h);
+                    }
+                    return Err(e);
+                }
+            }
         }
         // DUPLICATE_SAME_ATTRIBUTES
         if options & 4 == 0 {

@@ -2,10 +2,10 @@
 //! directory they are in, and what is asked and set later.
 use super::{
     Attributes, Blob, Cx, Handler, reply,
-    token::{Sid, effective, read_sid, sid},
+    token::{Sid, Token, effective, read_sid, sid},
 };
 use crate::{
-    ob::tables,
+    ob::{Handle, Tables, tables},
     status::*,
     vm,
 };
@@ -206,6 +206,21 @@ pub fn assign(handle: u64, a: &Attributes, name: Option<&str>) -> Result<()> {
     }
     *t.security(id) = Some(Arc::new(d));
     Ok(())
+}
+
+/// The rights of a copy of a handle. More than the handle has is for the object's descriptor to
+/// grant; one without a descriptor restricts nothing.
+pub fn widen(t: &mut Tables, from: &Handle, want: u32, token: &Token) -> Result<u32> {
+    let map = mapping(t.object(from.id).kind());
+    let spelled = super::access::specific(want, &map);
+    if spelled & !super::access::specific(from.access, &map) == 0 {
+        return Ok(spelled);
+    }
+    match t.security(from.id) {
+        Some(d) => super::access::granted(d, token, want, &map),
+        None if want & super::access::MAXIMUM_ALLOWED != 0 => Ok(map[3]),
+        None => Ok(spelled),
+    }
 }
 
 /// Whether a handle is a pseudo-handle of the calling process or thread, whose descriptors

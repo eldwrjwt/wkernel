@@ -1,14 +1,14 @@
 //! Access checks: which rights a security descriptor gives to a token.
 //!
-//! Only programs that ask are answered from here; the kernel itself does not yet refuse
-//! anything on account of a descriptor.
+//! Programs that ask are answered from here, and so is who wants more rights with a copy of a
+//! handle; the kernel itself does not yet refuse to open anything on account of a descriptor.
 use super::{
     Cx, Handler,
     token::{self, Token, sid},
 };
 use crate::{status::*, vm};
 
-const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const SYSTEM_SECURITY: u32 = 0x0100_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
 /// READ_CONTROL and WRITE_DAC, which owners have.
@@ -181,6 +181,13 @@ fn text(sid: &[u8]) -> String {
 pub unsafe fn ask(sd: u64, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
     let r = unsafe { check(sd, None, t, want, map) };
     note!("a driver asks for {want:#x}: {r:x?}");
+    r
+}
+
+/// What an object with the descriptor `d` grants to `t`.
+pub fn granted(d: &super::security::Descriptor, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
+    let r = unsafe { check(d.write(7).as_ptr() as u64, None, t, want, map) };
+    note!("a handle is to have {want:#x}: {r:x?}");
     r
 }
 
