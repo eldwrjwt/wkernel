@@ -19,8 +19,8 @@ use std::{
     sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering::*},
 };
 
-/// Above the guest and inside a 39-bit address space.
-const BASE: usize = 0x60_0000_0000;
+/// Above the guest, and not far: some address spaces have 39 bits.
+const BASE: usize = crate::vm::GUEST_END as usize + 0x20_0000_0000;
 const SIZE: usize = 16 << 30;
 const CLASSES: usize = 80;
 /// Freed blocks from this size on give their pages back.

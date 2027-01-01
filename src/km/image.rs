@@ -14,11 +14,11 @@ use std::{
 };
 
 /// Above the guest, below the heap.
-const BASE: u64 = 0x50_0000_0000;
+const BASE: u64 = crate::vm::GUEST_END + 0x10_0000_0000;
 const SIZE: u64 = 0x1000_0000;
 const STUBS: u64 = 0x20_0000;
 /// Views that drivers map; see `mm`.
-pub const VIEWS: std::ops::Range<u64> = BASE + SIZE..0x5F_0000_0000;
+pub const VIEWS: std::ops::Range<u64> = BASE + SIZE..crate::vm::GUEST_END + 0x1F_0000_0000;
 
 const KERNEL: &str = "ntoskrnl.exe";
 const FILES: &[&str] = &[

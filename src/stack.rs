@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering::*},
 };
 
-const BASE: usize = 0x5F_0000_0000;
+const BASE: usize = crate::vm::GUEST_END as usize + 0x1F_0000_0000;
 const COUNT: usize = 4000;
 /// What a stack takes, with a page below it that ends the process if it is touched.
 const STEP: usize = 1 << 20;
