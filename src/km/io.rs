@@ -3,6 +3,7 @@
 use super::{Out as _, ex, exports, image, ke, obj, ps};
 use crate::{
     kernel::kernel,
+    nt::registry,
     ob::{Object, tables},
     status::*,
     vm,
@@ -88,6 +89,8 @@ pub fn new_driver(d: &image::Driver) -> (u64, u64) {
     let o = ex::zeroed(driver::LENGTH + 0x100);
     let name = d.name.trim_end_matches(".sys");
     let key = format!(r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\{name}");
+    // Drivers compare names of each other, and some of them mind the case.
+    let name = &registry::spelling(&key).unwrap_or_else(|| name.into());
     set(o, 0, [4u16, driver::LENGTH as u16]);
     set(o, driver::START, d.base);
     set(o, driver::SIZE, d.pe.image_size);

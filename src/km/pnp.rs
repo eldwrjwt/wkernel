@@ -8,7 +8,7 @@ use crate::{
     nt::{
         devquery::Query,
         input::{KINDS, Kind, answer},
-        section,
+        registry, section,
         swdevice::Software,
         ustr,
     },
@@ -76,6 +76,15 @@ pub fn devices() -> Vec<(String, String)> {
 pub fn class_of(name: &str) -> Option<Class> {
     let node = name.strip_prefix(r"ROOT\")?.split('\\').next()?;
     pnp().nodes.lock().iter().find(|n| n.name.eq_ignore_ascii_case(node)).map(|n| n.class)
+}
+/// What the setup of a device has called it.
+fn description(name: &str) -> Option<String> {
+    let text = registry::text(&format!(r"\Registry\Machine\System\CurrentControlSet\Enum\ROOT\{name}\0000"), "DeviceDesc")?;
+    Some(readable(&text).into())
+}
+/// The text itself in `@file,%name%;text`.
+fn readable(text: &str) -> &str {
+    text.strip_prefix('@').and_then(|t| t.split_once(';')).map_or(text, |t| t.1)
 }
 /// What devices offer of a class, as programs open it, and whether it can be used now.
 pub fn offers(class: &[u8; 16]) -> Vec<(String, bool)> {
@@ -398,35 +407,23 @@ exports! { TABLE:
         }
     }
     IoGetDeviceProperty(device: u64, property: u32, len: u32, buf: u64, used: *mut u32) -> Status {
-        let mut nodes = pnp().nodes.lock();
-        let Some(n) = nodes.iter_mut().find(|n| n.device == device) else { return INVALID_DEVICE_REQUEST };
+        let node = pnp().nodes.lock().iter().find(|n| n.device == device).cloned();
+        let Some(n) = node else { return INVALID_DEVICE_REQUEST };
         let text = match property {
             // Description, hardware ID, class and its GUID, physical device object, enumerator
             1 => format!("ROOT\\{}\0", n.name),
             5 => n.class.0.into(),
             6 => n.class.1.into(),
-            0 => n.name.clone(),
+            0 => description(&n.name).unwrap_or_else(|| n.name.clone()),
             0xB => {
                 let mut t = tables();
                 t.by_body(device).map(|d| t.name_of(d)).unwrap_or_default()
             }
             0xF => "ROOT".into(),
-            // What it is connected to: of the kinds dxgkrnl knows, the one whose devices need
-            // nothing but the memory of the screen.
-            0xC => {
-                const BUS: [u8; 16] =
-                    [0x6B, 0x83, 0x5B, 0xB9, 0x4E, 0x23, 0x57, 0x48, 0xA1, 0xF8, 0xD0, 0xD9, 0xA9, 0xBE, 0xC1, 0xC5];
-                unsafe { used.put(16) };
-                if len < 16 { return BUFFER_TOO_SMALL }
-                unsafe { vm::write(buf, BUS) };
-                return SUCCESS;
-            }
-            // Number of the bus, address on it.
-            0xE | 0x10 => {
-                unsafe { used.put(4) };
-                if len < 4 { return BUFFER_TOO_SMALL }
-                unsafe { vm::write(buf, 0u32) };
-                return SUCCESS;
+            // There is no bus, so it has neither a kind nor a number, and no address on it.
+            0xC | 0xE | 0x10 => {
+                unsafe { used.put(0) };
+                return OBJECT_NAME_NOT_FOUND;
             }
             _ => {
                 note!("property {property:#x} of {} is not known", n.name);
@@ -459,5 +456,17 @@ pub fn init() {
         for i in 1..23 {
             unsafe { vm::write(t + 8 * i, image::callable(none as *const ())) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readable;
+
+    #[test]
+    fn descriptions() {
+        assert_eq!(readable("@basicrender.inf,%basicrender%;Microsoft Basic Render Driver"), "Microsoft Basic Render Driver");
+        assert_eq!(readable("A device; its name"), "A device; its name");
+        assert_eq!(readable("@no text"), "@no text");
     }
 }

@@ -591,6 +591,13 @@ pub fn text(key: &str, name: &str) -> Option<String> {
     Some(units_of(&v.data))
 }
 
+/// The last part of a key's name as the registry spells it.
+pub fn spelling(key: &str) -> Option<String> {
+    let mut r = registry();
+    let k = r.open_key(None, &utf16(key), false).ok()?;
+    Some(String::from_utf16_lossy(r.key_path(k).ok()?.rsplit(|c| *c == u16::from(b'\\')).next()?))
+}
+
 /// What a value of text says, up to its end.
 fn units_of(data: &[u8]) -> String {
     let w: Vec<u16> = data.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|c| *c != 0).collect();
