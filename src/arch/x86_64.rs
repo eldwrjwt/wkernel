@@ -1,0 +1,344 @@
+use super::Start;
+use crate::vm;
+use libc::{ucontext_t, *};
+
+mod access;
+mod entry;
+mod kmode;
+pub use access::*;
+pub use kmode::*;
+pub use entry::{ENTRY_SLOT, call_on, close_kernel, entry, open_kernel, protect, rewrite, set_stack, sigreturn, stack};
+use entry::Entry;
+
+pub const MACHINE: u16 = 0x8664;
+pub const AUDIT_ARCH: u32 = 0xC000_003E;
+/// PROCESSOR_ARCHITECTURE_AMD64
+pub const PROCESSOR_ARCHITECTURE: u16 = 9;
+/// How far apart data of different processors should lie.
+pub const SHARED_ALIGNMENT: u32 = 64;
+pub const PROCESSOR_ARCHITECTURE_NAME: &str = "AMD64";
+pub const PROCESSOR_IDENTIFIER: &str = "Intel64 Family 6 Model 85 Stepping 4";
+pub const PROCESSOR_VENDOR: &str = "GenuineIntel";
+
+pub const CONTEXT_SIZE: usize = 0x4D0;
+const CONTEXT_FULL: u32 = 0x0010_000B;
+pub const CONTEXT_FLAGS: usize = 0x30;
+const CTX_FLAGS: usize = CONTEXT_FLAGS;
+const CTX_FLTSAVE: usize = 0x100;
+
+/// CONTEXT offsets of the integer registers and the matching `gregs` index.
+const REGS: [(usize, i32); 17] = [
+    (0x78, REG_RAX),
+    (0x80, REG_RCX),
+    (0x88, REG_RDX),
+    (0x90, REG_RBX),
+    (0x98, REG_RSP),
+    (0xA0, REG_RBP),
+    (0xA8, REG_RSI),
+    (0xB0, REG_RDI),
+    (0xB8, REG_R8),
+    (0xC0, REG_R9),
+    (0xC8, REG_R10),
+    (0xD0, REG_R11),
+    (0xD8, REG_R12),
+    (0xE0, REG_R13),
+    (0xE8, REG_R14),
+    (0xF0, REG_R15),
+    (0xF8, REG_RIP),
+];
+
+/// The registers of a guest thread that is in the kernel, by a signal or by a call.
+pub struct Frame {
+    gregs: *mut i64,
+    /// An `fxsave` area.
+    fp: *mut u8,
+    /// Null for a signal.
+    entry: *mut Entry,
+}
+
+impl Frame {
+    /// # Safety
+    /// `uc` is the context argument of a signal handler that is still running.
+    pub unsafe fn new(uc: *mut c_void) -> Self {
+        let m = unsafe { &mut (*uc.cast::<ucontext_t>()).uc_mcontext };
+        Frame { gregs: m.gregs.as_mut_ptr(), fp: m.fpregs.cast(), entry: std::ptr::null_mut() }
+    }
+    /// # Safety
+    /// `e` is what the calling thread entered the kernel with.
+    pub unsafe fn entered(e: *mut Entry) -> Self {
+        unsafe { Frame { gregs: (&raw mut (*e).gregs).cast(), fp: (&raw mut (*e).fp).cast(), entry: e } }
+    }
+    /// To be called before anything but the arguments and the result is used.
+    fn whole(&self) {
+        if let Some(e) = unsafe { self.entry.as_mut() }
+            && e.whole == 0
+        {
+            e.complete();
+        }
+    }
+    fn reg(&self, r: i32) -> u64 {
+        unsafe { *self.gregs.add(r as usize) as u64 }
+    }
+    fn set_reg(&mut self, r: i32, v: u64) {
+        unsafe { *self.gregs.add(r as usize) = v as i64 }
+    }
+    pub fn pc(&self) -> u64 {
+        self.reg(REG_RIP)
+    }
+    pub fn set_pc(&mut self, v: u64) {
+        self.whole();
+        self.set_reg(REG_RIP, v)
+    }
+    pub fn sp(&self) -> u64 {
+        self.reg(REG_RSP)
+    }
+    pub fn syscall_number(&self) -> u32 {
+        self.reg(REG_RAX) as u32
+    }
+    pub fn arg(&self, i: usize) -> u64 {
+        match i {
+            0 => self.reg(REG_R10),
+            1 => self.reg(REG_RDX),
+            2 => self.reg(REG_R8),
+            3 => self.reg(REG_R9),
+            // Return address, then the 32-byte home area, then the fifth argument.
+            _ => unsafe { vm::read(self.sp() + 8 * (1 + i as u64)) },
+        }
+    }
+    /// Where an argument is that is not in a register: after the return address and a home
+    /// area for the four that are.
+    pub fn arg_at(&self, i: usize) -> Option<u64> {
+        (i >= 4).then(|| self.sp().wrapping_add(8 * (1 + i as u64)))
+    }
+    pub fn set_ret(&mut self, v: u64) {
+        self.set_reg(REG_RAX, v)
+    }
+    pub fn ret(&self) -> u64 {
+        self.reg(REG_RAX)
+    }
+    /// The first arguments of a function that was just entered, for diagnostics.
+    pub fn arguments(&self) -> String {
+        [REG_RCX, REG_RDX, REG_R8, REG_R9].map(|r| format!("{:x}", self.reg(r))).join(", ")
+    }
+    /// Programs read counters without our help.
+    pub fn read_processor(&mut self, _sig: i32) -> bool {
+        false
+    }
+    /// Makes the thread trap after each instruction.
+    pub fn set_step(&mut self, on: bool) {
+        let f = self.reg(REG_EFL) & !0x100;
+        self.set_reg(REG_EFL, if on { f | 0x100 } else { f });
+        self.whole();
+    }
+    pub fn next(&self) -> super::Step {
+        let b: [u8; 4] = unsafe { vm::read(self.pc()) };
+        // A prefix or two may come first.
+        let i = b.iter().position(|b| !matches!(b, 0x40..=0x4F | 0xF2 | 0x3E)).unwrap_or(0).min(2);
+        match (b[i], b[i + 1] >> 3 & 7) {
+            (0xE8, _) | (0xFF, 2) => super::Step::Call,
+            (0xFF, 4) => super::Step::Jump,
+            (0xC3 | 0xC2, _) => super::Step::Return,
+            _ => super::Step::Other,
+        }
+    }
+    /// The return address of the stub, for diagnostics.
+    pub fn caller(&self) -> u64 {
+        unsafe { vm::read(self.sp()) }
+    }
+    /// Whether the fault was a write, an instruction fetch or a read, as NT numbers them.
+    pub fn fault_kind(&self) -> u64 {
+        let err = self.reg(REG_ERR);
+        if err & 0x10 != 0 {
+            8
+        } else {
+            (err >> 1) & 1
+        }
+    }
+
+    /// Reads the software interrupt that faulted. Debug services are stepped over.
+    pub fn trap(&mut self) -> Option<super::Trap> {
+        let pc = self.pc();
+        // General protection: the only fault of an `int` user mode may not use.
+        if self.reg(REG_TRAPNO) != 13 || unsafe { vm::read::<u8>(pc) } != 0xCD {
+            return None;
+        }
+        Some(match unsafe { vm::read::<u8>(pc + 1) } {
+            0x29 => super::Trap::FailFast(self.reg(REG_RCX)),
+            0x2C => super::Trap::Assert,
+            0x2D => {
+                // An `int3` follows, which the kernel skips too.
+                self.set_reg(REG_RIP, pc + 3);
+                let (service, text, len) = (self.reg(REG_RAX), self.reg(REG_RCX), self.reg(REG_RDX) & 0xFFFF);
+                if service == 1 { super::Trap::Print(text, len) } else { super::Trap::Debug }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Continues elsewhere with another stack.
+    pub fn redirect(&mut self, pc: u64, sp: u64) {
+        self.whole();
+        self.set_reg(REG_RIP, pc);
+        self.set_reg(REG_RSP, sp);
+        // Not in single steps, nor with string instructions going down.
+        self.set_reg(REG_EFL, self.reg(REG_EFL) & !0x500);
+    }
+
+    /// Calls KiUserApcDispatcher, which continues with the present registers afterwards.
+    pub fn apc(&mut self, entry: u64, [routine, a, b, c]: [u64; 4]) {
+        let at = (self.sp() - 0x80 - 0x540) & !0xF;
+        let mut f = [0u8; 0x540];
+        unsafe { self.save_context(f.as_mut_ptr()) };
+        // The home area of the CONTEXT carries the call.
+        for (to, v) in f.as_chunks_mut::<8>().0.iter_mut().zip([a, b, c, routine]) {
+            to.copy_from_slice(&v.to_le_bytes());
+        }
+        // KCONTINUE_ARGUMENT: unwind, and test for more APCs.
+        f[0x4F4] = 1;
+        unsafe { vm::write(at, f) };
+        self.redirect(entry, at);
+    }
+
+    pub fn start(&mut self, s: &Start) {
+        self.whole();
+        for (_, r) in REGS {
+            self.set_reg(r, 0);
+        }
+        self.set_reg(REG_RIP, s.pc);
+        self.set_reg(REG_RSP, s.sp);
+        self.set_reg(REG_RCX, s.args[0]);
+        self.set_reg(REG_RDX, s.args[1]);
+        self.set_reg(REG_EFL, 0x202);
+        unsafe {
+            if !self.fp.is_null() {
+                (self.fp as *mut u16).write(0x27F);
+                (self.fp.add(24) as *mut u32).write(0x1F80);
+            }
+        }
+        set_teb(s.teb);
+    }
+
+    /// # Safety
+    /// `ctx` points to `CONTEXT_SIZE` writable bytes.
+    pub unsafe fn save_context(&self, ctx: *mut u8) {
+        self.whole();
+        unsafe {
+            let flags = ctx.add(CTX_FLAGS) as *mut u32;
+            flags.write_unaligned(CONTEXT_FULL);
+            for (off, r) in REGS {
+                (ctx.add(off) as *mut u64).write_unaligned(self.reg(r));
+            }
+            (ctx.add(0x38) as *mut [u16; 6]).write_unaligned([0x33, 0x2B, 0x2B, 0x53, 0x2B, 0x2B]);
+            (ctx.add(0x44) as *mut u32).write_unaligned(self.reg(REG_EFL) as u32);
+            let fp = self.fp;
+            if !fp.is_null() {
+                std::ptr::copy_nonoverlapping(fp, ctx.add(CTX_FLTSAVE), 416);
+                (ctx.add(0x34) as *mut u32)
+                    .write_unaligned((fp.add(24) as *const u32).read_unaligned());
+            }
+        }
+    }
+
+    /// # Safety
+    /// `ctx` points to `CONTEXT_SIZE` readable bytes.
+    pub unsafe fn load_context(&mut self, ctx: *const u8) {
+        self.whole();
+        unsafe {
+            let flags = (ctx.add(CTX_FLAGS) as *const u32).read_unaligned();
+            for (off, r) in REGS {
+                let control = matches!(r, REG_RIP | REG_RSP);
+                if flags & if control { 1 } else { 2 } != 0 {
+                    self.set_reg(r, (ctx.add(off) as *const u64).read_unaligned());
+                }
+            }
+            if flags & 1 != 0 {
+                let fl = (ctx.add(0x44) as *const u32).read_unaligned();
+                self.set_reg(REG_EFL, u64::from(fl & 0x0004_0DD5 | 0x202));
+            }
+            let fp = self.fp;
+            if flags & 8 != 0 && !fp.is_null() {
+                std::ptr::copy_nonoverlapping(ctx.add(CTX_FLTSAVE), fp, 416);
+                // Reserved MXCSR bits would make sigreturn fail.
+                let mx = fp.add(24) as *mut u32;
+                mx.write_unaligned(mx.read_unaligned() & 0xFFFF);
+            }
+        }
+    }
+
+    pub fn dump(&self) -> String {
+        let names = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15 rip";
+        names
+            .split(' ')
+            .zip(REGS)
+            .map(|(n, (_, r))| format!("{n}={:x}", self.reg(r)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Where guest code and drivers find the TEB.
+pub fn set_teb(teb: u64) {
+    const ARCH_SET_GS: c_int = 0x1001;
+    unsafe { syscall(SYS_arch_prctl, ARCH_SET_GS, teb) };
+}
+/// Tells drivers that run in this host thread which of their threads it is. They look where
+/// the guest has its TEB, in a field that is reserved for debuggers.
+pub fn set_current_thread(teb: u64, thread: u64) {
+    unsafe { ((teb + 0x188) as *mut u64).write(thread) }
+}
+/// Processors see by themselves that code was written.
+pub fn flush_code(_at: u64, _len: u64) {}
+
+/// What the host makes of the trap instructions that NT serves.
+pub const TRAP_SIGNAL: i32 = libc::SIGSEGV;
+
+/// The stack pointer at a function's entry, as if it had been called, below `top`.
+pub fn entry_sp(top: u64) -> u64 {
+    (top & !0xF) - 0x28
+}
+
+/// Fills a CONTEXT for a thread that has not run yet.
+///
+/// # Safety
+/// `ctx` points to `CONTEXT_SIZE` writable zeroed bytes.
+pub unsafe fn initial_context(ctx: *mut u8, pc: u64, sp: u64, args: [u64; 2]) {
+    unsafe {
+        let w64 = |off: usize, v: u64| (ctx.add(off) as *mut u64).write_unaligned(v);
+        w64(0xF8, pc);
+        w64(0x98, sp);
+        w64(0x80, args[0]);
+        w64(0x88, args[1]);
+        (ctx.add(CTX_FLAGS) as *mut u32).write_unaligned(CONTEXT_FULL);
+        (ctx.add(0x34) as *mut u32).write_unaligned(0x1F80);
+        (ctx.add(0x38) as *mut [u16; 6]).write_unaligned([0x33, 0x2B, 0x2B, 0x53, 0x2B, 0x2B]);
+        (ctx.add(0x44) as *mut u32).write_unaligned(0x202);
+        (ctx.add(CTX_FLTSAVE) as *mut u16).write_unaligned(0x27F);
+        (ctx.add(CTX_FLTSAVE + 24) as *mut u32).write_unaligned(0x1F80);
+        (ctx.add(CTX_FLTSAVE + 28) as *mut u32).write_unaligned(0xFFFF);
+    }
+}
+
+/// The offset of the EXCEPTION_RECORD from the stack pointer that
+/// `KiUserExceptionDispatcher` starts with; the CONTEXT is at the stack pointer.
+pub const EXCEPTION_RECORD_OFFSET: u64 = 0x4F0;
+pub const EXCEPTION_FRAME_SIZE: u64 = 0x5C0;
+
+/// The system call number of an ntdll stub: `mov r10, rcx; mov eax, imm32`.
+pub fn decode_stub(code: &[u8]) -> Option<u32> {
+    let n = code.strip_prefix(&[0x4C, 0x8B, 0xD1, 0xB8])?;
+    Some(u32::from_le_bytes(n.get(..4)?.try_into().ok()?))
+}
+
+/// KUSER_SHARED_DATA.ProcessorFeatures entries that are set.
+pub fn processor_features() -> &'static [usize] {
+    // MMX, CMPXCHG8B, SSE, RDTSC, SSE2, NX, SSE3, CMPXCHG16B, FASTFAIL, RDTSCP, SSSE3, SSE4.1, SSE4.2
+    &[2, 3, 6, 8, 10, 12, 13, 14, 23, 32, 36, 37, 38]
+}
+
+/// Whether the instruction before `pc` is a call.
+pub fn follows_call(pc: u64) -> bool {
+    let b = unsafe { std::slice::from_raw_parts((pc - 7) as *const u8, 7) };
+    // call rel32; call r/m64 with a register, a displacement of 8 or 32 bits, or an address.
+    let rm = |i: usize| b[i] == 0xFF && b[i + 1] >> 3 & 7 == 2;
+    b[2] == 0xE8 || rm(5) || rm(4) || rm(3) || rm(1) || rm(0)
+}

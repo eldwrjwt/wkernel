@@ -1,0 +1,201 @@
+use super::{Blob, Cx, Handler, reply};
+use crate::{
+    kernel::{self, Process},
+    status::*,
+    vm::{self, *},
+};
+
+pub const TABLE: &[(&str, Handler)] = &[
+    ("NtAllocateVirtualMemory", |cx| {
+        let bits = cx.a(2);
+        let limit = match bits {
+            0 => u64::MAX,
+            1..=63 => u64::MAX >> (bits + 32).min(63),
+            mask => mask,
+        };
+        allocate(cx.a(0), cx.a(1), cx.a(3), cx.d(4), cx.d(5), limit, 0)
+    }),
+    ("NtAllocateVirtualMemoryEx", |cx| {
+        let (mut limit, mut align) = (u64::MAX, 0);
+        for i in 0..u64::from(cx.d(6)) {
+            let p = cx.a(5) + 16 * i;
+            let (kind, v): (u64, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
+            match kind & 0xFF {
+                1 => unsafe {
+                    let [_, high, a] = vm::read::<[u64; 3]>(v);
+                    if high != 0 {
+                        limit = high;
+                    }
+                    align = a;
+                },
+                // NUMA node and attribute flags do not change what is allocated.
+                2 | 5 => {}
+                k => gap!("extended memory parameter {k}"),
+            }
+        }
+        allocate(cx.a(0), cx.a(1), cx.a(2), cx.d(3), cx.d(4), limit, align)
+    }),
+    ("NtFreeVirtualMemory", |cx| {
+        let (addr, size): (u64, u64) = (cx.at(1)?, cx.at(2)?);
+        let start = addr & !(PAGE - 1);
+        let len = if size == 0 { 0 } else { align_up(addr + size, PAGE) - start };
+        let kind = cx.d(3) & 0xC000;
+        let (b, s) = in_process(cx.a(0), move |vm| match kind {
+            0x4000 => vm.decommit(start, len),
+            0x8000 => vm.release(start, len),
+            _ => Err(INVALID_PARAMETER),
+        })?;
+        cx.put(1, b);
+        cx.put(2, s);
+        Ok(SUCCESS)
+    }),
+    ("NtProtectVirtualMemory", |cx| {
+        let (addr, size): (u64, u64) = (cx.at(1)?, cx.at(2)?);
+        let start = addr & !(PAGE - 1);
+        let len = align_up(addr + size, PAGE) - start;
+        let new = cx.d(3);
+        let old = in_process(cx.a(0), move |vm| vm.protect(start, len, new))?;
+        cx.put(1, start);
+        cx.put(2, len);
+        cx.put(4, old);
+        Ok(SUCCESS)
+    }),
+    ("NtQueryVirtualMemory", query),
+    ("NtSetInformationVirtualMemory", |_| Ok(SUCCESS)),
+    ("NtFlushInstructionCache", |cx| {
+        crate::arch::flush_code(cx.a(1), cx.a(2));
+        Ok(SUCCESS)
+    }),
+    ("NtLockVirtualMemory", |_| Ok(SUCCESS)),
+    ("NtUnlockVirtualMemory", |_| Ok(SUCCESS)),
+    ("NtFlushProcessWriteBuffers", |_| Ok(SUCCESS)),
+    ("NtReadVirtualMemory", |cx| {
+        copy(cx.a(0), cx.a(1), cx.a(2), cx.a(3), cx.a(4), false)
+    }),
+    ("NtWriteVirtualMemory", |cx| {
+        copy(cx.a(0), cx.a(1), cx.a(2), cx.a(3), cx.a(4), true)
+    }),
+];
+
+/// Runs a change of an address space in the process that has it.
+pub fn in_process<R: Send + 'static>(
+    h: u64,
+    f: impl FnOnce(&mut Vm) -> Result<R> + Send + 'static,
+) -> Result<R> {
+    if h as i64 == -1 {
+        return f(&mut kernel::vm());
+    }
+    super::process::target(h)?.run(move || f(&mut kernel::vm()))?
+}
+
+fn copy(h: u64, there: u64, here: u64, len: u64, done: u64, write: bool) -> Result<Status> {
+    let p: std::sync::Arc<Process> = super::process::target(h)?;
+    let l = libc::iovec { iov_base: here as *mut _, iov_len: len as usize };
+    let r = libc::iovec { iov_base: there as *mut _, iov_len: len as usize };
+    let pid = p.host.load(std::sync::atomic::Ordering::Acquire) as i32;
+    let n = unsafe {
+        match write {
+            true => libc::process_vm_writev(pid, &l, 1, &r, 1, 0),
+            false => libc::process_vm_readv(pid, &l, 1, &r, 1, 0),
+        }
+    };
+    super::put(done, n.max(0) as u64);
+    if n as u64 == len { Ok(SUCCESS) } else { Err(0x8000_000D) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, align: u64) -> Result<Status> {
+    let (addr, size): (u64, u64) = unsafe { (vm::read(pbase), vm::read(psize)) };
+    if size == 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    if kind & 0x8_0000 != 0 {
+        // MEM_RESET: the content may be thrown away, or not.
+        return Ok(SUCCESS);
+    }
+    let (start, len) = in_process(h, move |vm| {
+        let (start, len) = if kind & MEM_RESERVE != 0 || addr == 0 {
+            let b = vm.reserve(addr, size, prot, MEM_PRIVATE, limit, align)?;
+            let at = if addr == 0 { b } else { addr & !(GRAIN - 1) };
+            (at, align_up(if addr == 0 { size } else { addr + size - at }, PAGE))
+        } else {
+            let s = addr & !(PAGE - 1);
+            (s, align_up(addr + size, PAGE) - s)
+        };
+        if kind & MEM_COMMIT != 0 {
+            vm.commit(start, len, prot)?;
+        }
+        Ok((start, len))
+    })?;
+    note!("{start:#x}+{len:#x} type {kind:#x} protect {prot:#x}");
+    super::put(pbase, start);
+    super::put(psize, len);
+    Ok(SUCCESS)
+}
+
+fn query(cx: &mut Cx) -> Result<Status> {
+    // The books are in shared memory: no need to go to the other process.
+    let p = super::process::target(cx.a(0))?;
+    let (addr, class, buf, len) = (cx.a(1), cx.d(2), cx.a(3), cx.d(4));
+    let vm = p.vm.lock();
+    if class == 4 {
+        // Working set: whatever is committed counts as present.
+        for i in 0..u64::from(len / 16) {
+            let p = buf + 16 * i;
+            let there = vm.query(unsafe { vm::read(p) }).is_ok_and(|i| i.state == MEM_COMMIT);
+            super::put(p + 8, u64::from(there));
+        }
+        return Ok(SUCCESS);
+    }
+    let data = match class {
+        0 => {
+            let i = vm.query(addr)?;
+            let b = Blob::default().q(i.base).q(i.alloc_base).d(i.alloc_protect).d(0);
+            b.q(i.size).d(i.state).d(i.protect).d(i.kind).d(0)
+        }
+        3 => {
+            let i = vm.query(addr)?;
+            let r = vm.region(addr).ok_or(INVALID_ADDRESS)?.1;
+            let kind = match i.kind {
+                MEM_IMAGE => 4,
+                MEM_MAPPED if r.file.is_some() => 2,
+                // Backed by the paging file.
+                MEM_MAPPED => 8,
+                _ => 1,
+            };
+            let mut b = Blob::default().q(i.alloc_base).d(i.alloc_protect).d(kind);
+            b = b.q(r.size).q(r.size).q(0).q(0);
+            // Older callers know less of it.
+            if len >= 0x18 {
+                b.0.truncate(len as usize);
+            }
+            b
+        }
+        2 => {
+            let path = vm.region(addr).and_then(|r| r.1.file.clone()).ok_or(0xC000_0141u32)?;
+            let path = path.replacen(r"\??\C:", r"\Device\HarddiskVolume1", 1);
+            let n = path.encode_utf16().count() as u16 * 2;
+            Blob::default().w(n).w(n + 2).d(0).q(buf + 16).wide(&path).w(0)
+        }
+        6 => {
+            // MemoryImageInformation
+            let (b, r) = vm.region(addr).ok_or(INVALID_PARAMETER)?;
+            let image = r.kind == MEM_IMAGE;
+            let b = Blob::default().q(if image { b } else { 0 }).q(if image { r.size } else { 0 });
+            b.d(0).d(0)
+        }
+        // No image extension.
+        14 => {
+            let kind: u32 = unsafe { vm::read(buf) };
+            Blob::default().d(kind).d(0).q(0).q(0)
+        }
+        c => {
+            gap!("NtQueryVirtualMemory class {c}");
+            return Err(INVALID_INFO_CLASS);
+        }
+    };
+    if cx.a(5) != 0 {
+        cx.put(5, data.0.len() as u64);
+    }
+    reply(buf, len, 0, &data.0)
+}

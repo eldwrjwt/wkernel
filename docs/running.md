@@ -1,0 +1,44 @@
+# Building, running, testing
+
+## Building
+
+A current stable Rust is all that the kernel needs:
+
+    cargo build
+
+The test programs and the terminal service for the guest also need `clang`, `lld` and the LLVM
+tools.
+
+## Running
+
+There is nothing of Windows in this repository. You need an installation or image of your own,
+with a licence that lets you use it, unpacked into a directory that stands for drive `C:`.
+
+One program, in the terminal:
+
+    target/debug/wkernel --root DIR program.exe
+
+A whole system, with `cmd.exe` in the terminal. `terminal.exe` is a small service of ours and has
+to be in `System32`:
+
+    scripts/terminal.sh build x64 DIR/Windows/System32
+    cp build/terminal.exe DIR/Windows/System32/
+    scripts/boot.sh DIR STATE --run 'C:\Windows\System32\cmd.exe'
+
+A system with a screen:
+
+    scripts/boot.sh DIR STATE --screen screen.png --input keys
+
+`boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`; it needs user namespaces. Paths
+in the options count from `STATE`. Guests reach no other machine unless `--net` is given.
+`wkernel` without arguments lists all options.
+
+For finding out what goes wrong there are `--trace` (every system call; slow), `--clock` (where
+the time goes) and breakpoints in the drivers, which `src/km/debug.rs` describes.
+
+## Tests
+
+    scripts/test.sh NANO OUT [CORE]
+
+runs the unit tests and then programs inside a guest. `NANO` and `CORE` are directories with Nano
+Server and Server Core for x64.

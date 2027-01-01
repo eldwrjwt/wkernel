@@ -1,0 +1,106 @@
+// Jobs, through the system's own libraries. With an argument it is a child that waits.
+typedef void *H;
+typedef unsigned int U32;
+typedef unsigned long long U64;
+typedef unsigned short W;
+typedef struct { U32 cb, pad; U64 a[3]; U32 b[8]; W c, d; U32 e; U64 f, std[3]; } START;
+typedef struct { H process, thread; U32 pid, tid; } MADE;
+typedef struct { U64 times[2]; U32 flags, pad; U64 set[2]; U32 active, pad2; U64 affinity; U32 priority, scheduling; U64 io[6], memory[4]; } LIMITS;
+typedef struct { U64 times[4]; U32 faults, total, active, terminated; } COUNTS;
+typedef struct { U32 all, here; U64 pids[2]; } LIST;
+#define API __declspec(dllimport)
+API H CreateJobObjectW(void *, const W *);
+API H OpenJobObjectW(U32, int, const W *);
+API int AssignProcessToJobObject(H, H);
+API int TerminateJobObject(H, U32);
+API int IsProcessInJob(H, H, int *);
+API int SetInformationJobObject(H, U32, void *, U32);
+API int QueryInformationJobObject(H, U32, void *, U32, U32 *);
+API H CreateIoCompletionPort(H, H, U64, U32);
+API int GetQueuedCompletionStatus(H, U32 *, U64 *, U64 *, U32);
+API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, START *, MADE *);
+API U32 WaitForSingleObject(H, U32);
+API int GetExitCodeProcess(H, U32 *);
+API int CloseHandle(H);
+API U32 GetLastError(void);
+API void Sleep(U32);
+API void ExitProcess(U32);
+API H GetStdHandle(U32);
+API int WriteFile(H, const void *, U32, U32 *, void *);
+API const W *GetCommandLineW(void);
+#define SELF ((H)-1)
+
+static int bad;
+static void text(const char *s) { U32 n = 0, w; while (s[n]) n++; WriteFile(GetStdHandle(-11), s, n, &w, 0); }
+static void number(U64 v) { char b[24]; int i = 23; b[i] = 0; do b[--i] = '0' + v % 10; while (v /= 10); text(b + i); }
+static void check(int line, U64 got, U64 want) {
+  if (got == want) return;
+  bad++; text("line "); number(line); text(": "); number(got); text(", not "); number(want); text("\r\n");
+}
+#define IS(a, b) check(__LINE__, (U64)(a), (U64)(b))
+
+static int child(MADE *m, U32 flags) {
+  static START s; W line[] = L"C:\\jobs.exe child";
+  s.cb = sizeof s;
+  return CreateProcessW(0, line, 0, 0, 0, flags, 0, 0, &s, m);
+}
+static H port;
+static void told(int at, U32 what, U32 pid) {
+  U32 n = 0; U64 key = 0, who = 0;
+  check(at, GetQueuedCompletionStatus(port, &n, &key, &who, 5000), 1);
+  check(at, n, what); check(at, who, pid); check(at, key, 77);
+}
+#define TOLD(what, pid) told(__LINE__, what, pid)
+static U32 code(H p) { U32 c = 0; IS(WaitForSingleObject(p, 5000), 0); GetExitCodeProcess(p, &c); return c; }
+
+void start(void) {
+  const W *c = GetCommandLineW();
+  while (*c) c++;
+  if (c[-1] == 'd') { Sleep(60000); ExitProcess(1); }
+  MADE a, b, d; int in = 9; U32 n; COUNTS counts; LIST list; static LIMITS l, back;
+  H job = CreateJobObjectW(0, L"Local\\job"), same = OpenJobObjectW(0x1F001F, 0, L"Local\\job");
+  port = CreateIoCompletionPort(SELF, 0, 0, 0);
+  struct { U64 key; H port; } to = { 77, port };
+  IS(job != 0, 1); IS(same != 0, 1); CloseHandle(same);
+  IS(SetInformationJobObject(job, 7, &to, sizeof to), 1);
+  IS(IsProcessInJob(SELF, 0, &in), 1); IS(in, 0);
+
+  // Two in the job are counted and told of, a third is too many.
+  l.flags = 8; l.active = 2;
+  IS(SetInformationJobObject(job, 9, &l, sizeof l), 1);
+  IS(QueryInformationJobObject(job, 9, &back, sizeof back, 0), 1); IS(back.active, 2);
+  IS(child(&a, 4), 1); IS(AssignProcessToJobObject(job, a.process), 1); TOLD(6, a.pid);
+  IS(child(&b, 4), 1); IS(AssignProcessToJobObject(job, b.process), 1); TOLD(6, b.pid);
+  IS(child(&d, 4), 1); IS(AssignProcessToJobObject(job, d.process), 0); IS(GetLastError(), 1816); TOLD(3, d.pid);
+  IS(IsProcessInJob(a.process, job, &in), 1); IS(in, 1);
+  IS(IsProcessInJob(d.process, job, &in), 1); IS(in, 0);
+  IS(QueryInformationJobObject(job, 1, &counts, sizeof counts, 0), 1); IS(counts.total, 2); IS(counts.active, 2);
+  IS(QueryInformationJobObject(job, 3, &list, sizeof list, 0), 1); IS(list.here, 2); IS(list.pids[0] + list.pids[1], a.pid + b.pid);
+  IS(QueryInformationJobObject(job, 3, &list, 16, &n), 0); IS(GetLastError(), 234); IS(list.all, 2); IS(list.here, 1);
+
+  // All end at once.
+  IS(TerminateJobObject(job, 5), 1); IS(code(a.process), 5); IS(code(b.process), 5);
+  U32 seen = 0, who; U64 key, pid;
+  for (int i = 0; i < 2; i++) { IS(GetQueuedCompletionStatus(port, &who, &key, &pid, 5000), 1); IS(who, 7); seen += pid; }
+  IS(seen, a.pid + b.pid); TOLD(4, 0);
+  IS(QueryInformationJobObject(job, 1, &counts, sizeof counts, 0), 1); IS(counts.active, 0); IS(counts.terminated, 2);
+
+  // The last handle ends them too, also within a second job.
+  H outer = CreateJobObjectW(0, 0), inner = CreateJobObjectW(0, 0), other = CreateJobObjectW(0, 0);
+  l.flags = 0x2000;
+  IS(SetInformationJobObject(outer, 9, &l, sizeof l), 1);
+  IS(AssignProcessToJobObject(outer, d.process), 1); IS(AssignProcessToJobObject(inner, d.process), 1);
+  IS(IsProcessInJob(d.process, outer, &in), 1); IS(in, 1);
+  IS(IsProcessInJob(d.process, inner, &in), 1); IS(in, 1);
+  CloseHandle(outer); IS(code(d.process), 0);
+
+  // Children are in the job of their parent, unless they may leave it.
+  IS(AssignProcessToJobObject(other, SELF), 1);
+  IS(child(&a, 4), 1); IS(IsProcessInJob(a.process, other, &in), 1); IS(in, 1);
+  IS(child(&b, 4 | 0x1000000), 0); IS(GetLastError(), 5);
+  l.flags = 0x800; IS(SetInformationJobObject(other, 9, &l, sizeof l), 1);
+  IS(child(&b, 4 | 0x1000000), 1); IS(IsProcessInJob(b.process, 0, &in), 1); IS(in, 0);
+  CloseHandle(other); IS(WaitForSingleObject(a.process, 100), 258);
+  text(bad ? "jobs: FAILED\r\n" : "jobs: all passed\r\n");
+  ExitProcess(bad);
+}

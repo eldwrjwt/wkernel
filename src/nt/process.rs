@@ -1,0 +1,583 @@
+use super::{Attributes, Blob, Cx, Handler, put, reply, section, thread, usage};
+use crate::{
+    kernel::{self, Plan, Process, RUNNING, kernel, me},
+    ob::{self, Object, tables},
+    status::*,
+    vm::{self, *},
+};
+use std::sync::{Arc, atomic::Ordering::*};
+
+/// The process a handle is for.
+pub fn target(h: u64) -> Result<Arc<Process>> {
+    if h as i64 == -1 {
+        return Ok(me().clone());
+    }
+    match ob::get(h)? {
+        Object::Process(p) => Ok(p),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// Ends the calling process at once.
+pub fn exit(code: u32) -> ! {
+    // The process that ends is the thread's own, wherever it is now.
+    crate::km::abandon();
+    let all = !end(me(), code, true);
+    thread::leave(code, all)
+}
+
+/// Ends the threads of a process, all or all but the caller. If it is the caller's, waits until
+/// they are gone; false if some remain. Threads of another one may need a lock for their end that
+/// the caller has, as a driver does.
+pub fn end(p: &Process, code: u32, all: bool) -> bool {
+    if all {
+        let _ = p.ending.compare_exchange(RUNNING, code.into(), AcqRel, Relaxed);
+    }
+    for round in 0..200 {
+        let own = kernel::tid();
+        let others: Vec<_> = p.threads().into_iter().filter(|t| t.tid != own).collect();
+        others.iter().for_each(|t| t.kill(code));
+        // Another one may be ending the process at the same time, and waits for this one.
+        if others.is_empty() || kernel::any_thread().is_some_and(|t| t.dying()) {
+            return true;
+        }
+        if round == 20 && !p.is_me() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(if round < 20 { 50 } else { 5000 }));
+    }
+    gap!("threads of process {} do not end", p.pid);
+    false
+}
+
+/// Waits until a process has no thread but the caller; false if it takes longer than `ms`.
+pub fn alone(p: &Process, ms: u32) -> bool {
+    for _ in 0..ms {
+        if p.threads().iter().all(|t| t.tid == kernel::tid()) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+/// Exchanges thread-local storage in all threads, for a module that is loaded or unloaded.
+/// The loader gives one entry for each thread it knows of; which thread gets which does not
+/// matter. It finds the old pointer in the entry and frees it.
+fn thread_data(cx: &Cx, p: &Process) -> Result<Status> {
+    /// ThreadLocalStoragePointer.
+    const VECTOR: u64 = 0x58;
+    const TAKEN: u32 = 2;
+    if !p.is_me() {
+        return Err(NOT_SUPPORTED);
+    }
+    // PROCESS_TLS_INFORMATION: flags, operation, entries, index or length of the old vector.
+    let [_, whole, n, index] = cx.at::<[u32; 4]>(2)?;
+    if (cx.d(3) as usize) < 16 + 24 * n as usize {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let mut entries = (0..u64::from(n)).map(|i| cx.a(2) + 16 + 24 * i);
+    for t in p.threads() {
+        // A thread without a vector has not got as far as making its own.
+        if t.teb == 0 {
+            continue;
+        }
+        let slot = t.teb + VECTOR;
+        let old: u64 = unsafe { read(slot) };
+        if old == 0 {
+            continue;
+        }
+        let e = entries.next().ok_or(INFO_LENGTH_MISMATCH)?;
+        let (new, slot) = (unsafe { read::<u64>(e + 8) }, if whole != 0 { slot } else { old + 8 * u64::from(index) });
+        unsafe {
+            if whole != 0 && old != slot {
+                vm::copy(new, old, 8 * index as usize);
+            }
+            let was = vm::swap(slot, new);
+            // A pointer to itself stands for no vector.
+            write(e + 8, if was == slot { 0 } else { was });
+            write(e + 16, u64::from(t.tid));
+            write(e, read::<u32>(e) | TAKEN);
+        }
+    }
+    Ok(SUCCESS)
+}
+
+pub const TABLE: &[(&str, Handler)] = &[
+    ("NtTerminateProcess", |cx| {
+        if cx.d(1) != 0 {
+            crate::boot::trace_callers(cx.frame.sp());
+        }
+        if cx.a(0) == 0 {
+            // Only the other threads end; the caller goes on to run its exit code.
+            end(me(), cx.d(1), false);
+            return Ok(SUCCESS);
+        }
+        let p = target(cx.a(0))?;
+        note!("process {} exits with {:#x}", p.pid, cx.d(1));
+        if p.is_me() {
+            exit(cx.d(1));
+        }
+        end(&p, cx.d(1), true);
+        Ok(SUCCESS)
+    }),
+    ("NtOpenProcess", |cx| {
+        let pid: u64 = cx.at(3)?;
+        let p = tables().processes.get(&(pid as u32)).cloned().ok_or(NO_SUCH_PROCESS)?;
+        let flags = Attributes::read(cx.a(2)).flags;
+        cx.put(0, ob::process_handle(&p, cx.d(1), flags & 0x202)?);
+        Ok(SUCCESS)
+    }),
+    ("NtGetNextProcess", |cx| {
+        let after = if cx.a(0) == 0 { 0 } else { target(cx.a(0))?.pid };
+        let h = {
+            let mut t = tables();
+            let id = t.processes.range(after + 1..).next().and_then(|p| p.1.id.get()).copied().ok_or(NO_MORE_ENTRIES)?;
+            t.give(ob::holder(), ob::Handle { id, access: cx.d(1), flags: cx.d(2) })
+        };
+        cx.put(4, h);
+        Ok(SUCCESS)
+    }),
+    ("NtCreateUserProcess", create),
+    ("NtSuspendProcess", |cx| {
+        for t in target(cx.a(0))?.threads() {
+            t.suspended.fetch_add(1, AcqRel);
+            t.poke();
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtResumeProcess", |cx| {
+        target(cx.a(0))?.threads().iter().for_each(|t| _ = thread::resume(t));
+        Ok(SUCCESS)
+    }),
+    ("NtSetInformationProcess", |cx| {
+        let p = target(cx.a(0))?;
+        match cx.d(1) {
+            // Access token: token and thread handles.
+            9 => *p.token.lock() = super::token::get(cx.at(2)?)?.of_process(p.protection),
+            0x23 => return thread_data(cx, &p),
+            24 => {
+                p.session.store(cx.at(2)?, Release);
+                crate::km::session_changed(&p);
+            }
+            c => note!("process information class {c:#x} is ignored"),
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtQueryInformationProcess", query),
+    ("NtRaiseHardError", |cx| {
+        crate::boot::trace_callers(cx.frame.sp());
+        let (code, n, mask, p) = (cx.d(0), cx.a(1) & 7, cx.a(2), cx.a(3));
+        let text = (0..n).map(|i| {
+            let v: u64 = unsafe { read(p + 8 * i) };
+            if mask >> i & 1 != 0 { super::ustr(v) } else { format!("{v:#x}") }
+        });
+        let text = text.collect::<Vec<_>>().join(", ");
+        say!("wkernel: hard error {code:#010x} from {}: {text}", me().path);
+        cx.put(5, 0u32);
+        Ok(SUCCESS)
+    }),
+];
+
+fn query(cx: &mut Cx) -> Result<Status> {
+    let p = target(cx.a(0))?;
+    let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
+    let b = Blob::default();
+    let b = match class {
+        0 | 0xFFFF => {
+            let code = p.exit.load(Acquire);
+            let code = if code == RUNNING { 0x103 } else { code as u32 };
+            let b = b.d(code).d(0).q(p.peb.load(Acquire));
+            let b = b.q(u64::MAX >> (64 - super::sysinfo::processors())).d(8).d(0);
+            let b = b.q(p.pid.into()).q(p.parent.into());
+            // The extended form is wrapped in its size and flags.
+            if len == 64 {
+                let mut e = Blob::default().q(64).0;
+                e.extend(b.0);
+                e.extend(0u64.to_le_bytes());
+                Blob(e)
+            } else {
+                b
+            }
+        }
+        // VM counters.
+        3 => usage::memory(&p, len >= 96),
+        // Quota limits: none to speak of.
+        1 => {
+            const MB: u64 = 1 << 20;
+            let b = b.q(u64::MAX).q(u64::MAX).q(200 * 1024).q(MB + MB / 2).q(u64::MAX).q(i64::MAX as u64);
+            if len >= 0x58 { b.zero(0x58 - 48) } else { b }
+        }
+        // Times: creation, exit, kernel, user.
+        4 => {
+            let u = usage::of_process(&p);
+            b.q(p.started).q(p.used.lock()[0]).q(u.kernel).q(u.user)
+        }
+        // Debug port, WOW64 information, debug object.
+        7 | 26 => b.q(0),
+        // Owner: whoever created it, until a console host takes over. csrss accepts new
+        // processes from their owner only.
+        49 => b.q(p.parent.into()),
+        // Sequence number: identifiers are never used twice.
+        92 => b.q(p.pid.into()),
+        30 => return Err(0xC000_0353),
+        12 | 29 => b.d(0),
+        31 => b.d(1),
+        18 => b.b(0).b(2),
+        20 => b.d(tables().count(p.pid)),
+        // I/O counters.
+        2 => b.zero(48),
+        // Affinity.
+        21 => b.q(u64::MAX >> (64 - super::sysinfo::processors())),
+        24 => b.d(p.session.load(Acquire)),
+        // Drives: C: only, a fixed disk.
+        23 => b.d(1 << 2).zero(2).b(3).zero(29),
+        27 | 43 => {
+            let p = if class == 27 {
+                p.path.replacen(r"\??\C:", r"\Device\HarddiskVolume1", 1)
+            } else {
+                p.path.trim_start_matches(r"\??\").into()
+            };
+            let n = p.encode_utf16().count() as u16 * 2;
+            b.w(n).w(n + 2).d(0).q(buf + 16).wide(&p).w(0)
+        }
+        // Execute options: NX is on for good.
+        34 => b.d(0xD),
+        // Drive letters may differ between logon sessions.
+        28 => b.d(1),
+        36 => b.d(0x5A17_C0DE ^ p.pid),
+        37 => section::information(&p.exe),
+        // Priorities of I/O and memory.
+        33 => b.d(2),
+        39 => b.d(5),
+        // Mitigation policy: none is on.
+        52 => {
+            let p: u32 = unsafe { read(buf) };
+            b.d(p).d(0)
+        }
+        // Protection level, subsystem kind, energy, fault information.
+        61 => b.b(p.protection),
+        75 => b.d(0),
+        // Cycles: in all, and of the threads that run now.
+        38 => {
+            let n = usage::cycles(p.host.load(Acquire), false);
+            b.q(n).q(n)
+        }
+        60 => {
+            let line = command_line(&p)?;
+            let n = line.encode_utf16().count() as u16 * 2;
+            b.w(n).w(n + 2).d(0).q(buf + 16).wide(&line).w(0)
+        }
+        // What was done with each handle, which is kept for nobody.
+        32 => return Err(INVALID_PARAMETER),
+        // How long it has run, in three clocks, and whether it hangs. It is never suspended as a
+        // whole, and the machine does not sleep.
+        88 => {
+            let (now, time) = (kernel::uptime(), crate::fs::nt_time(std::time::SystemTime::now()));
+            let end = p.used.lock()[0];
+            let since = if end == 0 { 0 } else { time.saturating_sub(end) };
+            let age = time.saturating_sub(since).saturating_sub(p.started);
+            let over = if end == 0 { 0 } else { now.saturating_sub(since) };
+            b.q(now).q(now).q(over).q(age).q(age).q(0).d(u32::from(end != 0) << 9).d(0)
+        }
+        // Which of the things done to it are logged: none.
+        96 => b.d(0),
+        64 => return telemetry(&p, buf, len, ret),
+        // Information about the silo of the process, which is in none.
+        69 => return Err(NO_JOB),
+        // NT does not know this one either; the runtime library asks all the same.
+        86 => return Err(INVALID_INFO_CLASS),
+        c => {
+            gap!("NtQueryInformationProcess class {c} length {len:#x}");
+            return Err(INVALID_INFO_CLASS);
+        }
+    };
+    reply(buf, len, ret, &b.0)
+}
+
+/// There is no job that the process is in.
+const NO_JOB: Status = 0xC000_01AE;
+
+fn command_line(p: &Process) -> Result<String> {
+    let peb = p.peb.load(Acquire);
+    // The system process has none.
+    if peb == 0 {
+        return Ok(String::new());
+    }
+    p.run(move || match unsafe { read::<u64>(peb + 0x20) } {
+        0 => String::new(),
+        parameters => super::ustr(parameters + 0x70),
+    })
+}
+
+/// PROCESS_TELEMETRY_ID_INFORMATION: a header with offsets of what follows it. With room for the
+/// header only, that is given.
+fn telemetry(p: &Process, buf: u64, len: u32, ret: u64) -> Result<Status> {
+    const HEADER: u32 = 0x60;
+    let user = p.token.lock().user.to_vec();
+    let wide = |s: &str| Blob::default().wide(s).w(0).0;
+    let image = p.path.replacen(r"\??\C:", r"\Device\HarddiskVolume1", 1);
+    let parts = [user, wide(&image), wide(""), wide(""), wide(&command_line(p)?)];
+    let all = HEADER + parts.iter().map(|p| p.len() as u32).sum::<u32>();
+    // Size, id, start key, times of creation, sequence number, session.
+    let b = Blob::default().d(HEADER).d(p.pid).q(p.pid.into()).q(p.started).q(0).q(0);
+    let b = b.q(p.pid.into()).q(0).d(p.session.load(Acquire)).d(0).d(p.exe.checksum).d(p.exe.stamp);
+    let mut at = HEADER;
+    let mut b = parts.iter().fold(b, |b, p| {
+        at += p.len() as u32;
+        b.d(at - p.len() as u32)
+    });
+    b.0.resize(HEADER as usize, 0);
+    b.0.extend(parts.concat());
+    put(ret, all);
+    if len < HEADER {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let n = if len < all { HEADER } else { all };
+    unsafe { vm::store(buf, &b.0[..n as usize]) };
+    Ok(if len < all { BUFFER_OVERFLOW } else { SUCCESS })
+}
+
+/// Offsets of the string buffers in RTL_USER_PROCESS_PARAMETERS.
+const STRINGS: [u64; 8] = [0x40, 0x58, 0x68, 0x78, 0xB8, 0xC8, 0xD8, 0xE8];
+
+/// Copies process parameters into the calling process, given as they were elsewhere.
+fn place(mut block: Vec<u8>, from: u64, env: Vec<u8>, handles: [Option<u64>; 3]) -> Result<u64> {
+    let start = align_up(block.len() as u64, 16);
+    let base = kernel::vm().alloc(0, start + env.len() as u64, PAGE_READWRITE)?;
+    let normal = block[8] & 1 != 0;
+    for at in STRINGS {
+        let f: &mut [u8; 8] = block[at as usize..].first_chunk_mut().ok_or(INVALID_PARAMETER)?;
+        let p = u64::from_le_bytes(*f);
+        if p != 0 {
+            *f = if normal { p.wrapping_sub(from).wrapping_add(base) } else { p + base }.to_le_bytes();
+        }
+    }
+    block[8] |= 1;
+    block[0x80..0x88].copy_from_slice(&(base + start).to_le_bytes());
+    for (i, h) in handles.into_iter().enumerate() {
+        if let Some(h) = h {
+            block[0x20 + 8 * i..0x28 + 8 * i].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    unsafe {
+        vm::store(base, &block);
+        vm::store(base + start, &env);
+    }
+    Ok(base)
+}
+
+/// Process parameters and their environment, to be built up again in a new process.
+fn captured(params: u64) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (max, used): (u32, u32) = unsafe { (read(params), read(params + 4)) };
+    let bytes = |p: u64, n: u64| unsafe { vm::bytes(p, n as usize) };
+    let block = bytes(params, u64::from(max.max(used)));
+    if block.len() < 0x400 {
+        return Err(INVALID_PARAMETER);
+    }
+    let (env, env_size): (u64, u64) = unsafe { (read(params + 0x80), read(params + 0x3F0)) };
+    Ok((block, if env == 0 { vec![0; 4] } else { bytes(env, env_size) }))
+}
+
+/// Starts a console host for the caller, which gets the `server` end of the console and
+/// finds the handle in its command line. The caller has left room for that.
+pub fn start_console_host(params: u64, server: ob::Handle) -> Result<u32> {
+    let image = r"\SystemRoot\System32\Conhost.exe";
+    let host = crate::fs::resolve(image)?;
+    let exe = section::image(&host)?;
+    let (block, env) = captured(params)?;
+    let token = Arc::new(me().token.lock().copy(1, 0));
+    let session = token.state.lock().session;
+    let plan = Plan {
+        host,
+        path: image.into(),
+        exe: exe.pe.clone(),
+        parent: Some(me().clone()),
+        inherit: false,
+        bare: false,
+        system: false,
+        suspended: true,
+        session,
+        protection: 0,
+        token,
+        params: Box::new(move || place(block, params, env, [None; 3])),
+    };
+    let (p, t) = kernel::spawn(plan)?;
+    let own = tables().give(p.pid, server);
+    let line: Vec<u16> = format!("{} {own:#x}\0", super::ustr(params + 0x60)).encode_utf16().collect();
+    let peb = p.peb.load(Acquire);
+    let fits = p.run(move || unsafe {
+        let at = read::<u64>(peb + 0x20) + 0x70;
+        let (room, text): (u16, u64) = (read(at + 2), read(at + 8));
+        let fits = text != 0 && line.len() * 2 <= usize::from(room);
+        if fits {
+            vm::store(text, &line);
+            write(at, line.len() as u16 * 2 - 2);
+        }
+        fits
+    })?;
+    if !fits {
+        end(&p, BUFFER_TOO_SMALL, true);
+        return Err(BUFFER_TOO_SMALL);
+    }
+    note!("console host {} for {}", p.pid, me().pid);
+    thread::resume(&t);
+    Ok(p.pid)
+}
+
+fn create(cx: &mut Cx) -> Result<Status> {
+    let (pflags, tflags, params, info) = (cx.d(6), cx.d(7), cx.a(8), cx.a(9));
+    let mut image = super::ustr(params + 0x60);
+    let mut token = me().token.lock().clone();
+    let mut parent = me().clone();
+    let (mut client, mut teb_out, mut image_out, mut std_info) = (0, 0, 0, 0u32);
+    let mut protection = 0;
+    let mut only: Option<Vec<u64>> = None;
+    let mut jobs: Vec<u64> = vec![];
+    let list = cx.a(10);
+    if list != 0 {
+        let end = list + unsafe { read::<u64>(list) };
+        let mut at = list + 8;
+        while at + 32 <= end {
+            let [attr, size, value, _] = unsafe { read::<[u64; 4]>(at) };
+            match attr & 0xFFFF {
+                0 => parent = target(value)?,
+                2 => token = super::token::get(value)?,
+                3 => client = value,
+                4 => teb_out = value,
+                5 => {
+                    let w = unsafe { vm::elements::<u16>(value, size as usize / 2) };
+                    image = String::from_utf16_lossy(&w);
+                }
+                6 => image_out = value,
+                10 => std_info = unsafe { read(value) },
+                11 => {
+                    only = Some((0..size / 8).map(|i| unsafe { read(value + 8 * i) }).collect());
+                }
+                17 => protection = value as u8,
+                19 => jobs = (0..size / 8).map(|i| unsafe { read(value + 8 * i) }).collect(),
+                a => note!("process attribute {a}"),
+            }
+            at += 32;
+        }
+    }
+    note!("image {image} flags {pflags:#x} {tflags:#x}");
+    note!("command {}", super::ustr(params + 0x70));
+    const BREAKAWAY: u32 = 1;
+    let job = super::job::inherited(&parent, pflags & BREAKAWAY != 0)?;
+    let host = crate::fs::resolve(&image)?;
+    let exe = section::image(&host)?;
+    if exe.pe.machine != crate::arch::MACHINE {
+        return Err(0xC000_0131);
+    }
+    if exe.pe.characteristics & 0x2000 != 0 {
+        return Err(INVALID_IMAGE_FORMAT);
+    }
+    let (block, env) = captured(params)?;
+    let inherit = pflags & 4 != 0;
+    // Standard handles that are not inherited are duplicated for console programs.
+    let mut standard = [None; 3];
+    let mut gifts = vec![];
+    if !inherit && std_info & 3 != 0 && exe.pe.subsystem == 3 {
+        let mut t = tables();
+        for i in 0..3u64 {
+            let h: u64 = unsafe { read(params + 0x20 + 8 * i) };
+            if let Ok(own) = t.handle(crate::ob::holder(), h) {
+                t.hold(own.id);
+                gifts.push((i as usize, own));
+            }
+        }
+    }
+    for (n, (i, _)) in gifts.iter().enumerate() {
+        standard[*i] = Some(4 * (n as u64 + 1));
+    }
+    // The console goes to the new process whether or not its handle is inheritable.
+    let console = {
+        let mut t = tables();
+        let h = t.handle(crate::ob::holder(), unsafe { read(params + 0x10) }).ok();
+        let h = h.filter(|h| matches!(t.object(h.id), Object::Console(_)) && !(inherit && h.flags & 2 != 0));
+        h.inspect(|h| t.hold(h.id))
+    };
+    // Each process has a token of its own.
+    let token = Arc::new(token.copy(1, 0));
+    const CREATE_SESSION: u32 = 0x80;
+    if pflags & CREATE_SESSION != 0 {
+        let n = kernel().next_session.fetch_add(1, Relaxed);
+        token.state.lock().session = n;
+        tables().add(Object::Opaque("Session"), Some(&format!(r"\KernelObjects\Session{n}")));
+    }
+    let session = token.state.lock().session;
+    let plan = Plan {
+        host,
+        path: image.clone(),
+        exe: exe.pe.clone(),
+        parent: Some(parent.clone()),
+        inherit,
+        bare: false,
+        system: false,
+        suspended: true,
+        session,
+        protection,
+        token: token.of_process(protection),
+        params: Box::new(move || place(block, params, env, standard)),
+    };
+    let (p, t) = kernel::spawn(plan)?;
+    super::job::enter(&p, job, &jobs).inspect_err(|e| _ = end(&p, *e, true))?;
+    {
+        let mut g = tables();
+        for (_, h) in gifts {
+            g.give(p.pid, h);
+            g.unref(h.id);
+        }
+        if let Some(keep) = only {
+            g.keep_only(p.pid, &keep);
+        }
+    }
+    if let Some(h) = console {
+        let mut g = tables();
+        let own = g.give(p.pid, h);
+        g.unref(h.id);
+        drop(g);
+        let peb = p.peb.load(Acquire);
+        p.run(move || unsafe { write(read::<u64>(peb + 0x20) + 0x10, own) })?;
+    }
+    let flags = |i| Attributes::read(cx.a(i)).handle();
+    let process = ob::give_held(*p.id.get().unwrap(), cx.d(2), flags(4));
+    let first = ob::give_held(*t.id.get().unwrap(), cx.d(3), flags(5));
+    cx.put(0, process);
+    cx.put(1, first);
+    put(client, [u64::from(p.pid), u64::from(t.tid)]);
+    put(teb_out, t.teb);
+    if image_out != 0 {
+        let b = section::information(&exe.pe).0;
+        unsafe { vm::store(image_out, &b) };
+    }
+    if info != 0 {
+        let peb = p.peb.load(Acquire);
+        let (file, section) = section::open_image(&image, &exe)?;
+        // The side-by-side assemblies that the program wants are in its manifest.
+        const MANIFEST: u32 = 24;
+        let pe = exe.pe.clone();
+        let (params, manifest) = p.run(move || unsafe {
+            let base: u64 = read(peb + 0x10);
+            let found = pe.resource(vm::slice(base, pe.image_size as usize), MANIFEST, 1);
+            (read::<u64>(peb + 0x20), found.map(|(at, size)| (base + u64::from(at), size)))
+        })?;
+        const MANIFEST_DETECTED: u32 = 8;
+        let (at, size) = manifest.unwrap_or_default();
+        unsafe {
+            // PsCreateSuccess
+            write(info + 0x08, 6u32);
+            write(info + 0x10, if manifest.is_some() { MANIFEST_DETECTED } else { 0 });
+            write(info + 0x18, [file, section, params]);
+            write(info + 0x30, [0u32, 1]);
+            write(info + 0x38, [peb, 0, at, u64::from(size)]);
+        }
+    }
+    note!("process {} thread {} of {image}", p.pid, t.tid);
+    crate::clock::tell(|| format!("process {:x} starts: {}", p.pid, super::ustr(params + 0x70)));
+    if tflags & 1 == 0 {
+        thread::resume(&t);
+    }
+    Ok(SUCCESS)
+}

@@ -1,0 +1,8 @@
+[package]
+name = "wk-registry"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Configuration manager storage layer: regf hive reader, layered registry tree, overlay persistence"
+
+[dependencies]

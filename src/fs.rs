@@ -1,0 +1,89 @@
+//! Drive C: is a host directory. Names are looked up exactly first, then without case.
+use crate::{ob, status::*};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::SystemTime,
+};
+
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+pub type Index = (SystemTime, HashMap<String, String>);
+
+pub fn set_root(p: &Path) {
+    let _ = ROOT.set(p.to_path_buf());
+}
+
+/// The host's name for `name` in `dir`, from an index that is rebuilt when `dir` changes.
+fn lookup(dir: &Path, name: &str) -> Option<String> {
+    if dir.join(name).symlink_metadata().is_ok() {
+        return Some(name.into());
+    }
+    let stamp = dir.metadata().and_then(|m| m.modified()).ok()?;
+    let mut all = crate::kernel::kernel().names.lock();
+    if all.get(dir).is_none_or(|(t, _)| *t != stamp) {
+        let names = dir
+            .read_dir()
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .map(|n| (n.to_lowercase(), n))
+            .collect();
+        all.insert(dir.into(), (stamp, names));
+    }
+    all[dir].1.get(&name.to_lowercase()).cloned()
+}
+
+/// The name of the volume that does not depend on drive letters.
+pub const VOLUME: &str = r"\??\Volume{1d00c0de-0000-0000-0000-100000000000}";
+
+/// Files go by the drive letter, whatever name of the volume they were opened by.
+pub fn by_letter(nt: String) -> String {
+    match nt.get(..VOLUME.len()) {
+        Some(p) if p.eq_ignore_ascii_case(VOLUME) => format!(r"\??\C:{}", &nt[VOLUME.len()..]),
+        _ => nt,
+    }
+}
+
+/// Strips the namespace prefix: what is left starts with `\` and is relative to C:.
+pub fn on_drive(nt: &str) -> Option<&str> {
+    let low = nt.to_ascii_lowercase();
+    for p in [r"\??\c:", r"\dosdevices\c:", r"\global??\c:", r"\device\harddiskvolume1"] {
+        if low.starts_with(p) {
+            return Some(&nt[p.len()..]);
+        }
+    }
+    low.starts_with(r"\systemroot").then(|| &nt[1..])
+}
+
+/// The host path of an NT path. The last component may be missing; then it is as given.
+pub fn resolve(nt: &str) -> Result<PathBuf> {
+    let rest = on_drive(nt).ok_or_else(|| ob::missing(nt))?;
+    let mut p = ROOT.get().expect("root is set").clone();
+    let mut parts: Vec<&str> = vec![];
+    for c in rest.split('\\').filter(|c| !c.is_empty() && *c != ".") {
+        match c {
+            ".." => drop(parts.pop()),
+            // The guest must not leave the root through the host's separator.
+            c if c.contains(['/', '\0']) => return Err(OBJECT_NAME_INVALID),
+            c => parts.push(c),
+        }
+    }
+    if !rest.starts_with('\\') && parts.first().is_some_and(|c| c.eq_ignore_ascii_case("systemroot")) {
+        parts[0] = "Windows";
+    }
+    let n = parts.len();
+    for (i, c) in parts.into_iter().enumerate() {
+        match lookup(&p, c) {
+            Some(real) => p.push(real),
+            None if i + 1 == n => p.push(c),
+            None => return Err(OBJECT_PATH_NOT_FOUND),
+        }
+    }
+    Ok(p)
+}
+
+/// 100 ns units since 1601.
+pub fn nt_time(t: SystemTime) -> u64 {
+    let d = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    d.as_nanos() as u64 / 100 + 116_444_736_000_000_000
+}

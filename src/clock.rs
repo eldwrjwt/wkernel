@@ -1,0 +1,99 @@
+//! `--clock`: where the time of a run goes. It tells when processes start and end and which
+//! system calls took long, and at the end how often each was made and how long all took.
+use crate::{arch::Frame, boot, kernel, nt, ob, win32k::TABLE_BIT};
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+/// What counts as long.
+const LONG: Duration = Duration::from_millis(250);
+/// System calls of ntdll, then those of win32k.
+const CALLS: usize = 0x2000;
+
+#[derive(Default)]
+struct Sum {
+    count: AtomicU64,
+    nanoseconds: AtomicU64,
+}
+
+struct Clock {
+    start: Instant,
+    /// On the heap that all processes share.
+    calls: Box<[Sum]>,
+}
+static CLOCK: OnceLock<Clock> = OnceLock::new();
+
+pub fn set() {
+    let _ = CLOCK.set(Clock { start: Instant::now(), calls: (0..CALLS).map(|_| Sum::default()).collect() });
+}
+
+pub fn on() -> bool {
+    CLOCK.get().is_some()
+}
+
+/// Says what has happened, with the time.
+pub fn tell(what: impl FnOnce() -> String) {
+    if let Some(c) = CLOCK.get() {
+        say!("clock {:.3} {}", c.start.elapsed().as_secs_f64(), what());
+    }
+}
+
+/// To be called before a system call of the guest's; then `end`.
+pub fn begin() -> Option<Instant> {
+    CLOCK.get().map(|_| Instant::now())
+}
+pub fn end(begun: Option<Instant>, number: u32, frame: &Frame) {
+    let (Some(begun), Some(c)) = (begun, CLOCK.get()) else { return };
+    let took = begun.elapsed();
+    let i = (number & 0xFFF) as usize + if number & TABLE_BIT != 0 { CALLS / 2 } else { 0 };
+    c.calls[i].count.fetch_add(1, Relaxed);
+    c.calls[i].nanoseconds.fetch_add(took.as_nanos() as u64, Relaxed);
+    if took < LONG {
+        return;
+    }
+    let name = nt::name(number);
+    // Threads of pools wait there for something to do.
+    if name == "NtWaitForWorkViaWorkerFactory" {
+        return;
+    }
+    let on = if name.starts_with("NtWaitForSingleObject") || name.starts_with("NtAlpcSend") || name.contains("File") {
+        ob::id(frame.arg(0)).map(|id| {
+            let mut t = ob::tables();
+            format!(" {} {}", t.object(id).kind(), t.name_of(id))
+        })
+    } else {
+        Err(0)
+    };
+    tell(|| {
+        format!(
+            "[{:x}:{:x}] {name} took {:.3} = {:#x}{} from {}",
+            kernel::me().pid,
+            kernel::tid(),
+            took.as_secs_f64(),
+            frame.ret(),
+            on.unwrap_or_default(),
+            boot::symbol(frame.caller())
+        )
+    });
+    if took > LONG * 4 {
+        for a in boot::callers(frame.sp()).take(70) {
+            say!("    from {}", boot::symbol(a));
+        }
+    }
+}
+
+/// Says what there is to say at the end.
+pub fn sums() {
+    let Some(c) = CLOCK.get() else { return };
+    let mut all: Vec<_> = c.calls.iter().enumerate().filter(|(_, s)| s.count.load(Relaxed) != 0).collect();
+    all.sort_by_key(|(_, s)| std::cmp::Reverse(s.nanoseconds.load(Relaxed)));
+    for (i, s) in all {
+        let number = if i < CALLS / 2 { i as u32 } else { (i - CALLS / 2) as u32 | TABLE_BIT };
+        let (n, ns) = (s.count.load(Relaxed), s.nanoseconds.load(Relaxed));
+        tell(|| format!("sum {:.3} s {n} {} ns {}", ns as f64 / 1e9, ns / n, nt::name(number)));
+    }
+}

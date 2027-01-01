@@ -1,0 +1,166 @@
+#![allow(dead_code)]
+#[macro_use]
+mod log;
+
+mod arch;
+mod boot;
+mod clock;
+mod fs;
+mod guard;
+mod heap;
+mod kernel;
+mod km;
+mod lock;
+mod nt;
+mod ob;
+mod pe;
+mod screen;
+mod stack;
+mod status;
+mod trap;
+mod vm;
+mod win32k;
+
+use std::path::PathBuf;
+
+const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
+               [--input PATH] [--screen FILE] [--net] [--bare]
+               PROGRAM [ARGS...]
+  --root DIR  host directory that is drive C:
+  --trace     log every system call
+  --trace-from SECONDS
+              as --trace, but only from so long after the start
+  --clock     tell when programs start and end, which system calls take long, and at the end how
+              often each was made and how long all took
+  --callers SYSCALL
+              with --trace: show who makes this system call
+  --follow SYSCALL[#N][@PROGRAM]
+              log every function call a thread makes after its first such system call, or the
+              first after N of them, in programs with PROGRAM in their command line (x86-64; implies --slow)
+  --set KEY\\NAME=VALUE
+              change a registry value, under HKEY_LOCAL_MACHINE, before the system starts
+  --merge HIVE DELTA
+              only merge a differencing hive of a container image with the hive of the layer below
+  --strict    stop at the first system call that is not implemented
+  --slow      let every system call trap instead of rewriting the stubs of images
+  --pku       keep guest code out of the kernel's heap with a memory protection key
+  --run COMMAND
+              with smss.exe as PROGRAM: start this in a console on the terminal when the system is up;
+              needs terminal.exe in System32
+  --kill NAME@SECONDS[:SIGNAL]
+              end the first process of a program NAME so long after it has started: in order, or by
+              a signal of the host's; to see what becomes of the others
+  --screen FILE
+              keep a picture of the screen in this PNG file
+  --net       let guests open connections to other machines; without it they only reach each other.
+              The host itself and link-local addresses stay out of reach. Datagrams are only
+              received from the address last sent to
+  --input PATH
+              take input from a file, or a named pipe that stays in use, in lines such as:
+              key 1e down | key e048 up (scan codes of set 1) | move 640 400 (pixels) |
+              move by -5 0 | button left down (right, middle, x1, x2) | wheel -120 | hwheel 120 |
+              sleep 500 (ms) | wait keyboard, wait mouse (until the system reads from it)
+  --bare      start at the program's entry point, without ntdll
+  PROGRAM     a Windows path (C:\\...) or a host path";
+
+pub struct Options {
+    pub root: PathBuf,
+    pub bare: bool,
+    pub kill: Option<String>,
+    pub net: bool,
+    pub input: Option<String>,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Hands the terminal to the guest: keys arrive one by one and are not echoed. This process
+/// stays behind to put things right again when the system has ended, however that happens.
+fn lend_terminal() {
+    unsafe {
+        let mut old: libc::termios = std::mem::zeroed();
+        if libc::isatty(1) == 0 || libc::tcgetattr(0, &mut old) != 0 {
+            return;
+        }
+        let parent = libc::getpid();
+        let child = libc::fork();
+        if child == 0 {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+        }
+        if child <= 0 {
+            return;
+        }
+        let mut raw = old;
+        libc::cfmakeraw(&mut raw);
+        libc::tcsetattr(0, libc::TCSANOW, &raw);
+        let mut status = 0;
+        while libc::waitpid(child, &mut status, 0) < 0 {}
+        libc::tcsetattr(0, libc::TCSADRAIN, &old);
+        std::process::exit(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 255 });
+    }
+}
+
+fn main() {
+    let mut o = Options { root: "/".into(), bare: false, kill: None, net: false, input: None, program: String::new(), args: vec![] };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--root" => o.root = it.next().unwrap_or_default().into(),
+            "--trace" => log::set_trace(),
+            "--clock" => clock::set(),
+            "--trace-from" => log::set_trace_from(it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
+            "--callers" => log::set_callers(it.next().unwrap_or_default()),
+            "--follow" => {
+                log::set_follow(it.next().unwrap_or_default());
+                trap::set_slow();
+            }
+            "--strict" => log::set_strict(),
+            // For finding faults in drivers.
+            "--break" => km::debug::want(&it.next().unwrap_or_default()),
+            "--walk" => km::debug::want_walk(&it.next().unwrap_or_default()),
+            "--stop" => km::debug::set_stop(),
+            "--slow" => trap::set_slow(),
+            "--pku" => {
+                if !heap::protect() {
+                    eprintln!("wkernel: no memory protection keys here, going on without");
+                }
+            }
+            "--run" => {
+                nt::registry::set_program(it.next().unwrap_or_default());
+                lend_terminal();
+            }
+            "--screen" => screen::want(it.next().unwrap_or_default()),
+            "--set" => nt::registry::set_value(it.next().unwrap_or_default()),
+            "--merge" => {
+                let (hive, delta) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
+                if let Err(e) = nt::registry::merge(&hive, &delta) {
+                    eprintln!("wkernel: cannot merge {delta} into {hive}: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--kill" => o.kill = it.next(),
+            "--net" => o.net = true,
+            "--input" => o.input = it.next(),
+            "--bare" => o.bare = true,
+            _ => {
+                o.program = a;
+                o.args = it.collect();
+                break;
+            }
+        }
+    }
+    if o.program.is_empty() {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    }
+    match boot::start(&o) {
+        Ok(never) => match never {},
+        Err(s) => {
+            eprintln!("wkernel: cannot start {}: {s:#010x}", o.program);
+            std::process::exit(1);
+        }
+    }
+}

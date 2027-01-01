@@ -1,0 +1,483 @@
+//! The guest address space of this process: NT's reserve/commit model over mmap.
+use crate::status::*;
+use std::{
+    collections::BTreeMap,
+    mem::{ManuallyDrop, MaybeUninit},
+};
+
+/// Guest addresses are below this, host ones above. It fits the 39-bit address spaces of
+/// many Android kernels, and seccomp can test it with the high word of the pc alone.
+pub const GUEST_END: u64 = 1 << 38;
+pub const PAGE: u64 = 0x1000;
+/// Allocation granularity.
+pub const GRAIN: u64 = 0x1_0000;
+const LOWEST: u64 = GRAIN;
+/// Where addresses are looked for when the guest has no wish.
+const SEARCH: u64 = 0x2_0000_0000;
+
+pub const PAGE_NOACCESS: u32 = 1;
+pub const PAGE_READONLY: u32 = 2;
+pub const PAGE_READWRITE: u32 = 4;
+pub const PAGE_WRITECOPY: u32 = 8;
+pub const PAGE_EXECUTE: u32 = 0x10;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+pub const PAGE_GUARD: u32 = 0x100;
+
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_FREE: u32 = 0x1_0000;
+pub const MEM_PRIVATE: u32 = 0x2_0000;
+pub const MEM_MAPPED: u32 = 0x4_0000;
+pub const MEM_IMAGE: u32 = 0x100_0000;
+
+pub struct Region {
+    pub size: u64,
+    pub protect: u32,
+    pub kind: u32,
+    /// The protection of each page; 0 is reserved only.
+    pages: Vec<u32>,
+    /// NT path of the mapped file.
+    pub file: Option<String>,
+}
+
+pub struct Info {
+    pub base: u64,
+    pub alloc_base: u64,
+    pub alloc_protect: u32,
+    pub size: u64,
+    pub state: u32,
+    pub protect: u32,
+    pub kind: u32,
+}
+
+#[derive(Default)]
+pub struct Vm {
+    regions: BTreeMap<u64, Region>,
+}
+
+pub fn align_up(v: u64, a: u64) -> u64 {
+    v.wrapping_add(a - 1) & !(a - 1)
+}
+
+fn host_prot(p: u32) -> Result<i32> {
+    use libc::{PROT_EXEC as X, PROT_NONE, PROT_READ as R, PROT_WRITE as W};
+    if p & PAGE_GUARD != 0 {
+        return Ok(PROT_NONE);
+    }
+    Ok(match p & 0xFF {
+        0 | PAGE_NOACCESS => PROT_NONE,
+        PAGE_READONLY => R,
+        PAGE_READWRITE | PAGE_WRITECOPY => R | W,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ => R | X,
+        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => R | W | X,
+        _ => return Err(INVALID_PAGE_PROTECTION),
+    })
+}
+
+fn host_map(addr: u64, size: u64) -> Result<()> {
+    let p = unsafe {
+        libc::mmap(
+            addr as *mut _,
+            size as usize,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    if p as u64 == addr {
+        return Ok(());
+    }
+    if p != libc::MAP_FAILED {
+        unsafe { libc::munmap(p, size as usize) };
+    }
+    Err(CONFLICTING_ADDRESSES)
+}
+
+fn host_protect(addr: u64, size: u64, p: u32) -> Result<()> {
+    match unsafe { libc::mprotect(addr as *mut _, size as usize, host_prot(p)?) } {
+        0 => Ok(()),
+        _ => Err(NO_MEMORY),
+    }
+}
+
+impl Vm {
+    fn find(&self, addr: u64) -> Option<(u64, &Region)> {
+        let (&b, r) = self.regions.range(..=addr).next_back()?;
+        (addr < b + r.size).then_some((b, r))
+    }
+
+    fn find_mut(&mut self, addr: u64) -> Option<(u64, &mut Region)> {
+        let (&b, r) = self.regions.range_mut(..=addr).next_back()?;
+        (addr < b + r.size).then_some((b, r))
+    }
+
+    fn is_free(&self, addr: u64, size: u64) -> bool {
+        self.regions.range(..addr + size).next_back().is_none_or(|(b, r)| b + r.size <= addr)
+    }
+
+    /// Reserves address space. `limit` is the highest address the range may touch.
+    pub fn reserve(
+        &mut self,
+        addr: u64,
+        size: u64,
+        protect: u32,
+        kind: u32,
+        limit: u64,
+        align: u64,
+    ) -> Result<u64> {
+        host_prot(protect)?;
+        let limit = limit.min(GUEST_END - 1);
+        let (base, size) = if addr != 0 {
+            let b = addr & !(GRAIN - 1);
+            (b, align_up(addr.checked_add(size).ok_or(INVALID_PARAMETER)?, PAGE) - b)
+        } else {
+            (0, align_up(size, PAGE))
+        };
+        if size == 0 || size > GUEST_END {
+            return Err(INVALID_PARAMETER);
+        }
+        let base = if addr != 0 {
+            if base < LOWEST || base + size > GUEST_END {
+                return Err(INVALID_PARAMETER);
+            }
+            if !self.is_free(base, size) {
+                return Err(CONFLICTING_ADDRESSES);
+            }
+            host_map(base, size)?;
+            base
+        } else {
+            let align = align.max(GRAIN);
+            let mut at = align_up(if limit < SEARCH { LOWEST } else { SEARCH }, align);
+            loop {
+                if at + size - 1 > limit {
+                    return Err(NO_MEMORY);
+                }
+                if let Some((&b, r)) =
+                    self.regions.range(..at + size).next_back().filter(|(b, r)| **b + r.size > at)
+                {
+                    at = align_up(b + r.size, align);
+                } else if host_map(at, size).is_ok() {
+                    break at;
+                } else {
+                    at += align;
+                }
+            }
+        };
+        let pages = vec![0; (size / PAGE) as usize];
+        self.regions.insert(base, Region { size, protect, kind, pages, file: None });
+        Ok(base)
+    }
+
+    pub fn alloc(&mut self, addr: u64, size: u64, protect: u32) -> Result<u64> {
+        let b = self.reserve(addr, size, protect, MEM_PRIVATE, u64::MAX, 0)?;
+        self.commit(b, align_up(size, PAGE), protect)?;
+        Ok(b)
+    }
+
+    /// The region that wholly contains the range, and the range as page indexes.
+    fn span(&mut self, addr: u64, size: u64) -> Result<(&mut Region, std::ops::Range<usize>)> {
+        let end = addr.checked_add(size).ok_or(INVALID_PARAMETER)?;
+        let (b, r) = self.find_mut(addr).ok_or(MEMORY_NOT_ALLOCATED)?;
+        if end > b + r.size {
+            return Err(CONFLICTING_ADDRESSES);
+        }
+        Ok((r, ((addr - b) / PAGE) as usize..((align_up(end, PAGE) - b) / PAGE) as usize))
+    }
+
+    /// Commits whole pages; both ends must be page aligned.
+    pub fn commit(&mut self, addr: u64, size: u64, protect: u32) -> Result<()> {
+        let (r, pages) = self.span(addr, size)?;
+        host_protect(addr, size, protect)?;
+        r.pages[pages].fill(protect);
+        Ok(())
+    }
+
+    pub fn protect(&mut self, addr: u64, size: u64, protect: u32) -> Result<u32> {
+        let (r, pages) = self.span(addr, size)?;
+        if r.pages[pages.clone()].contains(&0) {
+            return Err(NOT_COMMITTED);
+        }
+        let writes = matches!(protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+        let viewed = matches!(r.protect & 0xFF, PAGE_READONLY | PAGE_EXECUTE | PAGE_EXECUTE_READ);
+        if writes && viewed && r.kind == MEM_MAPPED {
+            return Err(INVALID_PAGE_PROTECTION);
+        }
+        host_protect(addr, size, protect)?;
+        let old = r.pages[pages.start];
+        r.pages[pages].fill(protect);
+        Ok(old)
+    }
+
+    pub fn decommit(&mut self, addr: u64, size: u64) -> Result<(u64, u64)> {
+        let size = if size == 0 {
+            let (b, r) = self.find(addr).ok_or(MEMORY_NOT_ALLOCATED)?;
+            b + r.size - addr
+        } else {
+            size
+        };
+        let (r, pages) = self.span(addr, size)?;
+        r.pages[pages].fill(0);
+        unsafe {
+            let p = libc::mmap(
+                addr as *mut _,
+                size as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+        }
+        Ok((addr, size))
+    }
+
+    /// Releases a region, or a part of it, which splits it.
+    pub fn release(&mut self, addr: u64, size: u64) -> Result<(u64, u64)> {
+        let (b, r) = self.find(addr).ok_or(MEMORY_NOT_ALLOCATED)?;
+        let size = if size == 0 {
+            if b != addr {
+                return Err(INVALID_PARAMETER);
+            }
+            r.size
+        } else {
+            size
+        };
+        if addr + size > b + r.size {
+            return Err(CONFLICTING_ADDRESSES);
+        }
+        let mut r = self.regions.remove(&b).unwrap();
+        unsafe { libc::munmap(addr as *mut _, size as usize) };
+        let tail = r.pages.split_off(((addr + size - b) / PAGE) as usize);
+        r.pages.truncate(((addr - b) / PAGE) as usize);
+        let part = |pages: Vec<u32>, file| Region {
+            size: pages.len() as u64 * PAGE,
+            protect: r.protect,
+            kind: r.kind,
+            pages,
+            file,
+        };
+        if !tail.is_empty() {
+            self.regions.insert(addr + size, part(tail, r.file.clone()));
+        }
+        if !r.pages.is_empty() {
+            let pages = std::mem::take(&mut r.pages);
+            self.regions.insert(b, part(pages, r.file.clone()));
+        }
+        Ok((addr, size))
+    }
+
+    /// Puts a mapping of a host file over a reserved region.
+    pub fn map_file(&mut self, base: u64, size: u64, fd: i32, off: u64, protect: u32) -> Result<()> {
+        // A view that is read-only may be made copy-on-write later, but never writable. Until
+        // it is written to, a private mapping shows the file as it is.
+        let private = !matches!(protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+        let flags = if private { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
+        let (r, pages) = self.span(base, size)?;
+        let prot = host_prot(protect)?;
+        let p = unsafe {
+            libc::mmap(base as *mut _, size as usize, prot, flags | libc::MAP_FIXED, fd, off as i64)
+        };
+        if p == libc::MAP_FAILED {
+            return Err(from_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
+        }
+        r.pages[pages].fill(protect);
+        Ok(())
+    }
+
+    pub fn set_file(&mut self, base: u64, path: String) {
+        if let Some(r) = self.regions.get_mut(&base) {
+            r.file = Some(path);
+        }
+    }
+
+    pub fn region(&self, addr: u64) -> Option<(u64, &Region)> {
+        self.find(addr)
+    }
+
+    /// Like NtQueryVirtualMemory(MemoryBasicInformation).
+    pub fn query(&self, addr: u64) -> Result<Info> {
+        if addr >= GUEST_END {
+            return Err(INVALID_PARAMETER);
+        }
+        let addr = addr & !(PAGE - 1);
+        let Some((b, r)) = self.find(addr) else {
+            let end = self.regions.range(addr..).next().map_or(GUEST_END, |(b, _)| *b);
+            return Ok(Info {
+                base: addr,
+                alloc_base: 0,
+                alloc_protect: 0,
+                size: end - addr,
+                state: MEM_FREE,
+                protect: PAGE_NOACCESS,
+                kind: 0,
+            });
+        };
+        let i = ((addr - b) / PAGE) as usize;
+        let p = r.pages[i];
+        let n = r.pages[i..].iter().take_while(|q| **q == p).count() as u64;
+        Ok(Info {
+            base: addr,
+            alloc_base: b,
+            alloc_protect: r.protect,
+            size: n * PAGE,
+            state: if p == 0 { MEM_RESERVE } else { MEM_COMMIT },
+            protect: p,
+            kind: r.kind,
+        })
+    }
+
+    /// Clears the guard bit of a page that was touched; false if it had none.
+    pub fn take_guard(&mut self, addr: u64) -> bool {
+        let page = addr & !(PAGE - 1);
+        let Ok((r, pages)) = self.span(page, PAGE) else { return false };
+        let p = r.pages[pages.start];
+        if p & PAGE_GUARD == 0 {
+            return false;
+        }
+        r.pages[pages.start] = p & !PAGE_GUARD;
+        host_protect(page, PAGE, p & !PAGE_GUARD).is_ok()
+    }
+}
+
+unsafe extern "C-unwind" {
+    fn wk_get1(at: u64) -> u8;
+    fn wk_get2(at: u64) -> u16;
+    fn wk_get4(at: u64) -> u32;
+    fn wk_get8(at: u64) -> u64;
+    fn wk_put1(at: u64, v: u8);
+    fn wk_put2(at: u64, v: u16);
+    fn wk_put4(at: u64, v: u32);
+    fn wk_put8(at: u64, v: u64);
+    fn wk_swap8(at: u64, v: u64) -> u64;
+    fn wk_touch(at: u64);
+    fn wk_copy(to: u64, from: u64, n: usize);
+    fn wk_fill(at: u64, n: usize);
+}
+
+// The functions from here on may be given any address: if nothing is there, or not for that kind
+// of access, the system call they are part of ends with an error (see `guard`). They are unsafe
+// because the address may be one of the kernel's own.
+
+/// # Safety
+/// Whatever is there may be read.
+#[inline]
+pub unsafe fn read<T: Copy>(addr: u64) -> T {
+    let mut v = MaybeUninit::<T>::uninit();
+    let to = v.as_mut_ptr();
+    unsafe {
+        match size_of::<T>() {
+            1 => to.cast::<u8>().write_unaligned(wk_get1(addr)),
+            2 => to.cast::<u16>().write_unaligned(wk_get2(addr)),
+            4 => to.cast::<u32>().write_unaligned(wk_get4(addr)),
+            8 => to.cast::<u64>().write_unaligned(wk_get8(addr)),
+            n => wk_copy(to as u64, addr, n),
+        }
+        v.assume_init()
+    }
+}
+
+/// # Safety
+/// Whatever is there may be overwritten.
+#[inline]
+pub unsafe fn write<T>(addr: u64, v: T) {
+    let v = ManuallyDrop::new(v);
+    let from = &raw const v;
+    unsafe {
+        match size_of::<T>() {
+            1 => wk_put1(addr, from.cast::<u8>().read_unaligned()),
+            2 => wk_put2(addr, from.cast::<u16>().read_unaligned()),
+            4 => wk_put4(addr, from.cast::<u32>().read_unaligned()),
+            8 => wk_put8(addr, from.cast::<u64>().read_unaligned()),
+            n => wk_copy(addr, from as u64, n),
+        }
+    }
+}
+
+/// Exchanges a value with no other thread coming in between.
+/// # Safety
+/// Whatever is there may be overwritten.
+pub unsafe fn swap(addr: u64, v: u64) -> u64 {
+    unsafe { wk_swap8(addr, v) }
+}
+
+/// Copies between places that do not overlap.
+/// # Safety
+/// As for `read` and `write`.
+pub unsafe fn copy(to: u64, from: u64, n: usize) {
+    unsafe { wk_copy(to, from, n) }
+}
+
+/// # Safety
+/// Whatever is there may be overwritten.
+pub unsafe fn store<T: Copy>(to: u64, data: &[T]) {
+    unsafe { wk_copy(to, data.as_ptr() as u64, size_of_val(data)) }
+}
+
+/// Writes zeroes.
+/// # Safety
+/// Whatever is there may be overwritten.
+pub unsafe fn fill(at: u64, n: usize) {
+    unsafe { wk_fill(at, n) }
+}
+
+/// One address in every page of a range.
+fn pages(at: u64, n: usize) -> impl Iterator<Item = u64> {
+    let end = at.saturating_add(n as u64);
+    std::iter::successors((n != 0).then_some(at), |p| (p & !(PAGE - 1)).checked_add(PAGE)).take_while(move |p| *p < end)
+}
+
+/// What is in the guest's memory, without a copy. It is there when this returns; a program that
+/// takes it away in the middle of a call ends itself.
+/// # Safety
+/// As for `read`; and nobody relies on the contents staying the same.
+pub unsafe fn slice<'a>(at: u64, n: usize) -> &'a [u8] {
+    pages(at, n).for_each(|p| unsafe { _ = wk_get1(p) });
+    if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(at as *const u8, n) } }
+}
+
+/// Fails now if a range cannot be written.
+/// # Safety
+/// None of it is a device's.
+pub unsafe fn probe(at: u64, n: usize) {
+    pages(at, n).for_each(|p| unsafe { wk_touch(p) });
+}
+
+/// A copy of what is in memory.
+/// # Safety
+/// As for `read`.
+pub unsafe fn bytes(at: u64, n: usize) -> Vec<u8> {
+    unsafe { elements(at, n) }
+}
+/// The same for what does not consist of bytes.
+/// # Safety
+/// As for `read`.
+pub unsafe fn elements<T: Copy>(at: u64, n: usize) -> Vec<T> {
+    unsafe {
+        let size = n.saturating_mul(size_of::<T>());
+        if size > PAGE as usize {
+            // A length that is nonsense should not take memory first.
+            wk_get1(at.saturating_add(size as u64 - 1));
+        }
+        let mut v = Vec::with_capacity(n);
+        wk_copy(v.as_mut_ptr() as u64, at, size);
+        v.set_len(n);
+        v
+    }
+}
+
+/// A structure of ours in a driver's memory. A null pointer, or one into such a structure, is the
+/// driver's exception; for more this is not the place, as locks are used all the time.
+#[inline]
+pub fn part<T>(p: u64) -> *mut T {
+    if p < 0x1_0000 {
+        missing(p);
+    }
+    p as *mut T
+}
+#[cold]
+fn missing(p: u64) -> ! {
+    crate::guard::refused(ACCESS_VIOLATION, 0, p)
+}

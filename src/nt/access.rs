@@ -1,0 +1,230 @@
+//! Access checks: which rights a security descriptor gives to a token.
+//!
+//! Only programs that ask are answered from here; the kernel itself does not yet refuse
+//! anything on account of a descriptor.
+use super::{
+    Cx, Handler,
+    token::{self, Token, sid},
+};
+use crate::{status::*, vm};
+
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const SYSTEM_SECURITY: u32 = 0x0100_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
+/// READ_CONTROL and WRITE_DAC, which owners have.
+const OWNER_RIGHTS: u32 = 0x0006_0000;
+const SE_SECURITY: u32 = 8;
+const SE_TAKE_OWNERSHIP: u32 = 9;
+const ENABLED: u32 = 4;
+const DENY_ONLY: u32 = 0x10;
+
+/// GENERIC_MAPPING: read, write, execute, all.
+pub type Mapping = [u32; 4];
+
+pub fn specific(mask: u32, map: &Mapping) -> u32 {
+    let generic = [1 << 31, 1 << 30, 1 << 29, 1 << 28];
+    let rights = generic.iter().zip(map).filter(|(bit, _)| mask & *bit != 0).fold(0, |a, (_, m)| a | m);
+    mask & 0x0FFF_FFFF | rights
+}
+
+/// The bytes of a SID in the guest.
+unsafe fn sid_at<'a>(p: u64) -> &'a [u8] {
+    unsafe { vm::slice(p, 8 + 4 * vm::read::<u8>(p + 1) as usize) }
+}
+
+/// A security descriptor: its owner, and its DACL if it has one that restricts anything.
+unsafe fn parts(sd: u64) -> (u64, u64) {
+    unsafe {
+        let control: u16 = vm::read(sd + 2);
+        let (owner, dacl) = if control & 0x8000 != 0 {
+            let at = |o: u64| match vm::read::<u32>(sd + o) {
+                0 => 0,
+                n => sd + u64::from(n),
+            };
+            (at(4), at(16))
+        } else {
+            (vm::read(sd + 8), vm::read(sd + 32))
+        };
+        (owner, if control & 4 != 0 { dacl } else { 0 })
+    }
+}
+
+/// The rights granted out of those wanted, or a refusal.
+///
+/// # Safety
+/// `sd` must be a security descriptor.
+unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
+    let (owner, dacl) = unsafe { parts(sd) };
+    let s = t.state.lock();
+    let has = |x: &[u8], deny: bool| {
+        // PRINCIPAL_SELF stands for the SID given with the check.
+        let x = if x == sid(5, &[10]) { me.unwrap_or(x) } else { x };
+        x == t.user || s.groups.iter().any(|g| g.0 == x && (g.1 & ENABLED != 0 || deny && g.1 & DENY_ONLY != 0))
+    };
+    let privileged = |p: u32| s.privileges.iter().any(|x| x.0 == p && x.1 & 2 != 0);
+
+    let maximum = want & MAXIMUM_ALLOWED != 0;
+    let want = specific(want & !MAXIMUM_ALLOWED, map);
+    let mut granted = 0;
+    if want & SYSTEM_SECURITY != 0 {
+        if !privileged(SE_SECURITY) {
+            return Err(PRIVILEGE_NOT_HELD);
+        }
+        granted |= SYSTEM_SECURITY;
+    }
+    if dacl == 0 {
+        return Ok(granted | want | if maximum { specific(1 << 28, map) } else { 0 });
+    }
+    if (maximum || want & WRITE_OWNER != 0) && privileged(SE_TAKE_OWNERSHIP) {
+        granted |= WRITE_OWNER;
+    }
+    let entries: Vec<(u8, u8, u32, u64)> = unsafe {
+        let mut at = dacl + 8;
+        (0..vm::read::<u16>(dacl + 4))
+            .map(|_| {
+                let a = at;
+                at += u64::from(vm::read::<u16>(a + 2));
+                (vm::read(a), vm::read(a + 1), vm::read(a + 4), a + 8)
+            })
+            .collect()
+    };
+    // An entry for OWNER RIGHTS replaces what owners have by themselves.
+    let limited = entries.iter().any(|e| e.0 < 2 && e.1 & 8 == 0 && unsafe { sid_at(e.3) } == sid(3, &[4]));
+    let owns = owner != 0 && has(unsafe { sid_at(owner) }, false);
+    if owns && !limited {
+        granted |= OWNER_RIGHTS;
+    }
+    // Whether an entry is for the app that the process is confined to.
+    let app = |x: &[u8]| {
+        t.package.as_ref().is_some_and(|p| {
+            // ALL APPLICATION PACKAGES
+            x == p.sid || x == sid(15, &[2, 1]) || p.capabilities.iter().any(|c| c.0 == x && c.1 & ENABLED != 0)
+        })
+    };
+    let mut apps = granted & SYSTEM_SECURITY;
+    let mut denied = 0;
+    for (kind, flags, mask, p) in entries {
+        // Entries that are only there to be inherited.
+        if flags & 8 != 0 {
+            continue;
+        }
+        let deny = matches!(kind, 1 | 6 | 10);
+        let who = match kind {
+            0 | 1 | 10 => p,
+            // Object entries: flags, then up to two GUIDs.
+            5 | 6 => p + 4 + 16 * u64::from(unsafe { vm::read::<u32>(p) & 3 }.count_ones()),
+            _ => {
+                note!("access entry of type {kind} is skipped");
+                continue;
+            }
+        };
+        let who = unsafe { sid_at(who) };
+        note!("entry {kind} {mask:#x} {}", text(who));
+        if !deny && app(who) {
+            apps |= specific(mask, map) & !denied;
+        }
+        if has(who, deny) || owns && who == sid(3, &[4]) {
+            let mask = specific(mask, map);
+            if deny {
+                denied |= mask & !granted;
+            } else {
+                granted |= mask & !denied;
+            }
+        }
+    }
+    if t.package.is_some() {
+        granted &= apps;
+    }
+    if want & !granted != 0 || maximum && granted == 0 {
+        note!("refused: groups {:?}, user {}", s.groups.iter().map(|g| text(&g.0)).collect::<Vec<_>>(), text(&t.user));
+        return Err(ACCESS_DENIED);
+    }
+    Ok(if maximum { granted } else { want })
+}
+
+fn text(sid: &[u8]) -> String {
+    let subs = sid[8..].as_chunks().0.iter().map(|c| format!("-{}", u32::from_le_bytes(*c)));
+    format!("S-1-{}{}", sid[7], subs.collect::<String>())
+}
+
+/// What a driver learns that asks whether `t` may do something.
+///
+/// # Safety
+/// As with `check`.
+pub unsafe fn ask(sd: u64, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
+    let r = unsafe { check(sd, None, t, want, map) };
+    note!("a driver asks for {want:#x}: {r:x?}");
+    r
+}
+
+/// Where the arguments are: descriptor, own SID, wanted rights, mapping, granted rights; the
+/// status follows those. `t` is who is checked.
+fn answer(cx: &mut Cx, t: &Token, at: [usize; 5]) -> Result<Status> {
+    let [sd, own, want, map, granted] = at;
+    let map: Mapping = cx.at(map)?;
+    let own = Some(own).filter(|o| *o != 0).map(|o| cx.a(o)).filter(|p| *p != 0);
+    if cx.a(sd) == 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let r = unsafe { check(cx.a(sd), own.map(|p| sid_at(p)), t, cx.d(want), &map) };
+    note!("wants {:#x}: {r:x?}", cx.d(want));
+    cx.put(granted, r.unwrap_or(0));
+    cx.put(granted + 1, r.err().unwrap_or(SUCCESS));
+    Ok(SUCCESS)
+}
+
+pub const TABLE: &[(&str, Handler)] = &[
+    ("NtAccessCheck", |cx| {
+        cx.put(5, 20u32);
+        let t = token::get(cx.a(1))?;
+        answer(cx, &t, [0, 0, 2, 3, 6])
+    }),
+    ("NtAccessCheckByType", |cx| {
+        cx.put(8, 20u32);
+        let t = token::get(cx.a(2))?;
+        answer(cx, &t, [0, 1, 3, 6, 9])
+    }),
+    ("NtAccessCheckAndAuditAlarm", |cx| {
+        cx.put(10, 0u8);
+        answer(cx, &token::effective(), [4, 0, 5, 6, 8])
+    }),
+    ("NtAccessCheckByTypeAndAuditAlarm", |cx| {
+        cx.put(15, 0u8);
+        answer(cx, &token::effective(), [4, 5, 6, 11, 13])
+    }),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nt::{Blob, token::Package};
+
+    /// A descriptor with entries that allow.
+    fn descriptor(entries: &[(Vec<u8>, u32)]) -> Vec<u8> {
+        let mut b = Blob::default().b(1).b(0).w(0x8004).zero(12).d(20);
+        let aces = entries.iter().map(|(s, mask)| {
+            let mut b = Blob::default().b(0).b(0).w(8 + s.len() as u16).d(*mask);
+            b.0.extend(s);
+            b.0
+        });
+        let aces = aces.collect::<Vec<_>>().concat();
+        b = b.b(2).b(0).w(8 + aces.len() as u16).w(entries.len() as u16).w(0);
+        b.0.extend(aces);
+        b.0
+    }
+
+    #[test]
+    fn an_app_gets_what_it_and_its_user_are_given() {
+        let (system, apps, app, network) = (sid(5, &[18]), sid(15, &[2, 1]), sid(15, &[2, 7]), sid(15, &[3, 1]));
+        let map = [1, 2, 4, 7];
+        let sd = descriptor(&[(system, 7), (apps, 1), (network.clone(), 2), (app.clone(), 8)]);
+        let may = |t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        let user = Token::system();
+        assert_eq!(may(&user, 7), Ok(7));
+        let package = |capabilities| Some(Package { sid: app.clone(), number: 1, capabilities });
+        let poor = Token { package: package(vec![]), ..Token::system() };
+        assert_eq!((may(&poor, 1), may(&poor, 2), may(&poor, 8)), (Ok(1), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
+        let rich = Token { package: package(vec![(network, 4)]), ..Token::system() };
+        assert_eq!((may(&rich, 3), may(&rich, 4), may(&rich, MAXIMUM_ALLOWED)), (Ok(3), Err(ACCESS_DENIED), Ok(3)));
+    }
+}

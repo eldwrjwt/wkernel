@@ -1,0 +1,20 @@
+#!/bin/bash
+# Builds everything and runs the tests: $1 is a directory with Nano Server (x64) as drive C:, $2 a new
+# directory for what is built, and $3, if given, one with Server Core, for the search for devices.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd); nano=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); core=${3:+$(realpath "$3")}
+cd "$here"; exe=target/debug/wkernel
+cargo build; cargo test --workspace
+scripts/guests.sh "$out/guests" x64 "$nano/Windows/System32/ntdll.dll"
+scripts/terminal.sh "$out/terminal" x64 "$nano/Windows/System32"
+scripts/pipes.sh $exe "$out/guests" "$nano"
+all() {
+  for t in jobs sockets; do echo "$t $nano"; done
+  [ -z "$core" ] || echo "devices $core"
+}
+all | while read -r t root; do
+  # They start a whole system and tell on its console how it went.
+  scripts/"$t".sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :
+  if grep -a 'FAILED' "$out/$t.txt" || ! grep -aq 'all passed' "$out/$t.txt"; then echo "$t: failed, see $out/$t.txt"; exit 1; fi
+  echo "$t: passed"
+done

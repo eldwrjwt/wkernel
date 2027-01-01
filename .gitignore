@@ -1,0 +1,14 @@
+/target/
+/build/
+/winroot/
+/run/
+*.log
+*.png
+!/docs/*.png
+# Files of Windows never belong in here.
+*.exe
+*.dll
+*.sys
+*.pdb
+*.iso
+*.wim

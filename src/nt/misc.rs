@@ -1,0 +1,354 @@
+//! Handles, names, locale, tokens and calls whose answer is a constant.
+use super::{Attributes, Blob, Cx, Handler, put, reply, sync};
+use crate::{
+    boot,
+    kernel::{me, thread},
+    ob::{self, Handle, INHERIT, Object, PROTECT, tables},
+    status::*,
+    vm,
+};
+
+pub fn ok(_: &mut Cx) -> Result<Status> {
+    Ok(SUCCESS)
+}
+fn unsupported(_: &mut Cx) -> Result<Status> {
+    Err(NOT_SUPPORTED)
+}
+
+pub const TABLE: &[(&str, Handler)] = &[
+    ("NtClose", |cx| ob::close(cx.a(0)).map(|()| SUCCESS)),
+    ("NtDuplicateObject", |cx| {
+        let from = super::process::target(cx.a(0))?;
+        let options = cx.d(6);
+        let same_access = options & 2 != 0;
+        let h = cx.a(1);
+        let own = match h as i64 {
+            -1 => from.id.get().copied(),
+            -2 => thread().id.get().copied(),
+            -4..=-3 => return Err(INVALID_HANDLE),
+            _ => None,
+        };
+        let to = if cx.a(2) != 0 { Some(super::process::target(cx.a(2))?) } else { None };
+        let mut t = tables();
+        // Of one that has ended even the object may be gone.
+        if [Some(&from), to.as_ref()].into_iter().flatten().any(|p| !t.processes.contains_key(&p.pid)) {
+            return Err(PROCESS_IS_TERMINATING);
+        }
+        let mut new = match own {
+            Some(id) => Handle { id, access: 0x1F_FFFF, flags: 0 },
+            None => t.handle(from.pid, h)?,
+        };
+        if !same_access {
+            new.access = cx.d(4);
+        }
+        // DUPLICATE_SAME_ATTRIBUTES
+        if options & 4 == 0 {
+            new.flags = cx.d(5) & 2;
+        }
+        if let Some(to) = to {
+            let made = t.give(to.pid, new);
+            cx.put(3, made);
+        }
+        if options & 1 != 0 && own.is_none() {
+            let _ = t.take(from.pid, h);
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtQueryObject", |cx| {
+        let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
+        let o = match cx.a(0) as i64 {
+            _ if class == 3 => None,
+            -1 => Some(Object::Process(me().clone())),
+            -2 => Some(Object::Thread(thread().clone())),
+            _ => Some(ob::get(cx.a(0))?),
+        };
+        match class {
+            0 => {
+                let access = tables().handle(crate::ob::holder(), cx.a(0)).map_or(0x1F_FFFF, |h| h.access);
+                reply(buf, len, ret, &Blob::default().d(0).d(access).d(1).d(1).zero(40).0)
+            }
+            2 => {
+                let name = o.as_ref().map_or("", Object::kind);
+                let n = name.len() as u16 * 2;
+                let b = Blob::default().w(n).w(n + 2).d(0).q(buf + 0x68).zero(0x58);
+                reply(buf, len, ret, &b.wide(name).w(0).0)
+            }
+            1 => {
+                let name = match &o {
+                    Some(Object::Key(k) | Object::TransactedKey(k, _) | Object::AppKey(k, _)) => super::registry::path(*k)?,
+                    _ => {
+                        let mut t = tables();
+                        match t.handle(crate::ob::holder(), cx.a(0)) {
+                            Ok(h) => t.name_of(h.id),
+                            Err(_) => String::new(),
+                        }
+                    }
+                };
+                let n = name.encode_utf16().count() as u16 * 2;
+                let p = if n == 0 { 0 } else { buf + 16 };
+                reply(buf, len, ret, &Blob::default().w(n).w(n + 2).d(0).q(p).wide(&name).w(0).0)
+            }
+            // Handle flags: inherit, protect from close.
+            4 => {
+                let f = tables().handle(crate::ob::holder(), cx.a(0))?.flags;
+                reply(buf, len, ret, &[u8::from(f & INHERIT != 0), u8::from(f & PROTECT != 0)])
+            }
+            c => {
+                gap!("NtQueryObject class {c}");
+                Err(INVALID_INFO_CLASS)
+            }
+        }
+    }),
+    ("NtSetInformationObject", |cx| {
+        if cx.d(1) == 4 {
+            if cx.d(3) != 2 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let [inherit, protect]: [u8; 2] = cx.at(2)?;
+            let bit = |on: u8, bit| if on != 0 { bit } else { 0 };
+            tables().handle_mut(crate::ob::holder(), cx.a(0))?.flags = bit(inherit, INHERIT) | bit(protect, PROTECT);
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtShutdownSystem", |cx| {
+        note!("the system shuts down{}", if cx.d(0) == 1 { " to start again" } else { "" });
+        super::registry::keep_all();
+        crate::kernel::halt();
+        Ok(SUCCESS)
+    }),
+    ("NtOpenDirectoryObject", |cx| sync::open(cx, "Directory")),
+    ("NtCreateDirectoryObject", make_directory),
+    ("NtCreateDirectoryObjectEx", make_directory),
+    ("NtQueryDirectoryObject", |cx| {
+        let (buf, len, single, restart) = (cx.a(1), cx.d(2) as usize, cx.d(3) & 0xFF != 0, cx.d(4) & 0xFF != 0);
+        let Object::Directory { path } = ob::get(cx.a(0))? else { return Err(OBJECT_TYPE_MISMATCH) };
+        let all = tables().list(&path);
+        let from = if restart { 0 } else { cx.at::<u32>(5)? as usize };
+        let size = |e: &(String, &str)| 32 + 2 * (e.0.encode_utf16().count() + e.1.len() + 2);
+        let mut n = 0;
+        let mut used = 32;
+        while from + n < all.len() && used + size(&all[from + n]) <= len && !(single && n == 1) {
+            used += size(&all[from + n]);
+            n += 1;
+        }
+        if n == 0 {
+            if from < all.len() {
+                cx.put(6, 32 + size(&all[from]) as u32);
+                return Err(BUFFER_TOO_SMALL);
+            }
+            // The entry that ends the list is there even so; some look only for that.
+            if len >= 32 {
+                put(buf, [0u64; 4]);
+            }
+            return Ok(NO_MORE_ENTRIES);
+        }
+        let (mut head, mut text) = (Blob::default(), Blob::default());
+        let start = buf + 32 * (n as u64 + 1);
+        for (name, kind) in &all[from..from + n] {
+            for s in [name.as_str(), *kind] {
+                let l = s.encode_utf16().count() as u16 * 2;
+                head = head.w(l).w(l + 2).d(0).q(start + text.0.len() as u64);
+                text = text.wide(s).w(0);
+            }
+        }
+        let mut b = head.zero(32).0;
+        b.extend(text.0);
+        cx.put(5, (from + n) as u32);
+        reply(buf, len as u32, cx.a(6), &b)?;
+        Ok(if from + n < all.len() && !single { 0x105 } else { SUCCESS })
+    }),
+    ("NtCreatePrivateNamespace", |cx| {
+        let path = private(cx, 3);
+        if ob::exists(&path) {
+            return Err(OBJECT_NAME_COLLISION);
+        }
+        let (h, _) = ob::create(Object::Directory { path: path.clone() }, Some(path), cx.d(1));
+        cx.put(0, h);
+        Ok(SUCCESS)
+    }),
+    ("NtOpenPrivateNamespace", |cx| {
+        cx.put(0, ob::open(&private(cx, 3), cx.d(1), 0, Some("Directory"))?);
+        Ok(SUCCESS)
+    }),
+    // It goes with its last handle.
+    ("NtDeletePrivateNamespace", ok),
+    ("NtCreateSymbolicLinkObject", |cx| {
+        let target = super::ustr(cx.a(3));
+        note!("target {target}");
+        sync::create(cx, Object::Link { target })
+    }),
+    ("NtOpenSession", |cx| sync::open(cx, "Session")),
+    // Says what becomes of a session, for drivers that watch it; there are none.
+    ("NtNotifyChangeSession", |cx| {
+        note!("session event {} from state {} to {}", cx.d(3), cx.d(5), cx.d(4));
+        Ok(SUCCESS)
+    }),
+    ("NtOpenSymbolicLinkObject", |cx| sync::open(cx, "SymbolicLink")),
+    ("NtQuerySymbolicLinkObject", |cx| {
+        let Object::Link { target } = ob::get(cx.a(0))? else { return Err(OBJECT_TYPE_MISMATCH) };
+        let w: Vec<u16> = target.encode_utf16().chain([0]).collect();
+        let n = w.len() as u16 * 2;
+        let s = cx.a(1);
+        let (room, p): (u16, u64) = unsafe { (vm::read(s + 2), vm::read(s + 8)) };
+        cx.put(2, u32::from(n));
+        if room < n - 2 {
+            return Err(BUFFER_TOO_SMALL);
+        }
+        let k = (room / 2).min(n / 2) as usize;
+        unsafe { vm::store(p, &w[..k]) };
+        put(s, n - 2);
+        Ok(SUCCESS)
+    }),
+    ("NtMakePermanentObject", |cx| {
+        let mut t = tables();
+        let id = t.find(cx.a(0))?;
+        t.hold(id);
+        Ok(SUCCESS)
+    }),
+    ("NtMakeTemporaryObject", ok),
+    ("NtCompareObjects", |cx| {
+        let mut t = tables();
+        // STATUS_NOT_SAME_OBJECT
+        if t.find(cx.a(0))? == t.find(cx.a(1))? { Ok(SUCCESS) } else { Ok(0xC000_01AC) }
+    }),
+    ("NtSetUuidSeed", ok),
+    ("NtManageHotPatch", unsupported),
+    ("NtApphelpCacheControl", |_| Err(NOT_FOUND)),
+    ("NtQueryDefaultLocale", |cx| {
+        cx.put(1, 0x409u32);
+        Ok(SUCCESS)
+    }),
+    ("NtQueryDefaultUILanguage", |cx| {
+        cx.put(0, 0x409u16);
+        Ok(SUCCESS)
+    }),
+    ("NtQueryInstallUILanguage", |cx| {
+        cx.put(0, 0x409u16);
+        Ok(SUCCESS)
+    }),
+    // (LANGID, commit): the installation has this one language, committed.
+    ("NtFlushInstallUILanguage", |cx| match cx.a(0) as u16 {
+        0x409 => Ok(SUCCESS),
+        _ => Err(INVALID_PARAMETER),
+    }),
+    ("NtIsUILanguageComitted", ok),
+    // A copy of the registry's settings that NT keeps; without it the loader reads them itself.
+    ("NtGetMUIRegistryInfo", |_| Err(NOT_SUPPORTED)),
+    // STATUS_DEBUGGER_INACTIVE
+    ("NtSystemDebugControl", |_| Err(0xC000_0354)),
+    // There is one locale so far.
+    ("NtSetDefaultLocale", ok),
+    ("NtSetDefaultUILanguage", ok),
+    ("NtInitializeNlsFiles", |cx| {
+        let (base, size) = boot::map_nls("locale.nls")?;
+        cx.put(0, base);
+        cx.put(1, 0x409u32);
+        cx.put(2, size);
+        Ok(SUCCESS)
+    }),
+    ("NtGetNlsSectionPtr", |cx| {
+        let name = match (cx.d(0), cx.d(1)) {
+            (11, n) => format!("C_{n}.NLS"),
+            (12, 1) => "normnfc.nls".into(),
+            (12, 2) => "normnfd.nls".into(),
+            (12, 5) => "normnfkc.nls".into(),
+            (12, 6) => "normnfkd.nls".into(),
+            (12, 13) => "normidna.nls".into(),
+            (k, n) => {
+                gap!("NtGetNlsSectionPtr {k} {n}");
+                return Err(OBJECT_NAME_NOT_FOUND);
+            }
+        };
+        let (base, size) = boot::map_nls(&name)?;
+        cx.put(3, base);
+        cx.put(4, size);
+        Ok(SUCCESS)
+    }),
+    ("NtSerializeBoot", ok),
+    // Hard errors go to the log, not to csrss's message boxes.
+    // There is no security log.
+    ("NtPrivilegeObjectAuditAlarm", ok),
+    ("NtPrivilegedServiceAuditAlarm", ok),
+    ("NtOpenObjectAuditAlarm", ok),
+    ("NtCloseObjectAuditAlarm", ok),
+    ("NtDeleteObjectAuditAlarm", ok),
+    ("NtSetDefaultHardErrorPort", ok),
+    // csrss would like a message when its worker threads end.
+    ("NtRegisterThreadTerminatePort", ok),
+    // Whether text of a component and level is wanted: errors and warnings.
+    ("NtQueryDebugFilterState", |cx| Ok((crate::log::trace() && cx.d(1) <= 1).into())),
+    // The host pages.
+    ("NtCreatePagingFile", ok),
+    // All memory is in one partition: target, source, class, information, length.
+    ("NtManagePartition", |cx| match (cx.d(2), cx.d(4)) {
+        (0, 0xF0) => {
+            let (all, free) = super::sysinfo::partition();
+            let mut i = [0u64; 30];
+            // Flags and node, channel and number of nodes; then pages: resident available,
+            // committed, limit, peak, total, available, zeroed, free, standby.
+            i[1] = 1 << 32;
+            i[2..11].copy_from_slice(&[free, all - free, 2 * all, all - free, all, free, free, 0, 0]);
+            i[27] = 2 * all;
+            put(cx.a(3), i);
+            Ok(SUCCESS)
+        }
+        // Handles to the events for memory that is promised. Flags with the kind of events,
+        // attributes and access for the handles; then the handles.
+        (5, 0x28) => {
+            let [kinds, attributes, access, _]: [u32; 4] = cx.at(3)?;
+            if kinds != 1 {
+                return Err(INVALID_PARAMETER);
+            }
+            let mut h = [0u64; 3];
+            for (h, name) in h.iter_mut().zip(["LowCommit", "HighCommit", "MaximumCommit"]) {
+                *h = ob::open(&format!(r"\KernelObjects\{name}Condition"), access, attributes & (ob::INHERIT | ob::KERNEL), Some("Event"))?;
+            }
+            put(cx.a(3) + 0x10, h);
+            Ok(SUCCESS)
+        }
+        _ => unsupported(cx),
+    }),
+    ("NtOpenPartition", |cx| sync::open(cx, "Partition")),
+    // There are no kernel-mode drivers; what they would do is done here.
+    ("NtLoadDriver", |cx| {
+        let key = super::ustr(cx.a(0));
+        note!("driver {key}");
+        // The devices are this kernel's own; a driver is there once its object is.
+        let name = key.rsplit('\\').next().unwrap_or(&key);
+        let dir = if super::registry::number(&key, "Type") == Some(2) { "FileSystem" } else { "Driver" };
+        let name = format!(r"\{dir}\{name}");
+        let mut t = tables();
+        if t.lookup(&name).is_some() {
+            return Err(IMAGE_ALREADY_LOADED);
+        }
+        t.add(Object::Opaque("Driver"), Some(&name));
+        drop(t);
+        Ok(crate::km::run_driver(&key))
+    }),
+    ("NtSetTimerResolution", |cx| {
+        cx.put(2, 156_250u32);
+        Ok(SUCCESS)
+    }),
+    ("NtQueryTimerResolution", |cx| {
+        for i in 0..3 {
+            cx.put(i, 156_250u32);
+        }
+        Ok(SUCCESS)
+    }),
+];
+
+
+/// Private namespaces are directories that are found by their boundary, not by a name.
+fn private(cx: &Cx, at: usize) -> String {
+    let b = cx.a(at);
+    // OBJECT_BOUNDARY_DESCRIPTOR: version, number of items, total size.
+    let n = unsafe { vm::read::<u32>(b + 8) } as usize;
+    let bytes = unsafe { vm::slice(b, n) };
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(r"\Private\{hex}")
+}
+
+fn make_directory(cx: &mut Cx) -> Result<Status> {
+    let path = Attributes::read(cx.a(2)).full()?.unwrap_or_default();
+    sync::create(cx, Object::Directory { path })
+}

@@ -1,0 +1,555 @@
+use super::{Attributes, Blob, Cx, Handler, put, reply, usage};
+use crate::{
+    arch, boot,
+    kernel::{self, RUNNING, Thread, guest_thread, me, new_id, thread},
+    ob::{self, Object, tables},
+    status::*,
+    vm::{self, *},
+};
+use std::{
+    cell::Cell,
+    sync::{Arc, atomic::Ordering::*},
+};
+
+pub const TEB_SIZE: u64 = 0x2000;
+
+/// The thread a handle is for.
+pub fn target(h: u64) -> Result<Arc<Thread>> {
+    if h as i64 == -2 {
+        return Ok(thread().clone());
+    }
+    match ob::get(h)? {
+        Object::Thread(t) => Ok(t),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+pub const TABLE: &[(&str, Handler)] = &[
+    ("NtCallbackReturn", |cx| {
+        crate::km::end_callback(cx.a(0), cx.d(1), cx.d(2));
+        Err(0xC000_0258)
+    }),
+    ("NtContinue", super::exception::nt_continue),
+    ("NtContinueEx", super::exception::nt_continue),
+    ("NtRaiseException", super::exception::raise),
+    ("NtYieldExecution", |_| {
+        std::thread::yield_now();
+        Ok(SUCCESS)
+    }),
+    ("NtCreateThreadEx", create),
+    ("NtTerminateThread", |cx| {
+        let t = if cx.a(0) == 0 { thread().clone() } else { target(cx.a(0))? };
+        if t.tid == kernel::tid() {
+            exit(cx.d(1));
+        }
+        t.kill(cx.d(1));
+        Ok(SUCCESS)
+    }),
+    ("NtResumeThread", |cx| {
+        let old = resume(&*target(cx.a(0))?);
+        cx.put(1, old);
+        Ok(SUCCESS)
+    }),
+    ("NtSuspendThread", |cx| {
+        let t = target(cx.a(0))?;
+        let old = t.suspended.fetch_add(1, AcqRel);
+        cx.put(1, old);
+        if old == 0 && t.tid != kernel::tid() {
+            t.poke();
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtGetContextThread", |cx| {
+        let t = target(cx.a(0))?;
+        let flags: u32 = unsafe { vm::read(cx.a(1) + arch::CONTEXT_FLAGS as u64) };
+        let saved = if t.tid == kernel::tid() {
+            let mut c = vec![0; arch::CONTEXT_SIZE];
+            unsafe { cx.frame.save_context(c.as_mut_ptr()) };
+            c
+        } else {
+            t.context.lock().as_ref().map(|c| c.0.clone()).ok_or(UNSUCCESSFUL)?
+        };
+        unsafe { vm::store(cx.a(1), &saved) };
+        unsafe { vm::write(cx.a(1) + arch::CONTEXT_FLAGS as u64, flags) };
+        Ok(SUCCESS)
+    }),
+    ("NtSetContextThread", |cx| {
+        let t = target(cx.a(0))?;
+        if t.tid == kernel::tid() {
+            super::exception::load(cx.frame, cx.a(1));
+            cx.replaced = true;
+            return Ok(SUCCESS);
+        }
+        let new = unsafe { vm::bytes(cx.a(1), arch::CONTEXT_SIZE) };
+        *t.context.lock() = Some((new, true));
+        Ok(SUCCESS)
+    }),
+    ("NtSetInformationThread", |cx| {
+        match cx.d(1) {
+            // Impersonation token.
+            5 => {
+                let h: u64 = cx.at(2)?;
+                let token = if h == 0 { None } else { Some(super::token::get(h)?) };
+                target(cx.a(0))?.impersonate(token);
+            }
+            // Base priority, relative to that of the process. The host schedules all alike.
+            3 if cx.d(3) != 4 => return Err(INFO_LENGTH_MISMATCH),
+            3 => target(cx.a(0))?.priority.store(cx.at(2)?, Relaxed),
+            10 => clear_slot(cx.at(2)?)?,
+            38 => {
+                let name = super::ustr(cx.a(2));
+                note!("name {name}");
+                *target(cx.a(0))?.name.lock() = name;
+            }
+            c => note!("thread information class {c} is ignored"),
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtQueryInformationThread", |cx| {
+        let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
+        let t = target(cx.a(0))?;
+        let exit = t.exit.load(Acquire);
+        let b = Blob::default();
+        let b = match class {
+            0 => {
+                let level = t.priority.load(Relaxed);
+                let code = if exit == RUNNING { 0x103 } else { exit as u32 };
+                b.d(code).d(0).q(t.teb).q(t.pid.into()).q(t.tid.into()).q(1).d((8 + level).clamp(1, 31) as u32).d(level as u32)
+            }
+            1 => {
+                let u = usage::of_thread(&t);
+                b.q(t.started).q(t.used.lock()[0]).q(u.kernel).q(u.user)
+            }
+            9 => b.q(t.entry),
+            // ThreadAmILastThread
+            12 => b.d(u32::from(me().live.load(Acquire) == 1)),
+            20 => b.d(u32::from(exit != RUNNING)),
+            35 => b.d(t.suspended.load(Acquire)),
+            // Priority boost, I/O pending, break on termination, priorities, hidden, name.
+            14 | 16 | 18 | 17 | 22 | 24 | 25 => b.d(0),
+            // Cycles: in all, and since it runs.
+            23 => {
+                let n = if exit == RUNNING { usage::cycles(t.host.load(Acquire), true) } else { 0 };
+                b.q(n).q(0)
+            }
+            38 => {
+                let name = t.name.lock().clone();
+                let n = name.encode_utf16().count() as u16 * 2;
+                b.w(n).w(n).d(0).q(if n == 0 { 0 } else { buf + 16 }).wide(&name)
+            }
+            // No ticket for work on behalf of another thread.
+            44 => b.d(0),
+            c => {
+                gap!("NtQueryInformationThread class {c}");
+                return Err(INVALID_INFO_CLASS);
+            }
+        };
+        reply(buf, len, ret, &b.0)
+    }),
+    ("NtOpenThread", |cx| {
+        let id: u64 = unsafe { vm::read(cx.a(3) + 8) };
+        let t = tables().threads.get(&(id as u32)).cloned().ok_or(INVALID_CID)?;
+        let flags = Attributes::read(cx.a(2)).flags;
+        cx.put(0, ob::thread_handle(&t, cx.d(1), flags)?);
+        Ok(SUCCESS)
+    }),
+    ("NtGetNextThread", |cx| {
+        let p = super::process::target(cx.a(0))?;
+        let after = if cx.a(1) == 0 { 0 } else { target(cx.a(1))?.tid };
+        let mut all = p.threads();
+        all.sort_by_key(|t| t.tid);
+        // One that has ended meanwhile is passed over.
+        let mut later = all.iter().filter(|t| t.tid > after);
+        let h = later.find_map(|t| ob::thread_handle(t, cx.d(2), cx.d(3)).ok()).ok_or(NO_MORE_ENTRIES)?;
+        cx.put(5, h);
+        Ok(SUCCESS)
+    }),
+    ("NtTestAlert", |cx| {
+        if thread().has_apc() {
+            cx.frame.set_ret(SUCCESS.into());
+            cx.replaced = deliver_apc(cx.frame);
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtQueueApcThread", |cx| queue(cx, 1)),
+    ("NtQueueApcThreadEx", |cx| queue(cx, 2)),
+    ("NtQueueApcThreadEx2", |cx| queue(cx, 3)),
+    ("NtAlertThread", |cx| {
+        target(cx.a(0))?.bell.ring();
+        Ok(SUCCESS)
+    }),
+    ("NtSetThreadExecutionState", |cx| {
+        cx.put(1, 0u32);
+        Ok(SUCCESS)
+    }),
+    ("NtGetCurrentProcessorNumber", |_| Ok(unsafe { libc::sched_getcpu() } as u32)),
+];
+const INVALID_CID: Status = 0xC000_000B;
+
+pub fn resume(t: &Thread) -> u32 {
+    let old = t
+        .suspended
+        .try_update(AcqRel, Acquire, |v| Some(v.saturating_sub(1)))
+        .unwrap_or_default();
+    t.bell.ring();
+    old
+}
+
+/// Clears a slot of thread-local storage in all threads of the process, for its next user.
+fn clear_slot(slot: u32) -> Result<()> {
+    const SLOTS: u64 = 0x1480;
+    const MORE: u64 = 0x1780;
+    if slot >= 64 + 1024 {
+        return Err(INVALID_PARAMETER);
+    }
+    for t in me().threads().iter().filter(|t| t.teb != 0) {
+        let at = match slot {
+            0..64 => t.teb + SLOTS + 8 * u64::from(slot),
+            _ => match unsafe { vm::read::<u64>(t.teb + MORE) } {
+                0 => continue,
+                more => more + 8 * u64::from(slot - 64),
+            },
+        };
+        unsafe { vm::write(at, 0u64) };
+    }
+    Ok(())
+}
+
+fn queue(cx: &mut Cx, first: usize) -> Result<Status> {
+    let t = target(cx.a(0))?;
+    let apc = std::array::from_fn(|i| cx.a(first + i));
+    t.apcs.lock().push_back(apc);
+    t.bell.ring();
+    Ok(SUCCESS)
+}
+
+/// Makes the thread run its next user APC, after which it goes on where the frame is now.
+pub fn deliver_apc(f: &mut arch::Frame) -> bool {
+    thread().apc_due.store(false, Relaxed);
+    let Some(apc) = thread().apcs.lock().pop_front() else { return false };
+    let Some(entry) = boot::ntdll_export("KiUserApcDispatcher") else { return false };
+    note!("APC {:#x}", apc[0]);
+    reach_stack(f.sp(), f.sp() - 0x80 - arch::EXCEPTION_FRAME_SIZE);
+    f.apc(entry, apc);
+    true
+}
+
+/// To be called before guest code runs again.
+pub fn check(f: &mut arch::Frame) {
+    if thread().must_stop() {
+        stop(f);
+    }
+}
+
+/// Holds a thread that is suspended, or ends one that was killed.
+pub fn stop(f: &mut arch::Frame) {
+    let t = thread();
+    while !t.dying() {
+        let n = t.bell.count();
+        {
+            let mut c = t.context.lock();
+            if t.suspended.load(Acquire) == 0 {
+                // Whatever was set before the thread was resumed is seen here.
+                if let Some((c, true)) = c.take() {
+                    unsafe { f.load_context(c.as_ptr()) };
+                }
+                break;
+            }
+            if c.is_none() {
+                let mut b = vec![0; arch::CONTEXT_SIZE];
+                unsafe { f.save_context(b.as_mut_ptr()) };
+                *c = Some((b, false));
+            }
+        }
+        t.sleep(n, None);
+    }
+    if t.dying() {
+        exit(t.exit_code.load(Acquire));
+    }
+}
+
+thread_local! {
+    /// The next step of the thread's end, and whether its process ends with it.
+    static END: Cell<(u32, bool)> = const { Cell::new((0, false)) };
+}
+
+/// Ends the calling thread, and the process if there is no other thread.
+pub fn exit(code: u32) -> ! {
+    leave(code, false)
+}
+/// The same, or ends the process in any case.
+pub fn leave(code: u32, all: bool) -> ! {
+    crate::km::abandon();
+    // What drivers do now may take them to other processes.
+    if crate::stack::top().is_some() {
+        finish(code, all)
+    }
+    crate::stack::move_to(false, move || finish(code, all))
+}
+
+/// Does in the process that ends, and while it is still whole, what Windows does there: drivers
+/// learn from the thread and the process they are called in whose things these are. If a driver
+/// fails at it, this is called again and goes on with the next step.
+fn finish(code: u32, all: bool) -> ! {
+    loop {
+        let (step, last) = END.get();
+        let last = last || all;
+        END.set((step + 1, last));
+        if step > 4 {
+            break;
+        }
+        // Nobody else is there to deal with a failure of ours.
+        if let Err(s) = crate::guard::guarded(|| end_step(step, last, code)) {
+            say!("wkernel: step {step} of the end of thread {:x} fails: {s:#x}", kernel::tid());
+        }
+    }
+    if END.get().1 {
+        crate::km::visit::close();
+        unsafe { libc::syscall(libc::SYS_exit_group, 0) };
+    }
+    // The host lets others into the memory of a process only as long as its first thread is
+    // there, so that one stays.
+    if unsafe { libc::gettid() == libc::getpid() } {
+        unsafe {
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigprocmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    crate::stack::leave()
+}
+fn end_step(step: u32, last: bool, code: u32) {
+    let p = me();
+    match step {
+        0 => {
+            thread().ends();
+            // If this is the last one, there will be no other from here on.
+            let last = p.live.fetch_sub(1, AcqRel) == 1 || last;
+            END.set((1, last));
+            crate::km::end_calls();
+        }
+        1 => crate::km::thread_leaves(),
+        2 if last => {
+            let _ = p.ending.compare_exchange(RUNNING, code.into(), AcqRel, Relaxed);
+            if !super::process::alone(p, 1000) {
+                gap!("process {:#x} ends before all its threads", p.pid);
+            }
+            crate::km::process_leaves();
+            let mut t = tables();
+            super::io::process_gone(&mut t, p);
+            super::condrv::exited(&mut t, p.pid);
+        }
+        3 if last => {
+            // One after the other; what fails does not keep the rest open.
+            END.set((3, true));
+            let more = tables().close_next(p.pid);
+            crate::km::tidy(false);
+            END.set((if more { 3 } else { 4 }, true));
+        }
+        4 => {
+            let t = thread();
+            let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut used) };
+            *t.used.lock() = usage::at_end(&used);
+            kernel::end_thread(&mut tables(), t, code);
+            if !last {
+                free_memory(t.teb);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Frees the stack of a guest thread that has ended, and its TEB. As the thread, neither is used
+/// by anybody any more.
+fn free_memory(teb: u64) {
+    let mut vm = kernel::vm();
+    // DeallocationStack; the page may be gone already.
+    let stack = crate::guard::guarded(|| unsafe { vm::read::<u64>(teb + 0x1478) }).unwrap_or(0);
+    for at in [stack, teb] {
+        if vm.region(at).is_some_and(|(base, r)| base == at && r.kind == MEM_PRIVATE) {
+            let _ = vm.release(at, 0);
+        }
+    }
+}
+
+/// A stack (top, limit, allocation base) with a guard page below what is committed.
+pub fn new_stack(reserve: u64, commit: u64) -> Result<(u64, u64, u64)> {
+    let reserve = align_up(if reserve == 0 { 0x10_0000 } else { reserve }, GRAIN);
+    let commit = align_up(commit.max(0x4000), PAGE).min(reserve - 2 * PAGE);
+    let mut vm = kernel::vm();
+    let base = vm.reserve(0, reserve, PAGE_READWRITE, MEM_PRIVATE, u64::MAX, 0)?;
+    let top = base + reserve;
+    vm.commit(top - commit, commit, PAGE_READWRITE)?;
+    vm.commit(top - commit - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD)?;
+    Ok((top, top - commit, base))
+}
+
+/// Moves the guard page down after it was touched. False if `addr` is not in this thread's
+/// stack or the stack is used up.
+pub fn grow_stack(addr: u64) -> bool {
+    if crate::km::visit::here() {
+        return false;
+    }
+    let t = thread().teb;
+    let (limit, base): (u64, u64) = unsafe { (vm::read(t + 0x10), vm::read(t + 0x1478)) };
+    let page = addr & !(PAGE - 1);
+    if page >= limit || page < base + 2 * PAGE {
+        return false;
+    }
+    let mut vm = kernel::vm();
+    let ok = vm.commit(page, limit - page, PAGE_READWRITE).is_ok()
+        && vm.commit(page - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD).is_ok();
+    if ok {
+        unsafe { vm::write(t + 0x10, page) };
+    }
+    ok
+}
+
+/// Makes the stack from `sp` down to `to` usable for the kernel, whose own writes do not
+/// move the guard page.
+pub fn reach_stack(sp: u64, to: u64) {
+    let mut page = sp & !(PAGE - 1);
+    while page > to {
+        page -= PAGE;
+        if kernel::vm().take_guard(page) && !grow_stack(page) {
+            break;
+        }
+    }
+}
+
+/// A TEB for a new thread of this process.
+pub fn new_teb(peb: u64, (top, limit, base): (u64, u64, u64)) -> Result<u64> {
+    let ids = [u64::from(me().pid), u64::from(new_id())];
+    let t = kernel::vm().alloc(0, TEB_SIZE, PAGE_READWRITE)?;
+    unsafe {
+        vm::write(t + 0x08, top);
+        vm::write(t + 0x10, limit);
+        vm::write(t + 0x30, t);
+        vm::write(t + 0x40, ids);
+        vm::write(t + 0x60, peb);
+        vm::write(t + 0x108, 0x409u32);
+        vm::write(t + 0x7D8, ids);
+        // StaticUnicodeString
+        vm::write(t + 0x1258, [0u16, 522]);
+        vm::write(t + 0x1260, t + 0x1268);
+        vm::write(t + 0x1478, base);
+    }
+    Ok(t)
+}
+
+/// The registers of a thread that starts in LdrInitializeThunk, which then continues with
+/// a CONTEXT for RtlUserThreadStart(entry, argument).
+pub fn first_frame(top: u64, entry: u64, arg: u64, teb: u64) -> Result<arch::Start> {
+    let export = |n| boot::ntdll_export(n).ok_or(PROCEDURE_NOT_FOUND);
+    let ctx = (top - 0x80 - arch::CONTEXT_SIZE as u64) & !0xF;
+    unsafe {
+        let pc = export("RtlUserThreadStart")?;
+        arch::initial_context(ctx as *mut u8, pc, arch::entry_sp(top), [entry, arg]);
+    }
+    let base = me().ntdll.load(Relaxed);
+    Ok(arch::Start { pc: export("LdrInitializeThunk")?, sp: arch::entry_sp(ctx), args: [ctx, base], teb })
+}
+
+/// Makes a thread of this process that runs a function of a driver. With `hold` the caller gets a
+/// reference to its object, as it may end at once.
+pub fn spawn_kernel(hold: bool, f: impl FnOnce() + Send + 'static) -> Result<Arc<Thread>> {
+    // Of the TEB only what tells who it is matters.
+    let teb = new_teb(me().peb.load(Relaxed), (0, 0, 0))?;
+    let start = arch::Start { pc: 0, sp: 0, args: [0; 2], teb };
+    let t = kernel::new_thread(start, 0, false)?;
+    let id = *t.id.get().unwrap();
+    if hold {
+        tables().hold(id);
+    }
+    let run = t.clone();
+    let made = kernel::host_thread(1 << 20, move || run_kernel(run, teb, f));
+    if made {
+        return Ok(t);
+    }
+    if hold {
+        tables().unref(id);
+    }
+    Err(not_made(&t))
+}
+
+/// Forgets a thread that the host has no room for.
+fn not_made(t: &Thread) -> Status {
+    kernel::end_thread(&mut tables(), t, NO_MEMORY);
+    me().live.fetch_sub(1, AcqRel);
+    NO_MEMORY
+}
+
+/// Makes the calling host thread carry a thread of a driver, until that ends.
+pub fn run_kernel(t: Arc<Thread>, teb: u64, f: impl FnOnce() + 'static) {
+    crate::stack::run(move || {
+        kernel::become_thread(&t);
+        crate::km::adopt();
+        crate::trap::enter_kernel(teb);
+        f();
+        exit(0)
+    })
+}
+
+/// Makes a guest thread of this process.
+pub fn spawn(entry: u64, arg: u64, stack: (u64, u64), suspended: bool, quiet: bool) -> Result<Arc<Thread>> {
+    let exe = &me().exe;
+    let pick = |v, d| if v == 0 { d } else { v };
+    let stack = new_stack(pick(stack.0, exe.stack_reserve), pick(stack.1, exe.stack_commit))?;
+    let teb = new_teb(me().peb.load(Relaxed), stack)?;
+    if quiet {
+        // LoaderWorker is bit 13: a thread that the loader is not told about.
+        note!("pool worker");
+    }
+    let start = first_frame(stack.0, entry, arg, teb)?;
+    let t = kernel::new_thread(start, entry, suspended)?;
+    let run = t.clone();
+    let made = kernel::host_thread(1 << 17, move || guest_thread(run, start));
+    if !made {
+        return Err(not_made(&t));
+    }
+    Ok(t)
+}
+
+fn create(cx: &mut Cx) -> Result<Status> {
+    let p = super::process::target(cx.a(3))?;
+    let (entry, arg, flags, stack) = (cx.a(4), cx.a(5), cx.d(6), (cx.a(9), cx.a(8)));
+    let t = p.run(move || {
+        let t = spawn(entry, arg, stack, true, false)?;
+        if flags & 2 != 0 {
+            // SkipThreadAttach
+            unsafe { vm::write(t.teb + 0x17EE, vm::read::<u16>(t.teb + 0x17EE) | 0x8) };
+        }
+        if flags & 0x10 != 0 {
+            // SkipLoaderInit
+            unsafe { vm::write(t.teb + 0x17EE, vm::read::<u16>(t.teb + 0x17EE) | 0x4000) };
+        }
+        Ok::<_, Status>(t)
+    })??;
+    let mut list = cx.a(10);
+    if list != 0 {
+        let end = list + unsafe { vm::read::<u64>(list) };
+        list += 8;
+        while list < end {
+            let [attr, size, value, ret] = unsafe { vm::read::<[u64; 4]>(list) };
+            match attr & 0xFFFF {
+                3 => put(value, [u64::from(t.pid), u64::from(t.tid)]),
+                4 => put(value, t.teb),
+                a => note!("thread attribute {a}"),
+            }
+            put(ret, size);
+            list += 32;
+        }
+    }
+    let a = Attributes::read(cx.a(2));
+    // It may have ended already, with its process.
+    let h = ob::thread_handle(&t, cx.d(1), a.handle()).map_err(|_| PROCESS_IS_TERMINATING)?;
+    cx.put(0, h);
+    if flags & 1 == 0 {
+        resume(&t);
+    }
+    Ok(SUCCESS)
+}

@@ -1,0 +1,880 @@
+//! Files are host files, by descriptor. What the host has no notion of gets a fixed answer:
+//! no alternate streams, no short names, no extended attributes.
+use super::{
+    Attributes, Blob, Cx, Handler, afd, condrv, devquery,
+    input,
+    io::{self, Call},
+    pipe, put, reply, ustr, watch,
+};
+use crate::{
+    fs,
+    lock::Mutex,
+    ob::{self, File, Object},
+    status::*,
+    vm,
+};
+use std::{
+    path::PathBuf,
+    ffi::CString,
+    fs::Metadata,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::Path,
+};
+
+const ATTR_DIRECTORY: u32 = 0x10;
+const ATTR_ARCHIVE: u32 = 0x20;
+
+pub const TABLE: &[(&str, Handler)] = &[
+    ("NtCreateFile", |cx| match condrv::open(cx, cx.d(8), cx.d(6), (cx.a(9), cx.d(10)))? {
+        Some(s) => Ok(s),
+        None => match afd::open(cx, cx.d(8), (cx.a(9), cx.d(10)))? {
+            Some(s) => Ok(s),
+            None => open(cx, cx.d(7), cx.d(8)),
+        },
+    }),
+    ("NtOpenFile", |cx| match condrv::open(cx, cx.d(5), cx.d(4), (0, 0))? {
+        Some(s) => Ok(s),
+        None => open(cx, 1, cx.d(5)),
+    }),
+    ("NtReadFile", |cx| transfer(cx, false)),
+    ("NtWriteFile", |cx| transfer(cx, true)),
+    ("NtReadFileScatter", |cx| segments(cx, false)),
+    ("NtWriteFileGather", |cx| segments(cx, true)),
+    ("NtCopyFileChunk", copy),
+    ("NtFlushBuffersFile", |cx| flush(cx, 1)),
+    ("NtFlushBuffersFileEx", |cx| flush(cx, 4)),
+    ("NtLockFile", |cx| io::at_once(cx, |cx| done(cx.a(4), 0))),
+    ("NtUnlockFile", |cx| done(cx.a(1), 0)),
+    ("NtQueryInformationFile", query),
+    ("NtSetInformationFile", set),
+    ("NtQueryVolumeInformationFile", volume),
+    ("NtQueryDirectoryFile", |cx| {
+        io::at_once(cx, |cx| {
+            let flags = u32::from(cx.d(10) & 0xFF != 0) | u32::from(cx.d(8) & 0xFF != 0) << 1;
+            list(cx, flags)
+        })
+    }),
+    ("NtQueryDirectoryFileEx", |cx| io::at_once(cx, |cx| list(cx, cx.d(8)))),
+    ("NtQueryAttributesFile", |cx| {
+        let m = by_name(cx.a(0))?;
+        cx.put(1, <[u8; 40]>::try_from(basic(&m).0).unwrap());
+        Ok(SUCCESS)
+    }),
+    ("NtQueryFullAttributesFile", |cx| {
+        let m = by_name(cx.a(0))?;
+        cx.put(1, <[u8; 56]>::try_from(network(&m).0).unwrap());
+        Ok(SUCCESS)
+    }),
+    ("NtQueryInformationByName", |cx| {
+        gap!("NtQueryInformationByName class {}", cx.d(4));
+        Err(INVALID_INFO_CLASS)
+    }),
+    ("NtDeviceIoControlFile", |cx| {
+        match ob::get(cx.a(0))? {
+            Object::Console(e) => condrv::control(cx, &e),
+            Object::Socket(s) => afd::control(cx, &s),
+            Object::Input(_) => io::at_once(cx, input::control),
+            Object::Query(q) => devquery::control(cx, &q),
+            _ => io::at_once(cx, control),
+        }
+    }),
+    ("NtFsControlFile", |cx| {
+        note!("file system control {:#x}", cx.d(5));
+        let c = io::begin(cx)?;
+        if let Object::Pipe(e) = c.object.clone() {
+            return pipe::control(cx, c, &e);
+        }
+        const GET_REPARSE_POINT: u32 = 0x9_00A8;
+        // Links of the host are followed, so nothing opened is one.
+        if cx.d(5) == GET_REPARSE_POINT && matches!(&c.object, Object::File(_)) {
+            return Err(NOT_A_REPARSE_POINT);
+        }
+        Err(INVALID_DEVICE_REQUEST)
+    }),
+];
+
+/// Fills an IO_STATUS_BLOCK for success.
+fn done(iosb: u64, info: u64) -> Result<Status> {
+    put(iosb, [0, info]);
+    Ok(SUCCESS)
+}
+
+fn flush(cx: &mut Cx, iosb: usize) -> Result<Status> {
+    let iosb = cx.a(iosb);
+    match ob::get(cx.a(0))? {
+        Object::Pipe(e) => pipe::flush(cx, &e, iosb),
+        Object::Console(e) => condrv::flush(cx, &e, iosb),
+        _ => done(iosb, 0),
+    }
+}
+
+/// Devices that are host devices.
+fn device(path: &str) -> Option<&'static str> {
+    match path.to_ascii_lowercase().as_str() {
+        r"\??\nul" | r"\device\null" | r"\dosdevices\nul" => Some("/dev/null"),
+        // The terminal, or whatever else wkernel was started with.
+        r"\device\hostinput" => Some("/dev/stdin"),
+        r"\device\hostoutput" => Some("/dev/stdout"),
+        r"\device\cng" | r"\device\ksecdd" => Some("/dev/urandom"),
+        r"\??\nsi" | r"\device\nsi" => Some("/dev/null"),
+        r"\??\mountpointmanager" | r"\device\mountpointmanager" => Some("/dev/null"),
+        // The plug and play manager.
+        p if p.starts_with(r"\device\deviceapi\") => Some("/dev/null"),
+        _ => None,
+    }
+}
+
+fn metadata(host: &Path) -> Result<Metadata> {
+    host.metadata().map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
+}
+
+fn by_name(oa: u64) -> Result<Metadata> {
+    let path = fs::by_letter(Attributes::read(oa).full()?.ok_or(OBJECT_NAME_INVALID)?);
+    note!("path {path}");
+    metadata(&fs::resolve(&path)?)
+}
+
+/// Whether a path names the volume itself. Only with a backslash behind it is it the root
+/// directory; the host has just the directory for both.
+fn is_volume(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let name = [r"\??\", r"\dosdevices\", r"\device\"].iter().find_map(|d| p.strip_prefix(d));
+    name.is_some_and(|n| matches!(n.as_bytes(), [b'a'..=b'z', b':']) || n == "harddiskvolume1")
+}
+
+/// What NTFS keeps of the reparse points of a volume, in its root directory. Links of the
+/// host are followed and do not show as reparse points, so there are no entries.
+const REPARSE_INDEX: &str = r"$Extend\$Reparse:$R:$INDEX_ALLOCATION";
+
+fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
+    if let Some(s) = pipe::open(cx, disposition, options)? {
+        return Ok(s);
+    }
+    let access = cx.d(1);
+    let path = fs::by_letter(Attributes::read(cx.a(2)).full()?.ok_or(OBJECT_NAME_INVALID)?);
+    note!("path {path}");
+    if let Some(s) = input::open(cx, &path, options)? {
+        return Ok(s);
+    }
+    if let Some(s) = devquery::open(cx, &path, options)? {
+        return Ok(s);
+    }
+    // Stands in for the directories of the mailslot file system.
+    let slots = path.to_ascii_lowercase().starts_with(r"\device\mailslot\");
+    let dev = device(&path).or((slots && (options & 1 != 0 || path.ends_with('\\'))).then_some("/dev/null"));
+    let host = match dev {
+        Some(d) => d.into(),
+        None => fs::resolve(path.strip_suffix(REPARSE_INDEX).unwrap_or(&path))?,
+    };
+    let before = host.metadata().ok();
+    if dev.is_none() {
+        let trailing = path.ends_with('\\') && before.is_none() && options & 1 == 0;
+        match &before {
+            _ if trailing => return Err(OBJECT_NAME_INVALID),
+            None if matches!(disposition, 1 | 4) => return Err(OBJECT_NAME_NOT_FOUND),
+            Some(_) if disposition == 2 => return Err(OBJECT_NAME_COLLISION),
+            Some(m) if options & 1 != 0 && !m.is_dir() => return Err(NOT_A_DIRECTORY),
+            Some(m) if options & 0x40 != 0 && m.is_dir() && !is_volume(&path) => {
+                return Err(FILE_IS_A_DIRECTORY);
+            }
+            _ => {}
+        }
+    }
+    let dir = before.as_ref().map_or(options & 1 != 0, Metadata::is_dir);
+    if dir && before.is_none() {
+        std::fs::create_dir(&host).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
+    }
+    let read = access & 0x9000_0021 != 0;
+    let write = access & 0x5000_0006 != 0;
+    let maximum = access & 0x0200_0000 != 0;
+    let mut flags = match () {
+        _ if dir => libc::O_RDONLY | libc::O_DIRECTORY,
+        _ if write || maximum => libc::O_RDWR,
+        _ if read => libc::O_RDONLY,
+        // Attributes only: this needs no right to the content.
+        _ if before.is_some() && matches!(disposition, 1 | 3) => libc::O_PATH,
+        _ => libc::O_RDWR,
+    };
+    if !dir && dev.is_none() {
+        flags |= match disposition {
+            0 | 5 => libc::O_CREAT | libc::O_TRUNC,
+            2 => libc::O_CREAT | libc::O_EXCL,
+            3 => libc::O_CREAT,
+            4 => libc::O_TRUNC,
+            _ => 0,
+        };
+    }
+    let name = CString::new(host.as_os_str().as_bytes()).map_err(|_| OBJECT_NAME_INVALID)?;
+    let sys = |f| unsafe { libc::open(name.as_ptr(), f | libc::O_CLOEXEC, 0o644) };
+    let mut fd = sys(flags);
+    if fd < 0 && maximum && !write {
+        fd = sys(flags & !libc::O_ACCMODE | libc::O_RDONLY);
+    }
+    if fd < 0 {
+        return Err(host_error());
+    }
+    let file = File {
+        fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        path,
+        host,
+        dir,
+        pos: Mutex::new(0),
+        append: write && access & 0x4000_0006 == 4,
+        listing: Mutex::new(None),
+        watcher: Mutex::new(None),
+        doomed: options & 0x1000 != 0 && dev.is_none(),
+        io: io::Io::new(options),
+    };
+    if dev.is_none() {
+        if before.is_none() {
+            watch::report(watch::ADDED, dir, &file.host);
+        } else if matches!(disposition, 0 | 4 | 5) {
+            watch::report(watch::MODIFIED, dir, &file.host);
+        }
+    }
+    let flags = Attributes::read(cx.a(2)).handle();
+    cx.put(0, ob::create_as(Object::File(file.into()), None, access, flags)?.0);
+    let info = match (before.is_some(), disposition) {
+        (false, _) => 2,
+        (true, 0) => 0,
+        (true, 4 | 5) => 3,
+        _ => 1,
+    };
+    done(cx.a(3), info)
+}
+
+fn transfer(cx: &mut Cx, write: bool) -> Result<Status> {
+    let mut c = io::begin(cx)?;
+    let result = match c.object.clone() {
+        Object::Pipe(e) => return pipe::transfer(cx, c, &e, write),
+        Object::Console(e) => return condrv::transfer(cx, c, &e, write),
+        Object::Socket(s) => return afd::transfer(cx, c, &s, write),
+        Object::Input(e) if !write => return input::read(cx, c, &e),
+        Object::File(f) => {
+            let r = transfer_host(cx, &mut c, &f, write);
+            if write && r.is_ok() {
+                watch::report(watch::MODIFIED, false, &f.host);
+            }
+            r
+        }
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    };
+    c.end(cx, result)
+}
+
+/// Where a transfer starts, from its eighth argument.
+fn place(cx: &Cx, f: &File, pos: u64, write: bool) -> Result<u64> {
+    let end = || unsafe { libc::lseek(f.fd.as_raw_fd(), 0, libc::SEEK_END) }.max(0) as u64;
+    Ok(match cx.a(7) {
+        _ if f.append => end(),
+        0 => pos,
+        p => match unsafe { vm::read::<i64>(p) } {
+            -2 => pos,
+            -1 if write => end(),
+            o if o < 0 => return Err(INVALID_PARAMETER),
+            o => o as u64,
+        },
+    })
+}
+
+/// Cuts a transfer into the pages it is from or to; the last may be used in part.
+fn pages(len: usize, page: impl Fn(u64) -> u64) -> Vec<libc::iovec> {
+    let part = |i: usize| libc::iovec {
+        iov_base: page(i as u64) as *mut _,
+        iov_len: (len - i * 4096).min(4096),
+    };
+    (0..len.div_ceil(4096)).map(part).collect()
+}
+
+/// NtReadFileScatter and NtWriteFileGather: one piece of the file, but pages that lie apart.
+fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
+    let c = io::begin(cx)?;
+    let Object::File(f) = c.object.clone() else { return Err(INVALID_PARAMETER) };
+    let (list, len) = (cx.a(5), cx.d(6) as usize);
+    let v = pages(len, |i| unsafe { vm::read(list + 8 * i) });
+    let fd = f.fd.as_raw_fd();
+    let mut pos = f.pos.lock();
+    let at = place(cx, &f, *pos, write)?;
+    let mut n = 0;
+    for v in v.chunks(libc::UIO_MAXIOV as usize) {
+        let (p, count, off) = (v.as_ptr(), v.len() as i32, (at + n as u64) as i64);
+        let got = match write {
+            true => unsafe { libc::pwritev(fd, p, count, off) },
+            false => unsafe { libc::preadv(fd, p, count, off) },
+        };
+        if got < 0 && n == 0 {
+            return Err(host_error());
+        }
+        n += got.max(0) as usize;
+        if got < v.iter().map(|p| p.iov_len as isize).sum() {
+            break;
+        }
+    }
+    *pos = at + n as u64;
+    drop(pos);
+    let result = if n == 0 && len != 0 { Err(END_OF_FILE) } else { Ok((SUCCESS, n as u64)) };
+    if write {
+        watch::report(watch::MODIFIED, false, &f.host);
+    }
+    c.end(cx, result)
+}
+
+/// Host files are read and written at once, whether the guest wants to wait or not.
+fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status, u64)> {
+    let (iosb, buf, len) = (cx.a(4), cx.a(5), cx.d(6) as usize);
+    let fd = f.fd.as_raw_fd();
+    let mut pos = f.pos.lock();
+    let at = place(cx, f, *pos, write)?;
+    let (p, off) = (buf as *mut libc::c_void, at as i64);
+    let mut n = match write {
+        true => unsafe { libc::pwrite(fd, p, len, off) },
+        false => unsafe { libc::pread(fd, p, len, off) },
+    };
+    let mut stream = false;
+    if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESPIPE) {
+        // A pipe or terminal; a blocked reader must not hold up writers.
+        drop(pos);
+        stream = true;
+        loop {
+            c.host_ready(fd, write)?;
+            n = match write {
+                true => unsafe { libc::write(fd, p, len) },
+                false => unsafe { libc::read(fd, p, len) },
+            };
+            // Interrupted: the thread was suspended or is to end.
+            if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    } else if n > 0 {
+        *pos = at + n as u64;
+    }
+    if n < 0 {
+        return Err(host_error());
+    }
+    if n == 0 && len != 0 && !write {
+        let s = if stream { PIPE_BROKEN } else { END_OF_FILE };
+        put(iosb, [u64::from(s), 0]);
+        return Err(s);
+    }
+    Ok((SUCCESS, n as u64))
+}
+
+/// Called with the last handle.
+pub fn closed(t: &mut ob::Tables, f: &File) {
+    watch::closed(t, f);
+    if f.doomed && let Ok(name) = remove(f) {
+        let done = watch::changed(watch::REMOVED, f.dir, &name);
+        done.iter().for_each(|r| io::finish_in(t, r));
+    }
+}
+
+/// Removes a file by the name it has now; it may have got another since it was opened, and some
+/// other file its old one. Returns the name.
+fn remove(f: &File) -> std::io::Result<PathBuf> {
+    let now = std::fs::read_link(format!("/proc/self/fd/{}", f.fd.as_raw_fd()))?;
+    if f.dir { std::fs::remove_dir(&now)? } else { std::fs::remove_file(&now)? }
+    Ok(now)
+}
+
+/// NtCopyFileChunk: source, destination, event, I/O status block, length, both offsets. The
+/// host copies without the data coming here, or shares the blocks if its file system can.
+fn copy(cx: &mut Cx) -> Result<Status> {
+    let c = io::begin_with(cx.a(0), [cx.a(2), 0, 0, cx.a(3)])?;
+    let Object::File(from) = c.object.clone() else { return Err(OBJECT_TYPE_MISMATCH) };
+    let to = ob::file(cx.a(1))?;
+    let len = cx.d(4) as usize;
+    let (mut i, mut o) = (cx.at::<i64>(5)?, cx.at::<i64>(6)?);
+    let (a, b) = (from.fd.as_raw_fd(), to.fd.as_raw_fd());
+    let mut done = 0;
+    while done < len {
+        let n = unsafe { libc::copy_file_range(a, &mut i, b, &mut o, len - done, 0) };
+        match n {
+            1.. => done += n as usize,
+            0 => break,
+            _ if done == 0 => {
+                // Not between these two.
+                let mut buf = vec![0u8; len];
+                let n = unsafe { libc::pread(a, buf.as_mut_ptr().cast(), len, i) };
+                let n = if n > 0 { unsafe { libc::pwrite(b, buf.as_ptr().cast(), n as usize, o) } } else { n };
+                if n < 0 {
+                    return Err(host_error());
+                }
+                done = n as usize;
+                break;
+            }
+            _ => break,
+        }
+    }
+    if done == 0 && len != 0 {
+        return c.end(cx, Err(END_OF_FILE));
+    }
+    watch::report(watch::MODIFIED, false, &to.host);
+    c.end(cx, Ok((SUCCESS, done as u64)))
+}
+
+fn attributes(m: &Metadata) -> u32 {
+    let ro = u32::from(m.mode() & 0o222 == 0);
+    ro | if m.is_dir() { ATTR_DIRECTORY } else { ATTR_ARCHIVE }
+}
+
+fn times(m: &Metadata) -> [u64; 4] {
+    let t = |s: std::io::Result<_>| s.map(fs::nt_time).unwrap_or(0);
+    let change = std::time::UNIX_EPOCH + std::time::Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+    let w = t(m.modified());
+    [m.created().map(fs::nt_time).unwrap_or(w), t(m.accessed()), w, fs::nt_time(change)]
+}
+
+fn sizes(m: &Metadata) -> (u64, u64) {
+    if m.is_dir() { (0, 0) } else { (m.blocks() * 512, m.len()) }
+}
+
+fn basic(m: &Metadata) -> Blob {
+    times(m).into_iter().fold(Blob::default(), Blob::q).d(attributes(m)).d(0)
+}
+
+fn standard(m: &Metadata) -> Blob {
+    let (alloc, size) = sizes(m);
+    Blob::default().q(alloc).q(size).d(m.nlink() as u32).b(0).b(m.is_dir().into()).w(0)
+}
+
+fn network(m: &Metadata) -> Blob {
+    let (alloc, size) = sizes(m);
+    let b = times(m).into_iter().fold(Blob::default(), Blob::q);
+    b.q(alloc).q(size).d(attributes(m)).d(0)
+}
+
+fn stat(f: &File) -> Result<Metadata> {
+    // The descriptor, since the name may have gone.
+    metadata(Path::new(&format!("/proc/self/fd/{}", f.fd.as_raw_fd())))
+}
+
+/// The path without the drive, as the file system driver sees it.
+fn below_drive(path: &str) -> &str {
+    let rest = path.find(':').map_or(path, |i| &path[i + 1..]);
+    if rest.is_empty() { "\\" } else { rest }
+}
+
+fn query(cx: &mut Cx) -> Result<Status> {
+    let f = match ob::get(cx.a(0))? {
+        Object::Pipe(e) => return pipe::query(cx, &e),
+        Object::Console(e) => return condrv::query(cx, &e),
+        Object::File(f) => f,
+        _ => return Err(OBJECT_TYPE_MISMATCH),
+    };
+    let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+    let m = stat(&f)?;
+    let pos = f.pos.lock();
+    let name = Blob::default().wide(below_drive(&f.path)).0;
+    let named = |mut b: Blob| {
+        b = b.d(name.len() as u32);
+        b.0.extend(&name);
+        b
+    };
+    let b = Blob::default();
+    let (b, partial) = match class {
+        4 => (basic(&m), false),
+        5 => (standard(&m), false),
+        6 => (b.q(m.ino()), false),
+        7 => (b.d(0), false),
+        8 => (b.d(0x1F_01FF), false),
+        9 | 48 => (named(b), true),
+        14 => (b.q(*pos), false),
+        16 => (b.d(if f.io.sync { 0x20 } else { 0 }), false),
+        17 => (b.d(0), false),
+        18 => {
+            let mut b = basic(&m);
+            b.0.extend(standard(&m).0);
+            (named(b.q(m.ino()).d(0).d(0x1F_01FF).q(*pos).d(0x20).d(0)), true)
+        }
+        34 => (network(&m), false),
+        35 => (b.d(attributes(&m)).d(0), false),
+        // No streams but the unnamed one.
+        22 => {
+            let (alloc, size) = sizes(&m);
+            let n = "::$DATA";
+            (b.d(0).d(14).q(size).q(alloc).wide(n), false)
+        }
+        // File id: volume serial number and a 128-bit id.
+        59 => (b.q(m.dev()).q(m.ino()).q(0), false),
+        // Remote protocol, case sensitivity.
+        55 => return Err(INVALID_PARAMETER),
+        71 => (b.d(0), false),
+        // Is it on another machine?
+        51 => (b.b(0), false),
+        41 => (b.d(f.io.modes.load(std::sync::atomic::Ordering::Relaxed)), false),
+        c => {
+            gap!("NtQueryInformationFile class {c}");
+            return Err(INVALID_INFO_CLASS);
+        }
+    };
+    if partial && (len as usize) < b.0.len() {
+        if len < 8 {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        unsafe { vm::store(buf, &b.0[..len as usize]) };
+        put(iosb, [u64::from(BUFFER_OVERFLOW), len.into()]);
+        return Ok(BUFFER_OVERFLOW);
+    }
+    reply(buf, len, 0, &b.0)?;
+    done(iosb, b.0.len() as u64)
+}
+
+fn set(cx: &mut Cx) -> Result<Status> {
+    if matches!(cx.d(4), 30 | 41 | 61) {
+        return io::set_information(cx);
+    }
+    let f = match ob::get(cx.a(0))? {
+        Object::Pipe(e) => return pipe::set(cx, &e),
+        Object::File(f) => f,
+        _ => return Err(OBJECT_TYPE_MISMATCH),
+    };
+    let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+    let fd = f.fd.as_raw_fd();
+    let host_ok = |r: i32| if r == 0 { Ok(()) } else { Err(host_error()) };
+    match class {
+        4 => {
+            let t: [i64; 3] = unsafe { [vm::read(buf), vm::read(buf + 8), vm::read(buf + 16)] };
+            let spec = |v: i64| match v {
+                1.. => {
+                    let v = v - 116_444_736_000_000_000;
+                    libc::timespec {
+                        tv_sec: v.div_euclid(10_000_000),
+                        tv_nsec: v.rem_euclid(10_000_000) * 100,
+                    }
+                }
+                _ => libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            };
+            let path = CString::new(f.host.as_os_str().as_bytes()).unwrap();
+            let ts = [spec(t[1]), spec(t[2])];
+            host_ok(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), ts.as_ptr(), 0) })?;
+        }
+        10 | 65 => {
+            // FileRenameInformation(Ex): flags or a boolean, root, name.
+            let (replace, root, n): (u32, u64, u32) =
+                unsafe { (vm::read(buf), vm::read(buf + 8), vm::read(buf + 16)) };
+            let w: Vec<u16> =
+                (0..u64::from(n / 2)).map(|i| unsafe { vm::read(buf + 20 + 2 * i) }).collect();
+            let name = String::from_utf16_lossy(&w);
+            let to = if name.starts_with('\\') && root == 0 {
+                name
+            } else if root != 0 {
+                format!("{}\\{name}", ob::file(root)?.path.trim_end_matches('\\'))
+            } else {
+                format!("{}\\{name}", f.path.rsplit_once('\\').map_or("", |p| p.0))
+            };
+            let to = fs::resolve(&to)?;
+            if to.symlink_metadata().is_ok() && replace & 1 == 0 && to != f.host {
+                return Err(OBJECT_NAME_COLLISION);
+            }
+            std::fs::rename(&f.host, &to).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
+            if f.host.parent() == to.parent() {
+                watch::report(watch::OLD_NAME, f.dir, &f.host);
+                watch::report(watch::NEW_NAME, f.dir, &to);
+            } else {
+                watch::report(watch::REMOVED, f.dir, &f.host);
+                watch::report(watch::ADDED, f.dir, &to);
+            }
+        }
+        13 | 64 => {
+            // The name goes at once; the content lives until the last handle is closed.
+            let on = unsafe { vm::read::<u8>(buf) } & 1 != 0;
+            if on {
+                let name = remove(&f).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
+                watch::report(watch::REMOVED, f.dir, &name);
+            }
+        }
+        14 => *f.pos.lock() = unsafe { vm::read(buf) },
+        19 => {}
+        20 => host_ok(unsafe { libc::ftruncate(fd, vm::read(buf)) })?,
+        // Priority hint, valid data length, the storage reserve to charge.
+        43 | 39 | 74 => {}
+        c => {
+            gap!("NtSetInformationFile class {c} length {len}");
+            return Err(INVALID_INFO_CLASS);
+        }
+    }
+    done(iosb, 0)
+}
+
+fn volume(cx: &mut Cx) -> Result<Status> {
+    let f = match ob::get(cx.a(0))? {
+        Object::Pipe(_) => return pipe::volume(cx),
+        Object::Console(_) => return condrv::volume(cx),
+        Object::File(f) => f,
+        _ => return Err(OBJECT_TYPE_MISMATCH),
+    };
+    let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+    let m = stat(&f)?;
+    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    unsafe { libc::fstatvfs(f.fd.as_raw_fd(), &mut v) };
+    let unit = (v.f_frsize as u32 / 512).max(1);
+    let b = Blob::default();
+    let b = match class {
+        1 => b.q(0).d(0x1D00_C0DE).d(0).w(0),
+        3 => b.q(v.f_blocks as u64).q(v.f_bavail as u64).d(unit).d(512),
+        4 => {
+            let kind = match m.mode() & libc::S_IFMT {
+                libc::S_IFREG | libc::S_IFDIR => 7,
+                libc::S_IFCHR if f.host.as_os_str() == "/dev/null" => 0x15,
+                _ => 0x11,
+            };
+            b.d(kind).d(if kind == 7 { 0x2_0020 } else { 0 })
+        }
+        // Case preserving, Unicode, persistent ACLs, reparse points.
+        5 => b.d(0x8E).d(255).d(8).wide("NTFS"),
+        7 => b.q(v.f_blocks as u64).q(v.f_bavail as u64).q(v.f_bfree as u64).d(unit).d(512),
+        // Sizes of sectors: logical, physical for atomicity, for performance and as the file
+        // system sees it; both aligned; offsets of sector and partition.
+        11 => b.d(512).d(4096).d(4096).d(4096).d(3).d(0).d(0),
+        c => {
+            gap!("NtQueryVolumeInformationFile class {c}");
+            return Err(INVALID_INFO_CLASS);
+        }
+    };
+    if class == 5 && len >= 12 && (len as usize) < b.0.len() {
+        unsafe { vm::store(buf, &b.0[..len as usize]) };
+        put(iosb, [u64::from(BUFFER_OVERFLOW), len.into()]);
+        return Ok(BUFFER_OVERFLOW);
+    }
+    reply(buf, len, 0, &b.0)?;
+    done(iosb, b.0.len() as u64)
+}
+
+/// Whether a name fits a search expression, with the DOS wildcards `<`, `>` and `"`.
+fn fits(pattern: &[char], name: &[char]) -> bool {
+    match (pattern.split_first(), name.split_first()) {
+        (None, n) => n.is_none(),
+        (Some(('*' | '<', rest)), n) => {
+            fits(rest, name) || n.is_some_and(|(_, tail)| fits(pattern, tail))
+        }
+        (Some(('?', rest)), Some((_, tail))) => fits(rest, tail),
+        (Some(('>', rest)), n) => {
+            n.is_some_and(|(c, tail)| *c != '.' && fits(rest, tail)) || fits(rest, name)
+        }
+        (Some(('"', rest)), n) => match n {
+            Some(('.', tail)) => fits(rest, tail),
+            None => fits(rest, name),
+            _ => false,
+        },
+        (Some((p, rest)), Some((c, tail))) => {
+            p.to_lowercase().eq(c.to_lowercase()) && fits(rest, tail)
+        }
+        (Some(_), None) => false,
+    }
+}
+
+fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
+    let f = ob::file(cx.a(0))?;
+    if !f.dir {
+        return Err(INVALID_PARAMETER);
+    }
+    let (iosb, buf, len, class) = (cx.a(4), cx.a(5), cx.a(6) & 0xFFFF_FFFF, cx.d(7));
+    // FileReparsePointInformation, which only the index has.
+    if f.path.ends_with(REPARSE_INDEX) {
+        return Err(if class == 33 { NO_MORE_FILES } else { INVALID_INFO_CLASS });
+    }
+    let (restart, single) = (flags & 1 != 0, flags & 2 != 0);
+    let mut g = f.listing.lock();
+    let first = g.is_none();
+    if first || restart {
+        let pattern = ustr(cx.a(9));
+        note!("pattern {pattern}");
+        let pattern: Vec<char> = if pattern.is_empty() { vec!['*'] } else { pattern.chars().collect() };
+        let ok = |n: &String| fits(&pattern, &n.chars().collect::<Vec<_>>());
+        let mut names: Vec<String> = std::fs::read_dir(&f.host)
+            .map_err(|_| ACCESS_DENIED)?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(ok)
+            .collect();
+        names.sort_by_key(|n| n.to_uppercase());
+        let dots = [".", ".."].map(String::from).into_iter().filter(ok);
+        *g = Some((dots.chain(names).collect(), 0));
+    }
+    let (names, at) = g.as_mut().unwrap();
+    if *at >= names.len() {
+        return Err(if first { NO_SUCH_FILE } else { NO_MORE_FILES });
+    }
+    let (mut used, mut last) = (0u64, None);
+    while let Some(name) = names.get(*at) {
+        // A name that has gone meanwhile is left out.
+        let Ok(m) = f.host.join(name).symlink_metadata() else {
+            *at += 1;
+            continue;
+        };
+        let m = f.host.join(name).metadata().unwrap_or(m);
+        let n = name.encode_utf16().count() as u32 * 2;
+        let (alloc, size) = sizes(&m);
+        let b = Blob::default().d(0).d(0);
+        let b = if class == 12 {
+            b.d(n)
+        } else {
+            let b = times(&m).into_iter().fold(b, Blob::q);
+            let b = b.q(size).q(alloc).d(attributes(&m)).d(n);
+            match class {
+                1 => b,
+                2 => b.d(0),
+                3 => b.d(0).zero(26),
+                37 => b.d(0).zero(28).q(m.ino()),
+                38 => b.d(0).d(0).q(m.ino()),
+                60 => b.d(0).d(0).q(m.ino()).q(0),
+                63 => b.d(0).d(0).q(m.ino()).q(0).zero(26),
+                c => {
+                    gap!("NtQueryDirectoryFile class {c}");
+                    return Err(INVALID_INFO_CLASS);
+                }
+            }
+        };
+        let b = b.wide(name).0;
+        let start = vm::align_up(used, 8);
+        if start + b.len() as u64 > len {
+            if last.is_none() {
+                return Err(BUFFER_OVERFLOW);
+            }
+            break;
+        }
+        unsafe {
+            vm::store(buf + start, &b);
+            if let Some(l) = last {
+                vm::write(buf + l, (start - l) as u32);
+            }
+        }
+        last = Some(start);
+        used = start + b.len() as u64;
+        *at += 1;
+        if single {
+            break;
+        }
+    }
+    if last.is_none() {
+        return Err(NO_MORE_FILES);
+    }
+    done(iosb, used)
+}
+
+/// What the one volume and its disk say of themselves, and whether an answer that does not fit
+/// is cut off. None if it is not about them.
+fn disk(cx: &Cx, f: &File, code: u32) -> Option<Result<(Blob, bool)>> {
+    const DEVICE_NAME: u32 = 0x4D_0008;
+    const PROPERTY: u32 = 0x2D_1400;
+    const NUMBER: u32 = 0x2D_1080;
+    const EXTENTS: u32 = 0x56_0000;
+    const IS_PARTITION: u32 = 0x56_0028;
+    const LENGTH: u32 = 0x7_405C;
+    if f.host.starts_with("/dev") {
+        return None;
+    }
+    let size = || {
+        let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+        unsafe { libc::fstatvfs(f.fd.as_raw_fd(), &mut v) };
+        v.f_blocks as u64 * v.f_frsize as u64
+    };
+    let b = Blob::default();
+    Some(Ok(match code {
+        DEVICE_NAME => {
+            let name = r"\Device\HarddiskVolume1";
+            (b.w(name.len() as u16 * 2).wide(name), true)
+        }
+        // A disk, the first, and its first partition.
+        NUMBER => (b.d(7).d(0).d(1), false),
+        EXTENTS => (b.d(1).d(0).d(0).d(0).q(1 << 20).q(size()), false),
+        // Yes, as the request succeeds.
+        IS_PARTITION => (b, false),
+        LENGTH => (b.q(size()), false),
+        PROPERTY => {
+            let [property, query]: [u32; 2] = match cx.at(6) {
+                Ok(v) if cx.d(7) >= 8 => v,
+                _ => return Some(Err(INVALID_PARAMETER)),
+            };
+            let b = match property {
+                // The device: not removable, with a queue, virtual; no names.
+                0 => b.d(0x28).d(0x28).b(0).b(0).b(0).b(1).d(0).d(0).d(0).d(0).d(0xE).d(0).d(0),
+                // Alignment: cache line, logical and physical sector.
+                6 => b.d(0x1C).d(0x1C).d(64).d(0).d(512).d(4096).d(0),
+                // Seeking costs nothing; unused blocks can be given back.
+                7 | 8 => b.d(12).d(12).d(u32::from(property == 8)),
+                _ => return Some(Err(NOT_SUPPORTED)),
+            };
+            // The caller may only want to know whether there is an answer.
+            (if query == 1 { Blob::default() } else { b }, true)
+        }
+        // Not a request that a volume of NT knows.
+        0x2D_5928 => return Some(Err(INVALID_DEVICE_REQUEST)),
+        _ => return None,
+    }))
+}
+
+fn control(cx: &mut Cx) -> Result<Status> {
+    let Ok(f) = ob::file(cx.a(0)) else { return Err(INVALID_DEVICE_REQUEST) };
+    let code = cx.d(5);
+    if f.host.as_os_str() == "/dev/urandom" {
+        let (status, n) = super::cng::control(cx)?;
+        put(cx.a(4), [u64::from(status), n]);
+        return Ok(status);
+    }
+    if f.path.to_ascii_lowercase().starts_with(r"\device\deviceapi\") {
+        let (status, n) = super::pnp::control(cx, &f.path)?;
+        put(cx.a(4), [u64::from(status), n]);
+        return Ok(status);
+    }
+    if f.path.to_ascii_lowercase().ends_with(r"\nsi") {
+        let (status, n) = super::nsi::control(cx)?;
+        put(cx.a(4), [u64::from(status), n]);
+        return Ok(status);
+    }
+    if f.path.to_ascii_lowercase().ends_with(r"\mountpointmanager") && f.host.starts_with("/dev") {
+        let (status, n) = super::mount::control(cx)?;
+        put(cx.a(4), [u64::from(status), n]);
+        return Ok(status);
+    }
+    if let Some(r) = disk(cx, &f, code) {
+        // A file or directory does not pass these on; that tells a mount point from a folder.
+        if fs::on_drive(&f.path).is_some() && !is_volume(&f.path) {
+            return Err(INVALID_PARAMETER);
+        }
+        let (b, whole) = r?;
+        let (buf, room) = (cx.a(8), cx.d(9) as usize);
+        if !whole && b.0.len() > room {
+            return Err(BUFFER_TOO_SMALL);
+        }
+        let n = b.0.len().min(room);
+        unsafe { vm::store(buf, &b.0[..n]) };
+        let s = if n < b.0.len() { BUFFER_OVERFLOW } else { SUCCESS };
+        put(cx.a(4), [u64::from(s), n as u64]);
+        return Ok(s);
+    }
+    gap!("NtDeviceIoControlFile {code:#x} on {}", f.path);
+    Err(INVALID_DEVICE_REQUEST)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fits, is_volume, pages};
+    #[test]
+    fn page_lists() {
+        let sizes = |n| pages(n, |i| i).iter().map(|p| (p.iov_base as u64, p.iov_len)).collect::<Vec<_>>();
+        assert_eq!(sizes(0), []);
+        assert_eq!(sizes(8192), [(0, 4096), (1, 4096)]);
+        assert_eq!(sizes(4097), [(0, 4096), (1, 1)]);
+    }
+    #[test]
+    fn volumes() {
+        assert!(is_volume(r"\??\C:") && is_volume(r"\Device\HarddiskVolume1"));
+        assert!(!is_volume(r"\??\C:\") && !is_volume(r"\??\C:\Windows") && !is_volume(r"\Device\Null"));
+    }
+    #[test]
+    fn wildcards() {
+        let t = |p: &str, n: &str| {
+            fits(&p.chars().collect::<Vec<_>>(), &n.chars().collect::<Vec<_>>())
+        };
+        assert!(t("*", "a.b"));
+        assert!(t("*.DLL", "ntdll.dll"));
+        assert!(!t("*.dll", "ntdll.exe"));
+        assert!(t("a?c", "abc") && !t("a?c", "ac"));
+        assert!(t("a>>\"txt", "a.txt"));
+        assert!(t("cmd\"*", "cmd") && t("cmd\"*", "cmd.exe"));
+    }
+}

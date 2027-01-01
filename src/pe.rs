@@ -1,0 +1,245 @@
+//! PE32+ headers: just what the kernel side of image loading needs.
+use crate::status::{INVALID_IMAGE_FORMAT, Result};
+
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub name: String,
+    pub rva: u32,
+    pub vsize: u32,
+    pub raw: u32,
+    pub raw_size: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pe {
+    pub machine: u16,
+    /// When it was linked, or a hash of its contents.
+    pub stamp: u32,
+    pub characteristics: u16,
+    pub dll_characteristics: u16,
+    pub base: u64,
+    pub entry: u32,
+    pub image_size: u32,
+    pub headers_size: u32,
+    pub code_size: u32,
+    pub checksum: u32,
+    pub subsystem: u16,
+    pub subsystem_version: (u16, u16),
+    pub os_version: (u16, u16),
+    pub stack_reserve: u64,
+    pub stack_commit: u64,
+    pub loader_flags: u32,
+    pub base_field: usize,
+    pub dirs: Vec<(u32, u32)>,
+    pub sections: Vec<Section>,
+}
+
+pub fn rd<const N: usize>(b: &[u8], off: usize) -> Result<[u8; N]> {
+    b.get(off..off.wrapping_add(N))
+        .and_then(|s| s.try_into().ok())
+        .ok_or(INVALID_IMAGE_FORMAT)
+}
+pub fn r16(b: &[u8], off: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(rd(b, off)?))
+}
+pub fn r32(b: &[u8], off: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(rd(b, off)?))
+}
+pub fn r64(b: &[u8], off: usize) -> Result<u64> {
+    Ok(u64::from_le_bytes(rd(b, off)?))
+}
+
+impl Pe {
+    pub fn parse(b: &[u8]) -> Result<Pe> {
+        if r16(b, 0)? != 0x5A4D {
+            return Err(INVALID_IMAGE_FORMAT);
+        }
+        let nt = r32(b, 0x3C)? as usize;
+        let opt = nt.checked_add(24).ok_or(INVALID_IMAGE_FORMAT)?;
+        if r32(b, nt)? != 0x4550 || r16(b, opt)? != 0x20B {
+            return Err(INVALID_IMAGE_FORMAT);
+        }
+        let ndirs = r32(b, opt + 108)?.min(16) as usize;
+        let dirs = (0..ndirs)
+            .map(|i| Ok((r32(b, opt + 112 + 8 * i)?, r32(b, opt + 116 + 8 * i)?)))
+            .collect::<Result<_>>()?;
+        let table = opt + r16(b, nt + 20)? as usize;
+        let sections = (0..r16(b, nt + 6)? as usize)
+            .map(|i| {
+                let s = table + 40 * i;
+                let name = rd::<8>(b, s)?;
+                Ok(Section {
+                    name: String::from_utf8_lossy(&name).trim_end_matches('\0').into(),
+                    vsize: r32(b, s + 8)?,
+                    rva: r32(b, s + 12)?,
+                    raw_size: r32(b, s + 16)?,
+                    raw: r32(b, s + 20)?,
+                    flags: r32(b, s + 36)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Pe {
+            machine: r16(b, nt + 4)?,
+            stamp: r32(b, nt + 8)?,
+            characteristics: r16(b, nt + 22)?,
+            code_size: r32(b, opt + 4)?,
+            entry: r32(b, opt + 16)?,
+            base: r64(b, opt + 24)?,
+            base_field: opt + 24,
+            os_version: (r16(b, opt + 40)?, r16(b, opt + 42)?),
+            subsystem_version: (r16(b, opt + 48)?, r16(b, opt + 50)?),
+            image_size: r32(b, opt + 56)?,
+            headers_size: r32(b, opt + 60)?,
+            checksum: r32(b, opt + 64)?,
+            subsystem: r16(b, opt + 68)?,
+            dll_characteristics: r16(b, opt + 70)?,
+            stack_reserve: r64(b, opt + 72)?,
+            stack_commit: r64(b, opt + 80)?,
+            loader_flags: r32(b, opt + 104)?,
+            dirs,
+            sections,
+        })
+    }
+
+    /// The image as it lies in memory at `base`, relocated.
+    pub fn layout(&self, file: &[u8], base: u64) -> Result<Vec<u8>> {
+        let mut m = vec![0u8; self.image_size as usize];
+        let mut put = |rva: u32, raw: u32, len: u32| -> Result<()> {
+            let (rva, raw) = (rva as usize, raw as usize);
+            // Raw data past the end of the file or of the image is not an error to Windows.
+            let len = (len as usize)
+                .min(file.len().saturating_sub(raw))
+                .min(m.len().saturating_sub(rva));
+            if len > 0 {
+                m[rva..rva + len].copy_from_slice(&file[raw..raw + len]);
+            }
+            Ok(())
+        };
+        put(0, 0, self.headers_size)?;
+        for s in &self.sections {
+            let len = if s.vsize == 0 { s.raw_size } else { s.raw_size.min(s.vsize) };
+            put(s.rva, s.raw, len)?;
+        }
+        let delta = base.wrapping_sub(self.base);
+        if delta != 0 {
+            self.relocate(&mut m, delta)?;
+            m[self.base_field..self.base_field + 8].copy_from_slice(&base.to_le_bytes());
+        }
+        Ok(m)
+    }
+
+    fn relocate(&self, m: &mut [u8], delta: u64) -> Result<()> {
+        let Some(&(rva, size)) = self.dirs.get(5).filter(|d| d.1 != 0) else {
+            // IMAGE_FILE_RELOCS_STRIPPED
+            return if self.characteristics & 1 != 0 { Err(INVALID_IMAGE_FORMAT) } else { Ok(()) };
+        };
+        let (mut p, end) = (rva as usize, rva as usize + size as usize);
+        while p + 8 <= end {
+            let page = r32(m, p)? as usize;
+            let len = r32(m, p + 4)? as usize;
+            if len < 8 {
+                break;
+            }
+            for e in (p + 8..p + len).step_by(2) {
+                let v = r16(m, e)?;
+                let at = page + (v & 0xFFF) as usize;
+                match v >> 12 {
+                    0 => {}
+                    3 => {
+                        let x = r32(m, at)?.wrapping_add(delta as u32);
+                        m[at..at + 4].copy_from_slice(&x.to_le_bytes());
+                    }
+                    10 => {
+                        let x = r64(m, at)?.wrapping_add(delta);
+                        m[at..at + 8].copy_from_slice(&x.to_le_bytes());
+                    }
+                    _ => return Err(INVALID_IMAGE_FORMAT),
+                }
+            }
+            p += len;
+        }
+        Ok(())
+    }
+
+    /// Where a resource of an image laid out in memory lies, and its size, in the first language
+    /// that it is there in. Type and name are numbers.
+    pub fn resource(&self, m: &[u8], kind: u32, name: u32) -> Option<(u32, u32)> {
+        let root = self.dirs.get(2).filter(|d| d.1 != 0)?.0;
+        // The entries with names come before those with numbers.
+        let entry = |dir: u32, id: Option<u32>| {
+            let dir = root.checked_add(dir)? as usize;
+            let count = usize::from(r16(m, dir + 12).ok()?) + usize::from(r16(m, dir + 14).ok()?);
+            let mut entries = (0..count).map_while(|i| Some((r32(m, dir + 16 + 8 * i).ok()?, r32(m, dir + 20 + 8 * i).ok()?)));
+            entries.find(|e| id.is_none_or(|id| id == e.0)).map(|e| e.1)
+        };
+        const DIRECTORY: u32 = 1 << 31;
+        let names = entry(0, Some(kind))?;
+        let languages = entry(names & !DIRECTORY, Some(name))?;
+        let data = root.checked_add(entry(languages & !DIRECTORY, None)?)? as usize;
+        let (at, size) = (r32(m, data).ok()?, r32(m, data + 4).ok()?);
+        m.get(at as usize..)?.get(..size as usize).map(|_| (at, size))
+    }
+
+    /// Named exports of an image laid out in memory.
+    pub fn exports(&self, m: &[u8]) -> Result<Vec<(String, u32)>> {
+        let Some(&(rva, _)) = self.dirs.first().filter(|d| d.1 != 0) else {
+            return Ok(vec![]);
+        };
+        let d = rva as usize;
+        let (funcs, names, ords) =
+            (r32(m, d + 28)? as usize, r32(m, d + 32)? as usize, r32(m, d + 36)? as usize);
+        (0..r32(m, d + 24)? as usize)
+            .map(|i| {
+                let n = r32(m, names + 4 * i)? as usize;
+                let s = m.get(n..).ok_or(INVALID_IMAGE_FORMAT)?;
+                let len = s.iter().position(|&c| c == 0).ok_or(INVALID_IMAGE_FORMAT)?;
+                let ord = r16(m, ords + 2 * i)? as usize;
+                Ok((String::from_utf8_lossy(&s[..len]).into(), r32(m, funcs + 4 * ord)?))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_a_resource() {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let dir = |id: u32, to: u32| [0, 0, 0, 1 << 16, id, to];
+        // Of type 24 there is number 1, in English.
+        let tree = [&dir(24, 0x8000_0018)[..], &dir(1, 0x8000_0030), &dir(0x409, 0x48), &[0x58, 4, 0, 0, 7]].concat();
+        let mut m = words(&tree);
+        let pe = |root, size| Pe {
+            machine: 0,
+            stamp: 0,
+            characteristics: 0,
+            dll_characteristics: 0,
+            base: 0,
+            entry: 0,
+            image_size: 0,
+            headers_size: 0,
+            code_size: 0,
+            checksum: 0,
+            subsystem: 0,
+            subsystem_version: (0, 0),
+            os_version: (0, 0),
+            stack_reserve: 0,
+            stack_commit: 0,
+            loader_flags: 0,
+            base_field: 0,
+            dirs: vec![(0, 0), (0, 0), (root, size)],
+            sections: vec![],
+        };
+        assert_eq!(pe(0, 0x58).resource(&m, 24, 1), Some((0x58, 4)));
+        assert_eq!(pe(0, 0x58).resource(&m, 24, 2), None);
+        assert_eq!(pe(0, 0x58).resource(&m, 3, 1), None);
+        assert_eq!(pe(0, 0).resource(&m, 24, 1), None);
+        // What points outside of the image is not there.
+        assert_eq!(pe(u32::MAX, 8).resource(&m, 24, 1), None);
+        m.truncate(0x5A);
+        assert_eq!(pe(0, 0x58).resource(&m, 24, 1), None);
+    }
+}

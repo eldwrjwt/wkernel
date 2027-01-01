@@ -1,0 +1,781 @@
+//! What all processes share, and how host processes and threads carry guest ones.
+//!
+//! The first host process never runs guest code. It forks every guest process from its own
+//! clean address space, keeps time, and cleans up after the dead. All processes share the
+//! heap (see `heap`) and one table of file descriptors.
+use crate::{
+    arch,
+    guard::guarded,
+    lock::{Bell, Guard, Mutex, forget_tid},
+    ob::{ObjId, Object, Tables, tables},
+    pe::Pe,
+    status::*,
+    vm::Vm,
+};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap, VecDeque},
+    path::PathBuf,
+    ptr::null_mut,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
+    },
+    time::Instant,
+};
+
+pub const RUNNING: u64 = u64::MAX;
+/// Interrupts a guest thread so that it looks at its flags.
+pub const SIG_POKE: i32 = libc::SIGUSR1;
+
+type Call = Box<dyn FnOnce() + Send>;
+
+pub struct Kernel {
+    pub ob: Mutex<Tables>,
+    pub registry: Mutex<Option<wk_registry::Registry>>,
+    pub app_hives: Mutex<Vec<crate::nt::apphive::AppHive>>,
+    pub key_watches: Mutex<Vec<crate::nt::keywatch::Watch>>,
+    pub trace: Mutex<crate::nt::etw::State>,
+    /// Uptime at which a buffer of a trace session is to be passed on.
+    pub trace_due: AtomicU64,
+    pub variables: Mutex<crate::nt::firmware::Variables>,
+    pub wnf: Mutex<crate::nt::wnf::Wnf>,
+    /// The app packages that tokens were made for, each with objects it holds. The number of a
+    /// package is its place, from one.
+    pub packages: Mutex<Vec<(crate::nt::token::Sid, Vec<ObjId>)>>,
+    pub names: Mutex<HashMap<PathBuf, crate::fs::Index>>,
+    pub images: Mutex<HashMap<(u64, u64, i64), Arc<crate::nt::section::Image>>>,
+    /// Images are placed from here down, at one address for all processes.
+    pub next_image: AtomicU64,
+    /// Uptime at which the next timer is due.
+    pub next_timer: AtomicU64,
+    next_id: AtomicU32,
+    pub next_message: AtomicU32,
+    pub next_session: AtomicU32,
+    /// Ends of connections to the kernel itself, to keep them.
+    pub ports: Mutex<Vec<Arc<crate::nt::alpc::Port>>>,
+    pub pipes: Mutex<crate::nt::pipe::Names>,
+    pub watchers: crate::nt::watch::Watchers,
+    /// Processes that are connected to a console.
+    pub consoles: Mutex<HashMap<u32, Arc<crate::nt::condrv::Client>>>,
+    pub net: crate::nt::afd::Net,
+    pub input: crate::nt::input::Input,
+    pub km: crate::km::State,
+    pub atoms: crate::nt::atom::Table,
+    /// Work for the first process.
+    calls: Mutex<VecDeque<Call>>,
+    bell: Bell,
+    /// The page of KUSER_SHARED_DATA: descriptor and the kernel's mapping.
+    pub shared: OnceLock<(std::os::fd::OwnedFd, u64)>,
+}
+
+static KERNEL: AtomicPtr<Kernel> = AtomicPtr::new(null_mut());
+
+pub fn kernel() -> &'static Kernel {
+    unsafe { &*KERNEL.load(Relaxed) }
+}
+
+/// Process and thread ids come from one sequence of multiples of four.
+pub fn new_id() -> u32 {
+    kernel().next_id.fetch_add(4, Relaxed)
+}
+
+/// 100 ns units since the host booted.
+pub fn uptime() -> u64 {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 10_000_000 + t.tv_nsec as u64 / 100
+}
+
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    pub id: OnceLock<ObjId>,
+    /// The innermost job it is in, which it holds.
+    pub job: Mutex<Option<ObjId>>,
+    pub vm: Mutex<Vm>,
+    pub exe: Arc<Pe>,
+    /// `\??\C:\...`
+    pub path: String,
+    pub peb: AtomicU64,
+    pub image: AtomicU64,
+    pub ntdll: AtomicU64,
+    pub session: AtomicU32,
+    /// PS_PROTECTION: type in bits 0-2, signer in bits 4-7.
+    pub protection: u8,
+    pub token: Mutex<Arc<crate::nt::token::Token>>,
+    pub host: AtomicU32,
+    /// Threads that have not ended.
+    pub live: AtomicU32,
+    /// The exit code, or RUNNING.
+    pub exit: AtomicU64,
+    /// The exit code for a process that is to end, or RUNNING.
+    pub ending: AtomicU64,
+    pub started: u64,
+    /// When it ended, and the time it had used in the kernel and outside.
+    pub used: Mutex<[u64; 3]>,
+    /// Has made calls to win32k.
+    pub graphical: AtomicU32,
+    /// Held while win32k gets to know the process.
+    pub starting: Mutex<()>,
+    /// Input and output that has not ended.
+    pub io: Mutex<BTreeMap<usize, Arc<crate::nt::io::Request>>>,
+    calls: Mutex<VecDeque<Call>>,
+    bell: Bell,
+    /// Threads of other processes that work in its memory.
+    pub visits: crate::km::visit::Visits,
+}
+
+/// An asynchronous procedure call: routine and three arguments.
+pub type Apc = [u64; 4];
+
+#[derive(Default)]
+pub struct Thread {
+    pub tid: u32,
+    pub pid: u32,
+    pub id: OnceLock<ObjId>,
+    pub teb: u64,
+    pub entry: u64,
+    pub host: AtomicU32,
+    /// Rung whenever the thread should look again at what it waits for.
+    pub bell: Bell,
+    pub exit: AtomicU64,
+    dying: AtomicU32,
+    /// The code to end with when dying.
+    pub exit_code: AtomicU32,
+    pub suspended: AtomicU32,
+    pub alerted: AtomicU32,
+    /// An event it waits for was pulsed: its id and one.
+    pub pulsed: AtomicU32,
+    /// Base priority, relative to that of the process.
+    pub priority: AtomicI32,
+    pub name: Mutex<String>,
+    pub started: u64,
+    /// When it ended, and the time it had used in the kernel and outside.
+    pub used: Mutex<[u64; 3]>,
+    pub apcs: Mutex<VecDeque<Apc>>,
+    /// Calls for it from drivers, by their address, and how many there are.
+    pub calls: Mutex<VecDeque<u64>>,
+    pub called: AtomicU32,
+    /// It takes no more of them.
+    pub sealed: AtomicU32,
+    /// A wait has ended for a user APC, to be run on the way back to the guest.
+    pub apc_due: std::sync::atomic::AtomicBool,
+    /// Registers of a thread that is stopped, and whether they were changed.
+    pub context: Mutex<Option<(Vec<u8>, bool)>>,
+    pub token: Mutex<Option<Arc<crate::nt::token::Token>>>,
+    /// Has made calls to win32k.
+    pub graphical: AtomicU32,
+    /// Locks of drivers that it has.
+    pub held: crate::km::Held,
+    /// Its stack is in use by a thread of another process.
+    pub away: AtomicU32,
+}
+
+static ME: AtomicPtr<Arc<Process>> = AtomicPtr::new(null_mut());
+thread_local! {
+    static THREAD: Cell<*const Arc<Thread>> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Which guest thread a host thread carries.
+#[derive(Clone)]
+pub struct Carried(*const Arc<Thread>);
+impl Default for Carried {
+    fn default() -> Self {
+        Carried(std::ptr::null())
+    }
+}
+unsafe impl Send for Carried {}
+unsafe impl Sync for Carried {}
+/// The one that the calling host thread carries.
+pub fn carried() -> Carried {
+    Carried(THREAD.get())
+}
+/// Makes the calling host thread carry another one; the one before.
+pub fn carry(t: Carried) -> Carried {
+    Carried(THREAD.replace(t.0))
+}
+
+/// The guest process the caller runs in.
+pub fn me() -> &'static Arc<Process> {
+    let p = ME.load(Relaxed);
+    assert!(!p.is_null(), "not in a guest process");
+    unsafe { &*p }
+}
+pub fn in_guest() -> bool {
+    !ME.load(Relaxed).is_null()
+}
+pub fn thread() -> &'static Arc<Thread> {
+    let t = THREAD.get();
+    assert!(!t.is_null(), "not a guest thread");
+    unsafe { &*t }
+}
+pub fn any_thread() -> Option<&'static Arc<Thread>> {
+    unsafe { THREAD.get().as_ref() }
+}
+pub fn tid() -> u32 {
+    any_thread().map_or(0, |t| t.tid)
+}
+pub fn vm() -> Guard<'static, Vm> {
+    me().vm.lock()
+}
+
+impl Thread {
+    /// Whether it is to give up what it does and end.
+    pub fn dying(&self) -> bool {
+        self.dying.load(Acquire) == 1
+    }
+    /// Whether it is to end, or is doing that.
+    pub fn terminating(&self) -> bool {
+        self.dying.load(Acquire) != 0 || self.exit.load(Relaxed) != RUNNING
+    }
+    /// It ends now. What it has to do for that is not interrupted any more.
+    pub fn ends(&self) {
+        self.dying.store(2, Release);
+    }
+    pub fn has_apc(&self) -> bool {
+        !self.apcs.lock().is_empty()
+    }
+    /// Whether an alertable wait has to end for a user APC. It then runs when the system call
+    /// returns to the guest, whoever has waited in it.
+    pub fn alerted_by_apc(&self) -> bool {
+        let has = self.has_apc();
+        if has {
+            self.apc_due.store(true, Relaxed);
+        }
+        has
+    }
+    pub fn sleep(&self, count: u32, until: Option<Instant>) -> bool {
+        self.bell.sleep(count, until)
+    }
+    /// Makes the thread notice a changed flag, wherever it is.
+    pub fn poke(&self) {
+        self.bell.ring();
+        let (pid, tid) = (self.host_process(), self.host.load(Acquire));
+        if tid != 0 && pid != 0 {
+            unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, SIG_POKE) };
+        }
+    }
+    fn host_process(&self) -> u32 {
+        let t = tables();
+        t.processes.get(&self.pid).map_or(0, |p| p.host.load(Acquire))
+    }
+    /// Has the thread act for somebody else, or for its process again.
+    pub fn impersonate(&self, token: Option<Arc<crate::nt::token::Token>>) {
+        /// IsImpersonating in the TEB, which libraries read instead of asking.
+        const FLAG: u64 = 0x179C;
+        let flag = u32::from(token.is_some());
+        *self.token.lock() = token;
+        if self.teb == 0 {
+            return;
+        }
+        let at = self.teb + FLAG;
+        if me().pid == self.pid {
+            unsafe { crate::vm::write(at, flag) };
+        } else if let Some(p) = { tables().processes.get(&self.pid).cloned() } {
+            p.later(move || unsafe { crate::vm::write(at, flag) });
+        }
+    }
+    pub fn kill(&self, code: u32) {
+        let _ = self.exit_code.compare_exchange(0, code, AcqRel, Relaxed);
+        let _ = self.dying.compare_exchange(0, 1, AcqRel, Relaxed);
+        self.poke();
+    }
+    /// Whether the thread has something to do before it may run guest code again.
+    pub fn must_stop(&self) -> bool {
+        self.dying.load(Relaxed) | self.suspended.load(Relaxed) != 0
+    }
+}
+
+/// A value another process fills in.
+struct Reply<R> {
+    value: Mutex<Option<R>>,
+    bell: Bell,
+}
+
+/// Runs a function on the first process's main thread and waits for the result.
+pub fn in_first<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let k = kernel();
+    match ask(&k.calls, &k.bell, f, || true) {
+        Some(Ok(r)) => r,
+        r => panic!("the first process fails: {:#x}", r.map_or(0, |r| r.err().unwrap_or(0))),
+    }
+}
+
+fn ask<R: Send + 'static>(
+    calls: &Mutex<VecDeque<Call>>,
+    bell: &Bell,
+    f: impl FnOnce() -> R + Send + 'static,
+    alive: impl Fn() -> bool,
+) -> Option<Result<R>> {
+    let reply = Arc::new(Reply { value: Mutex::new(None), bell: Bell::default() });
+    let to = reply.clone();
+    calls.lock().push_back(Box::new(move || {
+        let r = guarded(f);
+        *to.value.lock() = Some(r);
+        to.bell.ring();
+    }));
+    bell.ring();
+    loop {
+        let n = reply.bell.count();
+        if let Some(r) = reply.value.lock().take() {
+            return Some(r);
+        }
+        if !alive() {
+            return None;
+        }
+        reply.bell.sleep(n, Some(Instant::now() + std::time::Duration::from_millis(500)));
+    }
+}
+
+fn serve(calls: &Mutex<VecDeque<Call>>, bell: &Bell) -> ! {
+    loop {
+        let n = bell.count();
+        // The lock must not be held while the call runs.
+        let next = calls.lock().pop_front();
+        match next {
+            Some(f) => _ = guarded(f),
+            None => drop(bell.sleep(n, None)),
+        }
+    }
+}
+
+impl Process {
+    pub fn is_me(&self) -> bool {
+        in_guest() && me().pid == self.pid
+    }
+    pub fn alive(&self) -> bool {
+        self.exit.load(Acquire) == RUNNING
+    }
+    /// Runs a function inside this process, which `me()` then is.
+    pub fn run<R: Send + 'static>(&self, f: impl FnOnce() -> R + Send + 'static) -> Result<R> {
+        if self.is_me() {
+            return Ok(f());
+        }
+        ask(&self.calls, &self.bell, f, || self.alive()).ok_or(PROCESS_IS_TERMINATING)?
+    }
+    /// The same without waiting for it.
+    pub fn later(&self, f: impl FnOnce() + Send + 'static) {
+        self.calls.lock().push_back(Box::new(f));
+        self.bell.ring();
+    }
+    pub fn threads(&self) -> Vec<Arc<Thread>> {
+        tables().threads.values().filter(|t| t.pid == self.pid).cloned().collect()
+    }
+}
+
+/// What a new guest process is made of.
+pub struct Plan {
+    pub host: PathBuf,
+    pub path: String,
+    pub exe: Arc<Pe>,
+    pub parent: Option<Arc<Process>>,
+    pub inherit: bool,
+    pub bare: bool,
+    /// Has only threads of the kernel.
+    pub system: bool,
+    pub suspended: bool,
+    pub session: u32,
+    pub protection: u8,
+    pub token: Arc<crate::nt::token::Token>,
+    /// Builds the process parameters in the new process.
+    pub params: Box<dyn FnOnce() -> Result<u64> + Send>,
+}
+
+/// Makes a process with its first thread, which waits to be resumed if so planned. The caller gets
+/// a reference to the object of each, as both may be gone before it has made a handle.
+pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
+    let p = Arc::new(Process {
+        pid: if plan.system { 4 } else { new_id() },
+        parent: plan.parent.as_ref().map_or(0, |p| p.pid),
+        id: OnceLock::new(),
+        job: Mutex::default(),
+        vm: Mutex::default(),
+        exe: plan.exe.clone(),
+        path: plan.path.clone(),
+        peb: AtomicU64::new(0),
+        image: AtomicU64::new(0),
+        ntdll: AtomicU64::new(0),
+        session: AtomicU32::new(plan.session),
+        protection: plan.protection,
+        token: Mutex::new(plan.token.clone()),
+        host: AtomicU32::new(0),
+        // The first, which is still to be made.
+        live: AtomicU32::new(1),
+        exit: AtomicU64::new(RUNNING),
+        ending: AtomicU64::new(RUNNING),
+        graphical: AtomicU32::new(0),
+        starting: Mutex::default(),
+        started: crate::fs::nt_time(std::time::SystemTime::now()),
+        used: Mutex::default(),
+        io: Mutex::default(),
+        calls: Mutex::default(),
+        bell: Bell::default(),
+        visits: Default::default(),
+    });
+    {
+        // This reference is the running process's own; the first process drops it.
+        let mut t = tables();
+        let id = t.add(Object::Process(p.clone()), None);
+        t.hold(id);
+        let _ = p.id.set(id);
+        t.processes.insert(p.pid, p.clone());
+        if plan.inherit && let Some(from) = &plan.parent {
+            t.inherit(from.pid, p.pid);
+        }
+    }
+    let ready = Arc::new(Reply { value: Mutex::new(None), bell: Bell::default() });
+    let (child, tell) = (p.clone(), ready.clone());
+    let begin = move || -> Result<()> {
+        let done = move |r| {
+            *tell.value.lock() = Some(r);
+            tell.bell.ring();
+        };
+        let host = fork(move || {
+            ME.store(Box::into_raw(Box::new(child.clone())), Release);
+            child.host.store(unsafe { libc::getpid() } as u32, Release);
+            let (suspended, system) = (plan.suspended, plan.system);
+            match crate::boot::populate(plan) {
+                Ok((start, entry)) => {
+                    crate::trap::init();
+                    let t = register(start, entry, suspended);
+                    tables().hold(*t.id.get().unwrap());
+                    done(Ok(t.clone()));
+                    let p = me().clone();
+                    host_thread(1 << 20, move || { serve(&p.calls, &p.bell); });
+                    if system {
+                        crate::nt::thread::run_kernel(t, start.teb, crate::km::work::main)
+                    } else {
+                        guest_thread(t, start)
+                    }
+                    unreachable!("the first thread stays")
+                }
+                Err(e) => {
+                    done(Err(e));
+                    unsafe { libc::_exit(1) }
+                }
+            }
+        })?;
+        note!("host process {host}");
+        Ok(())
+    };
+    let made = || {
+        if in_guest() { in_first(begin)? } else { begin()? }
+        loop {
+            let n = ready.bell.count();
+            if let Some(r) = ready.value.lock().take() {
+                return r;
+            }
+            if !p.alive() {
+                return Err(UNSUCCESSFUL);
+            }
+            ready.bell.sleep(n, Some(Instant::now() + std::time::Duration::from_millis(100)));
+        }
+    };
+    match made() {
+        Ok(t) => Ok((p, t)),
+        Err(e) => {
+            tables().unref(*p.id.get().unwrap());
+            Err(e)
+        }
+    }
+}
+
+/// Registers a further thread of this process, unless the last one is ending.
+pub fn new_thread(start: arch::Start, entry: u64, suspended: bool) -> Result<Arc<Thread>> {
+    match me().live.try_update(AcqRel, Relaxed, |n| (n != 0).then_some(n + 1)) {
+        Ok(_) => Ok(register(start, entry, suspended)),
+        Err(_) => Err(PROCESS_IS_TERMINATING),
+    }
+}
+
+/// Registers a thread of this process. Its host thread has yet to call `guest_thread`.
+fn register(start: arch::Start, entry: u64, suspended: bool) -> Arc<Thread> {
+    let teb = start.teb;
+    let tid = unsafe { crate::vm::read::<u64>(teb + 0x48) } as u32;
+    let t = Arc::new(Thread {
+        tid,
+        pid: me().pid,
+        teb,
+        entry,
+        exit: AtomicU64::new(RUNNING),
+        suspended: AtomicU32::new(suspended.into()),
+        started: crate::fs::nt_time(std::time::SystemTime::now()),
+        ..Default::default()
+    });
+    let mut g = tables();
+    let _ = t.id.set(g.add(Object::Thread(t.clone()), None));
+    g.threads.insert(tid, t.clone());
+    drop(g);
+    // Who ends the process has told only the threads that were there.
+    match me().ending.load(Acquire) {
+        RUNNING => {}
+        code => t.kill(code as u32),
+    }
+    t
+}
+
+/// Starts a host thread that nobody waits for. Not one of the standard library: that keeps a
+/// list of its threads, whose root each process has a copy of while the list itself would be on
+/// the shared heap.
+pub fn host_thread(stack: usize, f: impl FnOnce() + Send + 'static) -> bool {
+    type Main = Box<dyn FnOnce() + Send>;
+    extern "C" fn main(p: *mut libc::c_void) -> *mut libc::c_void {
+        unsafe { Box::from_raw(p.cast::<Main>())() };
+        // If it has carried a thread.
+        crate::trap::leave();
+        let t = THREAD.replace(std::ptr::null());
+        if !t.is_null() {
+            drop(unsafe { Box::from_raw(t.cast_mut()) });
+        }
+        null_mut()
+    }
+    let p = Box::into_raw(Box::new(Box::new(f) as Main));
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        libc::pthread_attr_init(&mut attr);
+        libc::pthread_attr_setstacksize(&mut attr, stack);
+        libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED);
+        let mut t = std::mem::zeroed();
+        let made = libc::pthread_create(&mut t, &attr, main, p.cast()) == 0;
+        libc::pthread_attr_destroy(&mut attr);
+        if !made {
+            drop(Box::from_raw(p));
+        }
+        made
+    }
+}
+
+/// Makes the calling host thread the one that carries `t`.
+pub fn become_thread(t: &Arc<Thread>) {
+    t.host.store(crate::lock::host_tid(), Release);
+    THREAD.set(Box::into_raw(Box::new(t.clone())));
+}
+
+/// Turns the calling host thread into a guest thread, until that ends.
+pub fn guest_thread(t: Arc<Thread>, start: arch::Start) {
+    crate::stack::run(move || begin(t, start))
+}
+fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
+    become_thread(&t);
+    // Drivers hear of its end, even if it ends before the guest sees it.
+    arch::set_teb(start.teb);
+    crate::km::adopt();
+    while t.suspended.load(Acquire) != 0 && !t.dying() {
+        let n = t.bell.count();
+        if t.suspended.load(Acquire) != 0 {
+            t.sleep(n, None);
+        }
+    }
+    if t.dying() {
+        crate::nt::thread::exit(t.exit_code.load(Acquire));
+    }
+    // Drivers may have been loaded meanwhile.
+    crate::km::adopt();
+    crate::trap::enter(start)
+}
+
+/// Forks with shared descriptors. Only for the main thread of the first process: nothing
+/// there can hold a lock of the C library at this moment.
+fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
+    let parent = unsafe { libc::getpid() };
+    let flags = libc::CLONE_FILES | libc::SIGCHLD;
+    match unsafe { libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0) } {
+        0 => {
+            forget_tid();
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // The first process answers this for the whole system, and the others go with it.
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+            }
+            match child() {}
+        }
+        n if n > 0 => {
+            // What it has captured is on the shared heap and now the child's.
+            std::mem::forget(child);
+            Ok(n as u32)
+        }
+        _ => Err(host_error()),
+    }
+}
+
+/// Frees what a process that is gone from the host had.
+fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
+    crate::stack::reclaim(host);
+    let mut t = tables();
+    let Some(p) = t.processes.values().find(|p| p.host.load(Acquire) == host).cloned() else { return };
+    if libc::WIFSIGNALED(wait_status) {
+        gap!("process {} {} died of host signal {}", p.pid, p.path, libc::WTERMSIG(wait_status));
+    }
+    let host_code = if libc::WIFEXITED(wait_status) { libc::WEXITSTATUS(wait_status) } else { 255 };
+    let code = match p.ending.load(Acquire) {
+        RUNNING => host_code as u32,
+        c => c as u32,
+    };
+    crate::clock::tell(|| {
+        let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        format!(
+            "process {:x} ends with {code:#x}: {:.2} s user, {:.2} s system, {} page faults",
+            p.pid, s(used.ru_utime), s(used.ru_stime), used.ru_minflt + used.ru_majflt
+        )
+    });
+    // Usually that is the last one, if any: a process that ends in order has closed its handles.
+    let gone: Vec<_> = t.threads.values().filter(|t| t.pid == p.pid).cloned().collect();
+    let gone: Vec<_> = gone.into_iter().map(|th| (t.body(*th.id.get().unwrap()), th)).collect();
+    let id = *p.id.get().unwrap();
+    t.behalf = Some(id);
+    for (_, th) in &gone {
+        crate::km::thread_lost(th);
+        end_thread(&mut t, th, code);
+    }
+    // The host may give the number to another process.
+    p.host.store(0, Release);
+    crate::nt::io::process_gone(&mut t, &p);
+    crate::nt::condrv::exited(&mut t, p.pid);
+    t.close_all(p.pid);
+    *p.used.lock() = crate::nt::usage::at_end(used);
+    crate::nt::job::left(&mut t, &p, code);
+    if let Some(e) = crate::nt::wnf::forget(p.pid) {
+        t.unref(e);
+    }
+    if let Some(e) = crate::nt::etw::forget(p.pid) {
+        t.unref(e);
+    }
+    t.behalf = None;
+    p.exit.store(code.into(), SeqCst);
+    // A thread that had its stack elsewhere may have got it back in the meantime.
+    crate::stack::reclaim(host);
+    p.visits.free();
+    for (body, th) in gone.iter().filter(|g| g.1.away.load(SeqCst) == 0) {
+        th.held.release(th.tid, *body);
+    }
+    t.processes.remove(&p.pid);
+    t.changed(id);
+    t.unref(id);
+}
+
+pub fn end_thread(t: &mut Tables, th: &Thread, code: u32) {
+    if t.threads.remove(&th.tid).is_none() {
+        return;
+    }
+    crate::nt::io::thread_gone(t, th);
+    crate::nt::keywatch::thread_gone(t, th.tid);
+    th.exit.store(code.into(), Release);
+    t.abandon(th.tid);
+    let id = *th.id.get().unwrap();
+    t.changed(id);
+    t.unref(id);
+}
+
+impl Kernel {
+    /// Has the first process do something, without waiting for it.
+    pub fn later(&self, f: impl FnOnce() + Send + 'static) {
+        self.calls.lock().push_back(Box::new(f));
+        self.bell.ring();
+    }
+}
+
+/// Ends the system: all processes go with the first.
+pub fn halt() {
+    kernel().calls.lock().push_back(Box::new(|| unsafe { libc::_exit(0) }));
+    kernel().bell.ring();
+}
+
+/// Where a request of the host to end is told.
+static ENDING: AtomicI32 = AtomicI32::new(-1);
+
+/// The host wants the system to end (SIGTERM to the first process): what it has changed in the
+/// registry is kept, as after a power failure that came when all was written.
+fn end_when_asked() {
+    extern "C" fn asked(_: i32) {
+        unsafe { libc::write(ENDING.load(Relaxed), b"!".as_ptr().cast(), 1) };
+    }
+    let mut ends = [0; 2];
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return;
+    }
+    ENDING.store(ends[1], Relaxed);
+    host_thread(1 << 20, move || {
+        unsafe { libc::signal(libc::SIGTERM, asked as *const () as usize) };
+        let mut b = 0u8;
+        while unsafe { libc::read(ends[0], (&raw mut b).cast(), 1) } != 1 {}
+        say!("wkernel: the host ends the system");
+        crate::clock::sums();
+        crate::nt::registry::keep_all();
+        unsafe { libc::_exit(0) }
+    });
+}
+
+/// Sets up the first process and runs `main` in it; its result is the process to follow.
+/// Ends the host process with that process's exit code.
+pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::Infallible> {
+    let k = Kernel {
+        ob: Mutex::default(),
+        registry: Mutex::default(),
+        app_hives: Mutex::default(),
+        key_watches: Mutex::default(),
+        trace: Mutex::default(),
+        trace_due: AtomicU64::new(u64::MAX),
+        variables: Mutex::default(),
+        wnf: Mutex::default(),
+        packages: Mutex::default(),
+        names: Mutex::default(),
+        images: Mutex::default(),
+        next_image: AtomicU64::new(0x3E_0000_0000),
+        next_timer: AtomicU64::new(u64::MAX),
+        next_id: AtomicU32::new(0x104),
+        next_message: AtomicU32::new(4),
+        next_session: AtomicU32::new(0),
+        ports: Mutex::default(),
+        pipes: Mutex::default(),
+        watchers: Default::default(),
+        consoles: Mutex::default(),
+        net: Default::default(),
+        input: Default::default(),
+        km: Default::default(),
+        atoms: Default::default(),
+        calls: Mutex::default(),
+        bell: Bell::default(),
+        shared: OnceLock::new(),
+    };
+    KERNEL.store(Box::into_raw(Box::new(k)), Release);
+    crate::stack::prepare();
+    crate::boot::prepare()?;
+    // Work for this thread may come from the processes it makes.
+    let followed = main()?;
+    end_when_asked();
+    host_thread(1 << 20, || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            crate::boot::tick();
+            crate::nt::etw::tick();
+            if kernel().next_timer.load(Acquire) <= uptime() {
+                tables().run_timers();
+            }
+        }
+    });
+    host_thread(1 << 20, move || {
+        loop {
+            let mut status = 0;
+            let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+            let host = unsafe { libc::wait4(-1, &mut status, 0, &mut used) };
+            if host <= 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            if let Err(s) = guarded(|| bury(host as u32, status, &used)) {
+                say!("wkernel: cannot clean up after host process {host}: {s:#x}");
+            }
+            if !followed.alive() {
+                // Everything else goes with this process.
+                let code = followed.exit.load(Acquire) as u32;
+                let low = (code & 0xFF) as i32;
+                unsafe { libc::_exit(if low == 0 && code != 0 { 255 } else { low }) };
+            }
+        }
+    });
+    serve(&kernel().calls, &kernel().bell)
+}

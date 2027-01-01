@@ -1,0 +1,677 @@
+//! Registry system calls over the hives of the Windows installation. Changes are kept in
+//! memory, and next to the hive files when a hive is unmounted or the system shuts down; the
+//! hive files are never written.
+use super::{
+    Attributes, Blob, Cx, Handler, apphive,
+    keywatch::{self, Transaction, Undo},
+    put, ustr,
+};
+use crate::{
+    fs,
+    kernel::kernel,
+    lock::Guard,
+    ob::{self, Object},
+    status::*,
+    vm,
+};
+use std::{
+    ops::{Deref, DerefMut},
+    sync::{Arc, OnceLock},
+};
+use wk_registry::{CreateOptions, Disposition, Error, Hive, KeyId, KeyInfo, Registry, Value, utf16};
+
+const HIVES: [(&str, &str); 6] = [
+    (r"\REGISTRY\MACHINE\SYSTEM", r"config\SYSTEM"),
+    (r"\REGISTRY\MACHINE\SOFTWARE", r"config\SOFTWARE"),
+    (r"\REGISTRY\MACHINE\SAM", r"config\SAM"),
+    (r"\REGISTRY\MACHINE\SECURITY", r"config\SECURITY"),
+    (r"\REGISTRY\USER\.DEFAULT", r"config\DEFAULT"),
+    (r"\REGISTRY\MACHINE\HARDWARE", ""),
+];
+
+/// The registry while it is locked, and its generation when that began. When it is released,
+/// whoever watches what has changed is told. The object tables must not be held then.
+pub struct Open(Option<Guard<'static, Option<Registry>>>, u64);
+impl Deref for Open {
+    type Target = Registry;
+    fn deref(&self) -> &Registry {
+        self.0.as_ref().and_then(|g| g.as_ref()).unwrap()
+    }
+}
+impl DerefMut for Open {
+    fn deref_mut(&mut self) -> &mut Registry {
+        self.0.as_mut().and_then(|g| g.as_mut()).unwrap()
+    }
+}
+impl Drop for Open {
+    fn drop(&mut self) {
+        let due = (self.generation() != self.1).then(|| keywatch::look(self));
+        self.0 = None;
+        if let Some(d) = due {
+            d.tell();
+        }
+    }
+}
+pub fn registry() -> Open {
+    let mut g = kernel().registry.lock();
+    let n = g.get_or_insert_with(mount).generation();
+    Open(Some(g), n)
+}
+
+/// A program to start on the terminal once the system is up.
+static PROGRAM: OnceLock<String> = OnceLock::new();
+pub fn set_program(line: String) {
+    let _ = PROGRAM.set(line);
+}
+
+/// Registers the service that starts it, see `guest/terminal.c`.
+fn terminal(r: &mut Registry, line: &str) {
+    const KEY: &str = r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\wkterminal";
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut size) };
+    let (columns, rows) = if size.ws_col == 0 { (120, 30) } else { (size.ws_col, size.ws_row) };
+    let path = format!(r"%SystemRoot%\System32\terminal.exe {columns} {rows} {line}");
+    let made = r.create_key(None, &utf16(KEY), &CreateOptions { volatile: true, ..Default::default() });
+    let Ok((k, _)) = made else { return gap!("cannot register the terminal service") };
+    let text = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    for (name, kind, data) in [
+        ("ImagePath", 2, text(&path)),
+        ("ObjectName", 1, text("LocalSystem")),
+        // A process of its own, started with the system, whose failure does not matter.
+        ("Type", 4, 0x10u32.to_le_bytes().to_vec()),
+        ("Start", 4, 2u32.to_le_bytes().to_vec()),
+        ("ErrorControl", 4, 0u32.to_le_bytes().to_vec()),
+    ] {
+        let _ = r.set_value(k, &utf16(name), kind, &data);
+    }
+}
+
+/// Values to change before the system starts.
+static SETTINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Wants `HKLM\`KEY`\`NAME`=`VALUE set before the system starts. A value that is a number is a
+/// REG_DWORD.
+pub fn set_value(setting: String) {
+    SETTINGS.lock().unwrap().push(setting);
+}
+
+fn settings(r: &mut Registry) {
+    for s in SETTINGS.lock().unwrap().iter() {
+        let Some(((key, name), value)) = s.split_once('=').and_then(|(k, v)| Some((k.rsplit_once('\\')?, v))) else {
+            gap!("not a registry setting: {s}");
+            continue;
+        };
+        let number = match value.strip_prefix("0x") {
+            Some(h) => u32::from_str_radix(h, 16).ok(),
+            None => value.parse().ok(),
+        };
+        let (kind, data) = match number {
+            Some(n) => (4, n.to_le_bytes().to_vec()),
+            None => (1, value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()),
+        };
+        let made = r.create_key(None, &utf16(&format!(r"\REGISTRY\MACHINE\{key}")), &CreateOptions::default());
+        if let Err(e) = made.and_then(|(k, _)| r.set_value(k, &utf16(name), kind, &data)) {
+            gap!("cannot set {s}: {e:?}");
+        }
+    }
+}
+
+/// What the merged changes of an image's upper layers are called, next to the hive.
+fn changes(hive: &std::path::Path) -> std::path::PathBuf {
+    let mut p = hive.as_os_str().to_owned();
+    p.push(".merged");
+    p.into()
+}
+
+/// Merges a differencing hive of a container image with the hive of the layer below, for when
+/// that is mounted.
+pub fn merge(hive: &str, delta: &str) -> std::result::Result<(), String> {
+    let text = |e: &dyn std::fmt::Debug| format!("{e:?}");
+    let read = |p: &str| Hive::new(std::fs::read(p).map_err(|e| text(&e))?).map_err(|e| text(&e));
+    let mut r = Registry::new();
+    let root = r.load_hive(&utf16(r"\REGISTRY\MACHINE\MERGED"), Some(read(hive)?), None).map_err(|e| text(&e))?;
+    r.apply_delta(root, &read(delta)?).map_err(|e| text(&e))?;
+    let all = r.save_overlay(root).map_err(|e| text(&e))?;
+    std::fs::write(changes(hive.as_ref()), all).map_err(|e| text(&e))
+}
+
+/// Mounts a hive with the changes that were kept of it. Those of another hive are of no use.
+pub(super) fn mount_at(r: &mut Registry, key: &[u16], path: &std::path::Path) -> wk_registry::Result<KeyId> {
+    let hive = || std::fs::read(path).ok().filter(|b| !b.is_empty()).map(Hive::new).transpose();
+    if let Ok(kept) = std::fs::read(changes(path)) {
+        match r.load_hive(key, hive()?, Some(&kept)) {
+            Err(Error::AlreadyExists) => return Err(Error::AlreadyExists),
+            Err(e) => gap!("the changes next to {} do not fit: {e:?}", path.display()),
+            k => return k,
+        }
+    }
+    r.load_hive(key, hive()?, None)
+}
+
+/// Writes the changes of the hive mounted at `root` next to its file, if there are new ones.
+pub(super) fn keep(r: &Registry, root: KeyId, path: &std::path::Path) {
+    if r.hive_change_count(root) == Ok(0) {
+        return;
+    }
+    let all = r.save_overlay(root).map_err(|e| format!("{e:?}"));
+    let kept = all.and_then(|b| wk_registry::write_file_atomic(&changes(path), &b).map_err(|e| format!("{e:?}")));
+    if let Err(e) = kept {
+        gap!("cannot keep the changes of {}: {e}", path.display());
+    }
+}
+
+/// Keeps the changes of all hives that are in a file, for the next start of the system.
+pub fn keep_all() {
+    let mut r = registry();
+    let Ok(k) = r.open_key(None, &utf16(HIVE_LIST), false) else { return };
+    let all: Vec<(Vec<u16>, String)> = (0..)
+        .map_while(|i| r.enum_value(k, i).ok().map(|v| (v.name.clone(), units_of(&v.data))))
+        .filter(|(_, file)| !file.is_empty())
+        .collect();
+    for (key, file) in all {
+        if let (Ok(root), Ok(path)) = (r.open_key(None, &key, false), fs::resolve(&file)) {
+            keep(&r, root, &path);
+        }
+    }
+}
+
+fn mount() -> Registry {
+    let mut r = Registry::new();
+    for (key, file) in HIVES {
+        let path = (!file.is_empty())
+            .then(|| fs::resolve(&format!(r"\??\C:\Windows\System32\{file}")).ok())
+            .flatten();
+        if !file.is_empty() && !path.as_ref().is_some_and(|p| p.exists()) {
+            gap!("no hive {file}; {key} starts empty");
+        }
+        let key = utf16(key);
+        let made = match &path {
+            Some(p) => mount_at(&mut r, &key, p).or_else(|e| {
+                gap!("cannot read hive {file}: {e:?}");
+                r.load_hive(&key, None, None)
+            }),
+            None => r.load_hive(&key, None, None),
+        };
+        if let Err(e) = made {
+            gap!("cannot mount {}: {e:?}", String::from_utf16_lossy(&key));
+        }
+    }
+    let links = [
+        (r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet", r"\REGISTRY\MACHINE\SYSTEM\ControlSet001"),
+        (r"\REGISTRY\MACHINE\SECURITY\SAM", r"\REGISTRY\MACHINE\SAM\SAM"),
+        (r"\REGISTRY\USER\S-1-5-18", r"\REGISTRY\USER\.DEFAULT"),
+    ];
+    for (from, to) in links {
+        if r.open_key(None, &utf16(from), true).is_ok() {
+            continue;
+        }
+        let o = CreateOptions { volatile: true, link: true, ..Default::default() };
+        let made = r.create_key(None, &utf16(from), &o);
+        if let Err(e) = made.and_then(|(k, _)| r.set_link_target(k, &utf16(to))) {
+            gap!("cannot link {from}: {e:?}");
+        }
+    }
+    hardware(&mut r);
+    settings(&mut r);
+    if let Some(p) = PROGRAM.get() {
+        terminal(&mut r, p);
+    }
+    r
+}
+
+/// Mounts the hive of the drivers that are not needed to start, when somebody asks for them.
+pub fn mount_drivers() {
+    const KEY: &str = r"\REGISTRY\MACHINE\DRIVERS";
+    const FILE: &str = r"\??\C:\Windows\System32\config\DRIVERS";
+    let mut r = registry();
+    if r.open_key(None, &utf16(KEY), false).is_ok() {
+        return;
+    }
+    let Some(path) = fs::resolve(FILE).ok().filter(|p| p.exists()) else { return };
+    match mount_at(&mut r, &utf16(KEY), &path) {
+        Ok(_) => list(&mut r, &utf16(KEY), Some(FILE)),
+        Err(e) => gap!("cannot mount {KEY}: {e:?}"),
+    }
+}
+
+const HIVE_LIST: &str = r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\hivelist";
+
+/// Notes for the guest which file the hive mounted at `key` is in, or that it is gone.
+pub(super) fn list(r: &mut Registry, key: &[u16], file: Option<&str>) {
+    let Ok(k) = r.open_key(None, &utf16(HIVE_LIST), false) else { return };
+    let _ = match file {
+        Some(f) => {
+            let at = fs::on_drive(f).map(|p| format!(r"\Device\HarddiskVolume1{p}")).unwrap_or_default();
+            r.set_value(k, key, 1, &at.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>())
+        }
+        None => r.delete_value(k, key),
+    };
+}
+
+/// The keys the kernel fills in from what it finds at boot.
+fn hardware(r: &mut Registry) {
+    const SYSTEM: &str = r"\REGISTRY\MACHINE\HARDWARE\DESCRIPTION\System";
+    let text = |s: &str| (1u32, s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+    let number = |v: u32| (4u32, v.to_le_bytes().to_vec());
+    let mut set = |key: &str, values: &[(&str, (u32, Vec<u8>))]| {
+        let made = r.create_key(None, &utf16(key), &CreateOptions { volatile: true, ..Default::default() });
+        let Ok((k, _)) = made else { return gap!("cannot make {key}") };
+        for (n, (kind, data)) in values {
+            let _ = r.set_value(k, &utf16(n), *kind, data);
+        }
+    };
+    set(r"\REGISTRY\MACHINE\HARDWARE\DESCRIPTION", &[]);
+    set(r"\REGISTRY\MACHINE\HARDWARE\DEVICEMAP", &[]);
+    set(r"\REGISTRY\MACHINE\HARDWARE\RESOURCEMAP", &[]);
+    set(SYSTEM, &[("Identifier", text("wkernel"))]);
+    set(&format!(r"{SYSTEM}\CentralProcessor"), &[]);
+    for i in 0..super::sysinfo::processors() {
+        let values = [
+            ("Identifier", text(crate::arch::PROCESSOR_IDENTIFIER)),
+            ("ProcessorNameString", text("wkernel virtual processor")),
+            ("VendorIdentifier", text(crate::arch::PROCESSOR_VENDOR)),
+            ("~MHz", number(2000)),
+            ("FeatureSet", number(0)),
+        ];
+        set(&format!(r"{SYSTEM}\CentralProcessor\{i}"), &values);
+    }
+    set(HIVE_LIST, &[]);
+    for (key, file) in HIVES {
+        let path = (!file.is_empty()).then(|| format!(r"\??\C:\Windows\System32\{file}"));
+        list(r, &utf16(key), Some(path.as_deref().unwrap_or_default()));
+    }
+    // A new installation has the drive it was made on here, and setup moves the paths in the
+    // registry from that one to this.
+    const VERSION: &str = r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    if let Ok(k) = r.open_key(None, &utf16(VERSION), false) {
+        let (kind, data) = text(r"C:\Windows");
+        let _ = r.set_value(k, &utf16("SystemRoot"), kind, &data);
+    }
+}
+
+pub(super) fn status(e: Error) -> Status {
+    e.ntstatus()
+}
+
+pub fn key(h: u64) -> Result<KeyId> {
+    Ok(key_in(h)?.0)
+}
+/// A key and the transaction that it was opened in.
+fn key_in(h: u64) -> Result<(KeyId, Option<Arc<Transaction>>)> {
+    match ob::get(h)? {
+        Object::Key(k) | Object::AppKey(k, _) => Ok((KeyId(k), None)),
+        Object::TransactedKey(k, t) => t.check().map(|()| (KeyId(k), Some(t))),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+/// `base`: what the key was opened relative to.
+fn object(k: KeyId, t: Option<Arc<Transaction>>, base: u64) -> Result<Object> {
+    Ok(match (t, apphive::used(base)) {
+        (None, None) => Object::Key(k.0),
+        (Some(t), None) => Object::TransactedKey(k.0, t),
+        (None, Some(u)) => Object::AppKey(k.0, u),
+        (Some(_), Some(_)) => {
+            gap!("a transaction in the hive of a program");
+            return Err(NOT_SUPPORTED);
+        }
+    })
+}
+
+/// The base key and the name of an OBJECT_ATTRIBUTES.
+fn target(oa: u64) -> Result<(Option<KeyId>, Vec<u16>)> {
+    target_of(&Attributes::read(oa))
+}
+fn target_of(a: &Attributes) -> Result<(Option<KeyId>, Vec<u16>)> {
+    note!("key {:x} {}", a.root, a.name);
+    if a.root == 0 && apphive::within(&a.name) {
+        return Err(ACCESS_DENIED);
+    }
+    Ok((if a.root == 0 { None } else { Some(key(a.root)?) }, utf16(&a.name)))
+}
+
+fn open(cx: &mut Cx, options: u32, t: Option<Arc<Transaction>>) -> Result<Status> {
+    let a = Attributes::read(cx.a(2));
+    let (base, name) = target_of(&a)?;
+    let k = registry().open_key(base, &name, options & 8 != 0).map_err(status)?;
+    cx.put(0, ob::create_as(object(k, t, a.root)?, None, cx.d(1), a.handle())?.0);
+    Ok(SUCCESS)
+}
+
+/// `out`: which argument takes how it went.
+fn create(cx: &mut Cx, out: usize, t: Option<Arc<Transaction>>) -> Result<Status> {
+    let a = Attributes::read(cx.a(2));
+    let (base, name) = target_of(&a)?;
+    let (class, options) = (utf16(&ustr(cx.a(4))), cx.d(5));
+    let o = CreateOptions {
+        volatile: options & 1 != 0,
+        link: options & 2 != 0,
+        open_link: options & 8 != 0,
+        class: (!class.is_empty()).then_some(&class),
+        security: None,
+    };
+    let (k, d) = {
+        let mut r = registry();
+        let made = r.create_key(base, &name, &o).map_err(status)?;
+        if made.1 == Disposition::Created {
+            let _ = r.set_last_write(made.0, fs::nt_time(std::time::SystemTime::now()));
+            if let Some(t) = &t {
+                t.did(Undo::Created(made.0));
+            }
+        }
+        made
+    };
+    cx.put(out, if d == Disposition::Created { 1u32 } else { 2 });
+    cx.put(0, ob::create_as(object(k, t, a.root)?, None, cx.d(1), a.handle())?.0);
+    Ok(SUCCESS)
+}
+
+/// Copies a variable-length result; one that does not fit is cut off after its fixed part.
+fn fill(buf: u64, len: u32, ret: u64, fixed: usize, b: &Blob) -> Result<Status> {
+    put(ret, b.0.len() as u32);
+    if (len as usize) < fixed {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    let n = b.0.len().min(len as usize);
+    unsafe { vm::store(buf, &b.0[..n]) };
+    Ok(if n < b.0.len() { BUFFER_OVERFLOW } else { SUCCESS })
+}
+
+fn units(mut b: Blob, w: &[u16]) -> Blob {
+    b.0.extend(w.iter().flat_map(|c| c.to_le_bytes()));
+    b
+}
+
+fn value_info(v: &Value, class: u32) -> Result<(usize, Blob)> {
+    let (n, data) = (v.name.len() as u32 * 2, &v.data);
+    let len = data.len() as u32;
+    let b = Blob::default();
+    Ok(match class {
+        0 => (12, units(b.d(0).d(v.ty).d(n), &v.name)),
+        1 | 3 => {
+            let align = if class == 3 { 8 } else { 4 };
+            let at = (20 + n).next_multiple_of(align);
+            let mut b = units(b.d(0).d(v.ty).d(at).d(len).d(n), &v.name);
+            b.0.resize(at as usize, 0);
+            b.0.extend(data.iter());
+            (20, b)
+        }
+        2 | 4 => {
+            let mut b = if class == 2 { b.d(0) } else { b }.d(v.ty).d(len);
+            let fixed = b.0.len();
+            b.0.extend(data.iter());
+            (fixed, b)
+        }
+        _ => return Err(INVALID_PARAMETER),
+    })
+}
+
+fn key_info(i: &KeyInfo, path: impl Fn() -> Result<Vec<u16>>, class: u32) -> Result<(usize, Blob)> {
+    let (n, c) = (i.name.len() as u32 * 2, i.class.len() as u32 * 2);
+    let b = Blob::default();
+    Ok(match class {
+        0 => (16, units(b.q(i.last_write).d(0).d(n), &i.name)),
+        1 => {
+            let at = if c == 0 { u32::MAX } else { (24 + n).next_multiple_of(4) };
+            let mut b = units(b.q(i.last_write).d(0).d(at).d(c).d(n), &i.name);
+            if c != 0 {
+                b.0.resize(at as usize, 0);
+                b = units(b, &i.class);
+            }
+            (24, b)
+        }
+        2 => {
+            let b = b.q(i.last_write).d(0).d(if c == 0 { u32::MAX } else { 44 }).d(c);
+            let b = b.d(i.subkeys).d(i.max_subkey_name_len).d(i.max_subkey_class_len);
+            let b = b.d(i.values).d(i.max_value_name_len).d(i.max_value_data_len);
+            (44, units(b, &i.class))
+        }
+        3 => {
+            let p = path()?;
+            (4, units(b.d(p.len() as u32 * 2), &p))
+        }
+        4 => {
+            let b = b.q(i.last_write).d(0).d(i.subkeys).d(i.max_subkey_name_len);
+            (40, b.d(i.values).d(i.max_value_name_len).d(i.max_value_data_len).d(n).d(0))
+        }
+        // Flags: volatile, symbolic link.
+        5 => (12, b.d(0).d(u32::from(i.volatile) | u32::from(i.link) << 1).d(0)),
+        // Trusted: only the system writes to these hives.
+        8 => (4, b.d(1)),
+        // Virtualisation, handle tags, layer.
+        6..=9 => (4, b.d(0)),
+        _ => return Err(INVALID_PARAMETER),
+    })
+}
+
+/// A new hive is a file at once, which its owner may look for.
+pub(super) fn begin(file: &std::path::Path) -> Result<()> {
+    if file.exists() {
+        return Ok(());
+    }
+    let now = fs::nt_time(std::time::SystemTime::now());
+    wk_registry::write_file_atomic(file, &wk_registry::empty_hive(now)).map_err(|_| OBJECT_PATH_NOT_FOUND)
+}
+
+/// Mounts the hive in a file. A file that is not there yet stands for an empty hive.
+fn load(cx: &mut Cx) -> Result<Status> {
+    let (base, name) = target(cx.a(0))?;
+    let path = Attributes::read(cx.a(1)).full()?.ok_or(OBJECT_NAME_INVALID)?;
+    note!("hive {path}");
+    let file = fs::resolve(&path)?;
+    let mut r = registry();
+    let name = full(&r, base, name)?;
+    begin(&file)?;
+    mount_at(&mut r, &name, &file).map_err(status)?;
+    list(&mut r, &name, Some(&path));
+    Ok(SUCCESS)
+}
+fn load_and_open(cx: &mut Cx) -> Result<Status> {
+    if cx.d(2) & apphive::APP_HIVE != 0 {
+        return apphive::load(cx);
+    }
+    load(cx)?;
+    // The caller may want the root of the hive opened as well.
+    if cx.a(6) != 0 {
+        let (base, name) = target(cx.a(0))?;
+        let k = registry().open_key(base, &name, false).map_err(status)?;
+        cx.put(6, ob::create(Object::Key(k.0), None, cx.d(5)).0);
+    }
+    Ok(SUCCESS)
+}
+fn unload(cx: &mut Cx) -> Result<Status> {
+    let (base, name) = target(cx.a(0))?;
+    let mut r = registry();
+    let k = r.open_key(base, &name, false).map_err(status)?;
+    let path = r.key_path(k).map_err(status)?;
+    let file = r.open_key(None, &utf16(HIVE_LIST), false).ok();
+    let file = file.and_then(|l| r.value(l, &path).ok().map(|v| units_of(&v.data)));
+    if let Some(f) = file.and_then(|f| fs::resolve(&f).ok()) {
+        keep(&r, k, &f);
+    }
+    r.unload_hive(k).map_err(status)?;
+    list(&mut r, &path, None);
+    Ok(SUCCESS)
+}
+fn full(r: &Registry, base: Option<KeyId>, name: Vec<u16>) -> Result<Vec<u16>> {
+    let Some(b) = base else { return Ok(name) };
+    let mut p = r.key_path(b).map_err(status)?;
+    p.push(b'\\'.into());
+    p.extend(name);
+    Ok(p)
+}
+
+/// The full name of a key, by its number in an object.
+pub fn path(k: u32) -> Result<String> {
+    Ok(String::from_utf16_lossy(&registry().key_path(KeyId(k)).map_err(status)?))
+}
+
+/// A number that is configured in the registry.
+pub fn number(key: &str, name: &str) -> Option<u32> {
+    let mut r = registry();
+    let k = r.open_key(None, &utf16(key), false).ok()?;
+    let v = r.value(k, &utf16(name)).ok()?;
+    Some(u32::from_le_bytes(v.data.get(..4)?.try_into().ok()?))
+}
+
+pub fn bytes(key: &str, name: &str) -> Option<Vec<u8>> {
+    let mut r = registry();
+    let k = r.open_key(None, &utf16(key), false).ok()?;
+    let v = r.value(k, &utf16(name)).ok()?;
+    Some(v.data.to_vec())
+}
+
+/// The same for text.
+pub fn text(key: &str, name: &str) -> Option<String> {
+    let mut r = registry();
+    let k = r.open_key(None, &utf16(key), false).ok()?;
+    let v = r.value(k, &utf16(name)).ok()?;
+    Some(units_of(&v.data))
+}
+
+/// What a value of text says, up to its end.
+fn units_of(data: &[u8]) -> String {
+    let w: Vec<u16> = data.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|c| *c != 0).collect();
+    String::from_utf16_lossy(&w)
+}
+
+pub const TABLE: &[(&str, Handler)] = &[
+    ("NtOpenKey", |cx| open(cx, 0, None)),
+    ("NtOpenKeyEx", |cx| open(cx, cx.d(3), None)),
+    ("NtOpenKeyTransacted", |cx| open(cx, 0, Some(keywatch::transaction(cx.a(3))?))),
+    ("NtOpenKeyTransactedEx", |cx| open(cx, cx.d(3), Some(keywatch::transaction(cx.a(4))?))),
+    ("NtCreateKey", |cx| create(cx, 6, None)),
+    ("NtCreateKeyTransacted", |cx| create(cx, 7, Some(keywatch::transaction(cx.a(6))?))),
+    ("NtQueryMultipleValueKey", |cx| {
+        let (k, entries, buf, len) = (key(cx.a(0))?, cx.a(1), cx.a(3), cx.a(4));
+        let room = unsafe { crate::vm::read::<u32>(len) };
+        let r = registry();
+        let mut at = 0u32;
+        for i in 0..cx.d(2) {
+            let e = entries + 0x18 * u64::from(i);
+            let name = ustr(unsafe { crate::vm::read(e) });
+            note!("value {name}");
+            let v = r.value(k, &utf16(&name)).map_err(status)?;
+            let n = v.data.len() as u32;
+            if at + n <= room {
+                unsafe { vm::store(buf + u64::from(at), &v.data[..n as usize]) };
+            }
+            put(e + 8, [n, at, v.ty]);
+            at = (at + n).next_multiple_of(4);
+        }
+        put(len, at.min(room));
+        put(cx.a(5), at);
+        Ok(if at > room { BUFFER_OVERFLOW } else { SUCCESS })
+    }),
+    ("NtQueryValueKey", |cx| {
+        let (k, name) = (key(cx.a(0))?, ustr(cx.a(1)));
+        note!("value {name}");
+        let r = registry();
+        let v = r.value(k, &utf16(&name)).map_err(status)?;
+        let (fixed, b) = value_info(&v, cx.d(2))?;
+        fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
+    }),
+    ("NtEnumerateValueKey", |cx| {
+        let r = registry();
+        let v = r.enum_value(key(cx.a(0))?, cx.d(1)).map_err(status)?;
+        let (fixed, b) = value_info(&v, cx.d(2))?;
+        fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
+    }),
+    ("NtEnumerateKey", |cx| {
+        let r = registry();
+        let i = r.enum_subkey_info(key(cx.a(0))?, cx.d(1)).map_err(status)?;
+        let (fixed, b) = key_info(&i, || Err(INVALID_PARAMETER), cx.d(2))?;
+        fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
+    }),
+    ("NtQueryKey", |cx| {
+        let (k, r) = (key(cx.a(0))?, registry());
+        let i = r.key_info(k).map_err(status)?;
+        let (fixed, b) = key_info(&i, || r.key_path(k).map_err(status), cx.d(1))?;
+        fill(cx.a(2), cx.d(3), cx.a(4), fixed, &b)
+    }),
+    ("NtSetValueKey", |cx| {
+        let ((k, t), name, len) = (key_in(cx.a(0))?, ustr(cx.a(1)), cx.d(5) as usize);
+        note!("value {name}, {len} bytes");
+        let data = match len {
+            0 => vec![],
+            _ => unsafe { vm::bytes(cx.a(4), len) },
+        };
+        let mut r = registry();
+        if let Some(t) = t {
+            t.did(Undo::value(&r, k, &utf16(&name)));
+        }
+        r.set_value(k, &utf16(&name), cx.d(3), &data).map_err(status)?;
+        let _ = r.set_last_write(k, fs::nt_time(std::time::SystemTime::now()));
+        Ok(SUCCESS)
+    }),
+    ("NtDeleteValueKey", |cx| {
+        let ((k, t), name) = (key_in(cx.a(0))?, utf16(&ustr(cx.a(1))));
+        let mut r = registry();
+        let old = Undo::value(&r, k, &name);
+        r.delete_value(k, &name).map_err(status)?;
+        if let Some(t) = t {
+            t.did(old);
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtDeleteKey", |cx| {
+        let (k, t) = key_in(cx.a(0))?;
+        let mut r = registry();
+        let old = if t.is_some() { Some(Undo::deletion(&r, k).map_err(status)?) } else { None };
+        r.delete_key(k).map_err(status)?;
+        if let (Some(t), Some(u)) = (t, old) {
+            t.did(u);
+        }
+        Ok(SUCCESS)
+    }),
+    ("NtRenameKey", |cx| {
+        registry().rename_key(key(cx.a(0))?, &utf16(&ustr(cx.a(1)))).map_err(status)?;
+        Ok(SUCCESS)
+    }),
+    // The hives are mounted from the start.
+    ("NtInitializeRegistry", |_| Ok(SUCCESS)),
+    ("NtLoadKey", load),
+    ("NtLoadKey2", load),
+    ("NtLoadKeyEx", load_and_open),
+    // NtLoadKey3(key, file, flags, parameters, count, access, root, _): the trust class key, the
+    // event and the token for the file are in the parameters.
+    ("NtLoadKey3", load_and_open),
+    ("NtUnloadKey", unload),
+    ("NtUnloadKey2", unload),
+    ("NtUnloadKeyEx", unload),
+    ("NtFlushKey", |cx| key(cx.a(0)).map(|_| SUCCESS)),
+    ("NtSetInformationKey", |_| Ok(SUCCESS)),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_hive_is_empty() {
+        let mut r = Registry::new();
+        let hive = Hive::new(wk_registry::empty_hive(7)).unwrap();
+        let root = r.load_hive(&utf16(r"\REGISTRY\MACHINE\NEW"), Some(hive), None).unwrap();
+        let i = r.key_info(root).unwrap();
+        assert_eq!((i.subkeys, i.values, i.last_write), (0, 0, 7));
+    }
+
+    #[test]
+    fn changes_are_there_when_the_hive_is_mounted_again() {
+        let dir = std::env::temp_dir().join(format!("wkernel-hive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, at) = (dir.join("HIVE"), utf16(r"\REGISTRY\MACHINE\KEPT"));
+        let mut r = Registry::new();
+        let root = mount_at(&mut r, &at, &file).unwrap();
+        r.set_value(root, &utf16("n"), 4, &[7, 0, 0, 0]).unwrap();
+        keep(&r, root, &file);
+        let mut r = Registry::new();
+        let root = mount_at(&mut r, &at, &file).unwrap();
+        assert_eq!(r.value(root, &utf16("n")).unwrap().data[..], [7, 0, 0, 0]);
+        // What does not fit is left out.
+        std::fs::write(changes(&file), b"?").unwrap();
+        let mut r = Registry::new();
+        let root = mount_at(&mut r, &at, &file).unwrap();
+        assert!(r.value(root, &utf16("n")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

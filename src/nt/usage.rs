@@ -1,0 +1,155 @@
+//! Time and memory that processes and threads have used, as the host counts them.
+use super::Blob;
+use crate::{
+    kernel::{Process, Thread},
+    ob::tables,
+    vm::PAGE,
+};
+use std::sync::atomic::Ordering::*;
+
+/// Times are in units of 100 ns, sizes in bytes.
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+pub struct Usage {
+    pub kernel: u64,
+    pub user: u64,
+    pub faults: u32,
+    pub size: u64,
+    pub resident: u64,
+}
+
+/// From the line in `/proc/PID/stat`, whose times are in ticks.
+fn parse(line: &str, tick: u64) -> Option<Usage> {
+    // The name in parentheses may have anything in it.
+    let f: Vec<&str> = line.rsplit_once(')')?.1.split_whitespace().collect();
+    // The first one after the name is the third.
+    let n = |i: usize| f.get(i - 3)?.parse::<u64>().ok();
+    Some(Usage {
+        user: n(14)? * tick,
+        kernel: n(15)? * tick,
+        faults: (n(10)? + n(12)?) as u32,
+        size: n(23)?,
+        resident: n(24)? * PAGE,
+    })
+}
+
+fn read(path: &str) -> Usage {
+    let tick = 10_000_000 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    std::fs::read_to_string(path).ok().and_then(|s| parse(&s, tick)).unwrap_or_default()
+}
+
+pub fn of_process(p: &Process) -> Usage {
+    match p.host.load(Acquire) {
+        0 => {
+            let [_, kernel, user] = *p.used.lock();
+            Usage { kernel, user, ..Default::default() }
+        }
+        host => read(&format!("/proc/{host}/stat")),
+    }
+}
+pub fn of_thread(t: &Thread) -> Usage {
+    let host = tables().processes.get(&t.pid).map_or(0, |p| p.host.load(Acquire));
+    in_process(t, host)
+}
+fn in_process(t: &Thread, host: u32) -> Usage {
+    if t.exit.load(Acquire) != crate::kernel::RUNNING || host == 0 {
+        let [_, kernel, user] = *t.used.lock();
+        return Usage { kernel, user, ..Default::default() };
+    }
+    read(&format!("/proc/{host}/task/{}/stat", t.host.load(Acquire)))
+}
+
+/// Exit time, kernel and user time.
+pub fn at_end(u: &libc::rusage) -> [u64; 3] {
+    let time = |t: libc::timeval| t.tv_sec as u64 * 10_000_000 + t.tv_usec as u64 * 10;
+    [crate::fs::nt_time(std::time::SystemTime::now()), time(u.ru_stime), time(u.ru_utime)]
+}
+
+/// Processor time in nanoseconds, which here are the cycles that are counted.
+pub fn cycles(host: u32, thread: bool) -> u64 {
+    // The host makes the clock of a process or thread from its number and its kind.
+    const SCHEDULED: i32 = 2;
+    let clock = !(host as i32) << 3 | SCHEDULED | i32::from(thread) << 2;
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    if host == 0 || unsafe { libc::clock_gettime(clock, &mut t) } != 0 {
+        return 0;
+    }
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+/// VM_COUNTERS
+pub fn memory(p: &Process, extended: bool) -> Blob {
+    let u = of_process(p);
+    let b = Blob::default().q(u.size).q(u.size).d(u.faults).d(0).q(u.resident).q(u.resident).zero(32);
+    let b = b.q(u.resident).q(u.resident);
+    if extended { b.q(u.resident) } else { b }
+}
+
+/// SYSTEM_PROCESS_INFORMATION for every process, with its threads. Names are to be at `buf`.
+pub fn list(buf: u64, extended: bool) -> Blob {
+    let (processes, threads) = {
+        let mut t = tables();
+        let all: Vec<_> = t.processes.values().cloned().collect();
+        let all: Vec<_> = all.into_iter().map(|p| (t.count(p.pid), p)).collect();
+        (all, t.threads.values().cloned().collect::<Vec<_>>())
+    };
+    let up = crate::kernel::uptime() / 10_000;
+    // The idle process comes first and has no name.
+    let mut out = Blob::default().d(0x100).zero(0xFC);
+    for (handles, p) in processes {
+        let u = of_process(&p);
+        let host = p.host.load(Acquire);
+        let mut own: Vec<_> = threads.iter().filter(|t| t.pid == p.pid).collect();
+        own.sort_by_key(|t| t.tid);
+        let name = if p.pid == 4 { "System" } else { p.path.rsplit('\\').next().unwrap_or_default() };
+        let start = out.0.len();
+        let size = own.len() * if extended { 0x88 } else { 0x50 };
+        let n = name.encode_utf16().count() as u16 * 2;
+        let mut b = Blob::default().d(0).d(own.len() as u32).q(u.resident).d(0).d(own.len() as u32);
+        b = b.q(cycles(host, false)).q(p.started).q(u.user).q(u.kernel);
+        b = b.w(n).w(n + 2).d(0).q(buf + (start + 0x100 + size) as u64).d(8).d(0);
+        b = b.q(p.pid.into()).q(p.parent.into()).d(handles).d(p.session.load(Relaxed)).q(0);
+        b.0.extend(memory(&p, true).0);
+        b = b.zero(48);
+        for t in own {
+            let (u, level) = (in_process(t, host), (8 + t.priority.load(Relaxed)).max(1) as u32);
+            b = b.q(u.kernel).q(u.user).q(t.started).d(up as u32).d(0).q(t.entry);
+            // It waits for something in user mode.
+            b = b.q(t.pid.into()).q(t.tid.into()).d(level).d(level).d(0).d(5).d(6).d(0);
+            if extended {
+                b = b.q(0).q(0).q(t.entry).q(t.teb).zero(24);
+            }
+        }
+        b = b.wide(name).w(0);
+        b.0.resize(b.0.len().next_multiple_of(8), 0);
+        let next = b.0.len() as u32;
+        b.0[..4].copy_from_slice(&next.to_le_bytes());
+        out.0.extend(b.0);
+    }
+    // The last one has no next.
+    let mut last = 0;
+    loop {
+        let next = u32::from_le_bytes(out.0[last..last + 4].try_into().unwrap()) as usize;
+        if last + next >= out.0.len() {
+            break;
+        }
+        last += next;
+    }
+    out.0[last..last + 4].fill(0);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn host_line() {
+        let l = "12 (a) b) S 1 2 3 4 5 6 100 7 20 8 30 40 9 9 20 0 3 0 555 8192 2 18446744073709551615 1";
+        let u = parse(l, 100_000).unwrap();
+        assert_eq!(u, Usage { user: 3_000_000, kernel: 4_000_000, faults: 120, size: 8192, resident: 2 * PAGE });
+        assert_eq!(parse("1 (x", 1), None);
+    }
+    #[test]
+    fn clock_of_this_thread() {
+        assert!(cycles(crate::lock::host_tid(), true) > 0 && cycles(std::process::id(), false) > 0);
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "wkernel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+members = ["crates/*"]
+
+[dependencies]
+libc = "0.2"
+wk-registry = { path = "crates/wk-registry" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+debug = 1
