@@ -4,16 +4,25 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
-type Index = (SystemTime, HashMap<String, String>);
+
+/// Names in a directory without regard to case.
+struct Index {
+    /// When the directory had changed last, and whether it can have changed since with the same time.
+    stamp: SystemTime,
+    sure: bool,
+    names: HashMap<String, String>,
+}
+
+/// The host's clock for files moves on in steps of at most this.
+const TICK: Duration = Duration::from_millis(20);
 
 /// What is known of the host's directories.
 #[derive(Default)]
 pub struct Names {
-    /// Names without regard to case, from when the directory had that time of change.
     indexes: HashMap<PathBuf, Index>,
     /// Where directories are, by the path on the drive as it was given. They may have moved.
     places: HashMap<String, PathBuf>,
@@ -29,17 +38,21 @@ pub fn lookup(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
     if dir.join(name).symlink_metadata().is_ok() {
         return Ok(Some(name.into()));
     }
+    in_index(&mut crate::kernel::kernel().names.lock().indexes, dir, name)
+}
+
+fn in_index(all: &mut HashMap<PathBuf, Index>, dir: &Path, name: &str) -> std::io::Result<Option<String>> {
     let stamp = dir.metadata()?.modified()?;
-    let all = &mut crate::kernel::kernel().names.lock().indexes;
-    if all.get(dir).is_none_or(|(t, _)| *t != stamp) {
+    if all.get(dir).is_none_or(|i| i.stamp != stamp || !i.sure) {
+        let sure = SystemTime::now().duration_since(stamp).is_ok_and(|d| d > TICK);
         let names = dir
             .read_dir()?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .map(|n| (n.to_lowercase(), n))
             .collect();
-        all.insert(dir.into(), (stamp, names));
+        all.insert(dir.into(), Index { stamp, sure, names });
     }
-    Ok(all[dir].1.get(&name.to_lowercase()).cloned())
+    Ok(all[dir].names.get(&name.to_lowercase()).cloned())
 }
 
 /// The directory at the end of a path on the drive.
@@ -129,12 +142,27 @@ pub fn nt_time(t: SystemTime) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::by_letter;
+    use super::*;
+
+    #[test]
+    fn a_new_name_is_found_at_once() {
+        let dir = std::env::temp_dir().join(format!("wk-names-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut all = HashMap::new();
+        for i in 0..200 {
+            let (name, real) = (format!("a{i}"), format!("A{i}"));
+            assert_eq!(in_index(&mut all, &dir, &name).unwrap(), None);
+            std::fs::write(dir.join(&real), "").unwrap();
+            assert_eq!(in_index(&mut all, &dir, &name).unwrap(), Some(real));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn files_go_by_the_drive_letter() {
         let f = |s: &str| by_letter(s.into());
         assert_eq!(f(r"\systemroot\Prefetch"), r"\??\C:\Windows\Prefetch");
-        assert_eq!(f(&format!(r"{}\a", super::VOLUME)), r"\??\C:\a");
+        assert_eq!(f(&format!(r"{}\a", VOLUME)), r"\??\C:\a");
         assert_eq!(f(r"\SystemRootX\a"), r"\SystemRootX\a");
     }
 }
