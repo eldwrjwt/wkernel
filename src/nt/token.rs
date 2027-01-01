@@ -455,7 +455,12 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
         21 => b.d((t.marks & FILTERED != 0).into()),
         25 => groups(b, buf, &[(level, 0x60)]),
         27 => b.d(1),
-        28 => return Err(NOT_FOUND),
+        // TokenLogonSid: the group marked SE_GROUP_LOGON_ID, if the token has one.
+        28 => {
+            const LOGON_ID: u32 = 0xC000_0000;
+            let logon = s.groups.iter().find(|g| g.1 & LOGON_ID == LOGON_ID).cloned().ok_or(NOT_FOUND)?;
+            groups(b.d(1).d(0), buf, &[logon])
+        }
         // The app container: whether there is one, capabilities, SID, number.
         29 => b.d(t.package.is_some().into()),
         30 => {
@@ -807,5 +812,18 @@ mod tests {
         assert_eq!(two.restricted, [(b, 7)]);
         assert!(!two.user_enabled());
         assert_eq!(two.state.lock().privileges, [(23, 3)]);
+    }
+
+    #[test]
+    fn logon_sid_comes_from_the_logon_group() {
+        let t = Token::system();
+        assert_eq!(information(&t, 28, 0x1000), Err(NOT_FOUND));
+        let logon = sid(5, &[5, 0, 1234]);
+        t.state.lock().groups.push((logon.clone(), 0xC000_0007));
+        let b = information(&t, 28, 0x1000).unwrap();
+        let d = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let q = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        assert_eq!((d(0), q(8), d(16)), (1, 0x1018, 0xC000_0007));
+        assert_eq!(&b[24..], &logon[..]);
     }
 }
