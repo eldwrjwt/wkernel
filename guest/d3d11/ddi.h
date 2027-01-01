@@ -50,6 +50,20 @@ constexpr uint32_t NO_EXTRA_THREADS = 1, LEVEL_SHIFT = 1, LEVEL_MASK = 7;
 struct Device;
 // What the runtime does with the kernel for a driver: D3DDDI_DEVICECALLBACKS. Each function has the
 // runtime's device and one structure.
+struct NewAllocation { // D3DDDI_ALLOCATIONINFO2
+  uint32_t allocation; // out
+  const void *memory;
+  void *data; // for the driver of the kernel
+  uint32_t size, screen, flags;
+  uint64_t gpu_address, reserved[8];
+};
+struct Allocate {
+  void *data;
+  uint32_t size;
+  void *resource; // the runtime's
+  uint32_t kernel_resource, count;
+  NewAllocation *allocations;
+};
 struct Deallocate {
   void *resource; // the runtime's: with all its allocations
   uint32_t count;
@@ -110,9 +124,26 @@ struct SyncToken {
   uint32_t count;
   void *const *contexts;
 };
+// Work of the memory manager's, with a fence of its own.
+struct CreatePagingQueue {
+  uint32_t priority;
+  uint32_t queue, fence; // out
+  const volatile uint64_t *value;
+  uint32_t adapter;
+};
+struct DestroyPagingQueue {
+  uint32_t queue;
+};
+struct MakeResident { // PENDING: it is when the queue's fence has `value`
+  uint32_t queue, count;
+  const uint32_t *allocations, *priorities;
+  uint32_t flags;
+  uint64_t value, too_much; // out
+};
+constexpr Result PENDING = Result(0x8000000A);
 struct KernelCallbacks {
   template <class T> using Call = Result (*)(void *runtime, T *);
-  void *allocate;
+  Call<Allocate> allocate;
   Call<Deallocate> deallocate;
   void *unused2[13];
   Call<DestroyContext> destroy_context;
@@ -120,11 +151,14 @@ struct KernelCallbacks {
   Call<DestroyFence> destroy_fence;
   void *unused18[6];
   Call<CreateFence> create_fence;
-  void *unused25[6];
+  void *unused25[4];
+  Call<MakeResident> make_resident;
+  void *unused30;
   Call<WaitFromCpu> wait_from_cpu;
   Call<SignalFromCpu> signal_from_cpu;
   Call<ContextFences> wait_from_gpu, signal_from_gpu;
-  void *unused35[2];
+  Call<CreatePagingQueue> create_paging_queue;
+  Call<DestroyPagingQueue> destroy_paging_queue;
   Call<Lock2> lock2;
   Call<Unlock2> unlock2;
   void *unused39[5];
@@ -133,13 +167,29 @@ struct KernelCallbacks {
   Call<SyncToken> acquire_resource, release_resource;
 };
 static_assert(offsetof(KernelCallbacks, destroy_fence) == 17 * 8 && offsetof(KernelCallbacks, create_fence) == 24 * 8);
+static_assert(offsetof(KernelCallbacks, make_resident) == 29 * 8 && offsetof(MakeResident, value) == 32);
 static_assert(offsetof(KernelCallbacks, wait_from_cpu) == 31 * 8 && offsetof(KernelCallbacks, lock2) == 37 * 8);
 static_assert(offsetof(KernelCallbacks, create_context_virtual) == 44 * 8);
 static_assert(offsetof(KernelCallbacks, release_resource) == 54 * 8);
+static_assert(sizeof(NewAllocation) == 0x70 && offsetof(Allocate, allocations) == 32);
 static_assert(offsetof(CreateFence, fence) == 80 && offsetof(CreateContextVirtual, context) == 32);
 
 struct CoreCallbacks {
   void (*set_error)(void *core_layer, Result); // for functions that return nothing
+};
+struct PresentByKernel { // DXGIDDICB_PRESENT
+  uint32_t from, to; // allocations
+  void *dxgi, *context;
+  uint32_t others;
+  void *other_contexts[64];
+  uint32_t *other_from, *other_to;
+  uint32_t size;
+  void *data;
+  uint8_t for_composition;
+  int32_t new_interval[2];
+};
+struct DxgiCallbacks {
+  Result (*present)(void *runtime, PresentByKernel *);
 };
 struct CreateDevice {
   void *runtime;
@@ -147,7 +197,7 @@ struct CreateDevice {
   const KernelCallbacks *kernel;
   struct DeviceTable *table;
   Device *device; // memory of the size we asked for
-  const void *dxgi_callbacks;
+  const DxgiCallbacks *dxgi_callbacks;
   struct DxgiTable *dxgi_table;
   void *core_layer;
   const CoreCallbacks *core_callbacks;
@@ -173,6 +223,20 @@ struct RotateResources { // each has then what the next one had, and the last wh
   Resource *const *resources;
   uint32_t count;
 };
+struct PresentedSurface {
+  Resource *resource;
+  uint32_t index;
+};
+struct PresentResource {
+  Device *device;
+  const PresentedSurface *from;
+  uint32_t count;
+  Resource *to; // null: the kernel knows where to
+  uint32_t to_index;
+  void *dxgi;
+  uint32_t flags, interval;
+};
+constexpr uint32_t PRESENT_BLT = 1;
 struct DxgiTable {
   using Missing = Result(Device *const *);
   Missing *present, *get_gamma_caps, *set_display_mode, *set_resource_priority, *query_resource_residency;
@@ -181,7 +245,9 @@ struct DxgiTable {
   Result (*offer_resources)(OfferResources *);
   Result (*reclaim_resources)(ReclaimResources *);
   Missing *get_multiplane_overlay_caps, *get_multiplane_overlay_group_caps, *reserved1, *present_multiplane_overlay,
-      *reserved2, *present1, *check_present_duration_support;
+      *reserved2;
+  Result (*present1)(PresentResource *);
+  Missing *check_present_duration_support;
 };
 constexpr unsigned DXGI_ENTRIES = 18;
 static_assert(sizeof(DxgiTable) == DXGI_ENTRIES * sizeof(void *));
@@ -230,9 +296,10 @@ enum Dimension : uint32_t { BUFFER = 1, TEXTURE1D, TEXTURE2D, TEXTURE3D, TEXTURE
 // Binding and mapping of a resource, observed. Other bits for binding are those of Direct3D 11.
 constexpr uint32_t BIND_PRESENT = 0x80, BIND_UNORDERED_ACCESS = 0x100, MAP_WRITE = 1, MAP_READ = 2;
 // Observed: what a resource is for besides, with the numbers of D3D11_RESOURCE_MISC_FLAG. A cube has
-// a dimension of its own instead. The second is of swap chains only: what was presented may be lost.
-constexpr uint32_t MISC_GENERATE_MIPS = 1, MISC_DISCARD_ON_PRESENT = 8, MISC_INDIRECT = 0x10, MISC_RAW = 0x20,
-                   MISC_STRUCTURED = 0x40;
+// a dimension of its own instead. Of swap chains only: what was presented may be lost; rows of pixels
+// that two adapters can read.
+constexpr uint32_t MISC_GENERATE_MIPS = 1, MISC_SHARED = 2, MISC_DISCARD_ON_PRESENT = 8, MISC_INDIRECT = 0x10,
+                   MISC_RAW = 0x20, MISC_STRUCTURED = 0x40, MISC_TWO_ADAPTERS = 0x2000;
 
 struct MipInfo {
   uint32_t width, height, depth, physical_width, physical_height, physical_depth;

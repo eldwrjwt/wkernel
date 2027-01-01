@@ -265,10 +265,10 @@ fn functions() -> [(u64, *const ()); 50] {
         (48, yes),
         (50, yes),
         (51, open_allocation as *const ()),
-        // CloseAllocation, Render, Present
-        (52, yes),
+        (52, close_allocation as *const ()),
+        // Render
         (53, no),
-        (54, no),
+        (54, present as *const ()),
         (58, create_context as *const ()),
         // DestroyContext, RenderKm
         (59, yes),
@@ -464,6 +464,20 @@ impl Surface {
         let pitch = (width * pixel).next_multiple_of(128);
         Some(Self { width, height, pitch, size: pitch.checked_mul(height.next_multiple_of(4))?, format })
     }
+    /// What a program wrote may come here, so it is taken only if it is what we would have said.
+    fn told(at: u64, size: u32) -> Option<Self> {
+        let s: Self = (size as usize == size_of::<Self>()).then(|| unsafe { vm::read(at) })?;
+        (Self::new(s.width, s.height, s.format) == Some(s)).then_some(s)
+    }
+    /// The bits from which red, green and blue begin, and how many each has.
+    fn colours(&self) -> Option<([u32; 3], u32)> {
+        match self.format {
+            21 | 22 => Some(([16, 8, 0], 8)),
+            32 | 33 => Some(([0, 8, 16], 8)),
+            31 => Some(([0, 10, 20], 10)),
+            _ => None,
+        }
+    }
 }
 
 /// DXGKARG_CREATEALLOCATION
@@ -501,14 +515,12 @@ const VISIBLE_AND_CACHED: u32 = 1 | 1 << 2;
 /// D3DDDI_ALLOCATIONPRIORITY_NORMAL
 const NORMAL: u32 = 0x7800_0000;
 
-/// What a program wrote may come here, so it is taken only if it is what we would have said.
 extern "efiapi" fn create_allocation(_a: u64, p: u64) -> Status {
     let c: CreateAllocation = unsafe { vm::read(p) };
     let infos = (0..u64::from(c.count)).map(|i| c.allocations + i * size_of::<Allocation>() as u64);
     let surface = |i: u64| {
         let a: Allocation = unsafe { vm::read(i) };
-        let s: Surface = (a.private_size as usize == size_of::<Surface>()).then(|| unsafe { vm::read(a.private) })?;
-        (Surface::new(s.width, s.height, s.format) == Some(s)).then_some((a, s))
+        Some((a, Surface::told(a.private, a.private_size)?))
     };
     if !infos.clone().all(|i| surface(i).is_some()) {
         note!("an allocation that is no surface for two adapters");
@@ -577,6 +589,7 @@ struct GdiSurface {
 }
 extern "efiapi" fn standard_allocation(_a: u64, p: u64) -> Status {
     /// The kind, and that of the surface: of GDI, a texture for two adapters. Observed.
+    const STAGING: u32 = 3;
     const GDI: u32 = 4;
     const TWO_ADAPTERS: u32 = 7;
     let s: Standard = unsafe { vm::read(p) };
@@ -584,7 +597,7 @@ extern "efiapi" fn standard_allocation(_a: u64, p: u64) -> Status {
         note!("dxgkrnl wants standard memory of kind {kind:?} from the host's GPU");
         NOT_SUPPORTED
     };
-    if s.kind != GDI {
+    if s.kind != GDI && s.kind != STAGING {
         return about((s.kind, 0));
     }
     // First without a buffer, for the size.
@@ -595,25 +608,135 @@ extern "efiapi" fn standard_allocation(_a: u64, p: u64) -> Status {
         }
         return SUCCESS;
     }
-    let g: GdiSurface = unsafe { vm::read(s.data) };
-    let Some(surface) = Surface::new(g.width, g.height, g.format).filter(|_| g.kind == TWO_ADAPTERS) else {
-        return about((g.kind, g.format));
+    let (surface, pitch) = if s.kind == STAGING {
+        // D3DKMDT_STAGINGSURFACEDATA: width, height, and the pitch is the answer. It is A8R8G8B8.
+        let [width, height]: [u32; 2] = unsafe { vm::read(s.data) };
+        (Surface::new(width, height, 21), 8)
+    } else {
+        let g: GdiSurface = unsafe { vm::read(s.data) };
+        if g.kind != TWO_ADAPTERS {
+            return about((g.kind, g.format));
+        }
+        (Surface::new(g.width, g.height, g.format), offset_of!(GdiSurface, pitch) as u64)
     };
+    let Some(surface) = surface else { return about((s.kind, 0)) };
     if (s.private_size as usize) < size_of::<Surface>() {
         return BUFFER_TOO_SMALL;
     }
     unsafe {
         vm::write(s.private, surface);
-        vm::write(s.data + offset_of!(GdiSurface, pitch) as u64, surface.pitch);
+        vm::write(s.data + pitch, surface.pitch);
     }
     SUCCESS
 }
-/// DXGKARG_OPENALLOCATION: a number, and DXGK_OPENALLOCATIONINFO for each, where our handle goes.
+/// DXGKARG_OPENALLOCATION: a number, and DXGK_OPENALLOCATIONINFO for each. Our handle is what the
+/// surface is like, for `present`.
 extern "efiapi" fn open_allocation(_d: u64, p: u64) -> Status {
     let (count, list): (u32, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
-    for i in 0..u64::from(count) {
-        unsafe { vm::write(list + 0x20 * i + 0x18, HANDLE) };
+    let infos = (0..u64::from(count)).map(|i| list + 0x20 * i);
+    for (n, i) in infos.clone().enumerate() {
+        let s = Surface::told(unsafe { vm::read(i + 8) }, unsafe { vm::read(i + 0x10) });
+        let handle = if s.is_some() { ex::zeroed(size_of::<Surface>() as u64) } else { 0 };
+        let Some(s) = s.filter(|_| handle != 0) else {
+            infos.take(n).for_each(|i| ex::free(unsafe { vm::read(i + 0x18) }));
+            return if s.is_some() { NO_MEMORY } else { INVALID_PARAMETER };
+        };
+        unsafe {
+            vm::write(handle, s);
+            vm::write(i + 0x18, handle);
+        }
     }
+    SUCCESS
+}
+/// DXGKARG_CLOSEALLOCATION, like the one for destroying.
+extern "efiapi" fn close_allocation(_d: u64, p: u64) -> Status {
+    destroy_allocation(0, p)
+}
+
+/// DXGKARG_PRESENT
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Present {
+    /// Where commands go, and after the call where they end.
+    commands: u64,
+    size: u32,
+    private: u64,
+    private_size: u32,
+    /// For each allocation: our handle and where it is. The second is the source, the third the target.
+    allocations: u64,
+    patches: u64,
+    patches_size: u32,
+    pass: u32,
+    color: u32,
+    /// Left, top, right, bottom.
+    to: [i32; 4],
+    from: [i32; 4],
+    count: u32,
+    parts: u64,
+    interval: u32,
+    flags: u32,
+}
+impl Surface {
+    /// Copies a part, which is inside of both. `x` and `y` are where it is in this one.
+    fn copy_part(&self, from: &[u8], (x, y): (usize, usize), to: &Surface, out: &mut [u8], part: [usize; 4]) -> Option<()> {
+        let [left, top, right, bottom] = part;
+        let (source, target) = (self.colours()?, to.colours().filter(|c| c.1 == 8)?);
+        for row in 0..bottom - top {
+            let from = from.get((y + row) * self.pitch as usize + 4 * x..)?.get(..4 * (right - left))?;
+            let out = out.get_mut((top + row) * to.pitch as usize + 4 * left..)?.get_mut(..4 * (right - left))?;
+            if source == target {
+                out.copy_from_slice(from);
+                continue;
+            }
+            for (from, out) in from.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                let pixel = u32::from_le_bytes(from.try_into().ok()?);
+                let colour = |i: usize| (pixel >> (source.0[i] + source.1 - 8) & 0xFF) << target.0[i];
+                out.copy_from_slice(&(0xFF00_0000 | colour(0) | colour(1) | colour(2)).to_le_bytes());
+            }
+        }
+        Some(())
+    }
+}
+
+/// A picture that dxgkrnl shows in a window by itself: it has it copied to memory of its own, and
+/// goes on with the processor. So the copy is made here and now, and nothing is left for an engine
+/// but to say that it is done. Our driver in the process has waited for the GPU before it asks.
+extern "efiapi" fn present(_context: u64, p: u64) -> Status {
+    /// Blt alone, of the kinds and options.
+    const BLT: u32 = 1;
+    /// What the buffer of commands is given, as an empty one would not be sent.
+    const NOTHING: u32 = 8;
+    let c: Present = unsafe { vm::read(p) };
+    if c.flags != BLT || c.size < NOTHING {
+        note!("the host's GPU is to present with flags {:#x}", c.flags);
+        return NOT_SUPPORTED;
+    }
+    let [_, source, target]: [[u64; 4]; 3] = unsafe { vm::read(c.allocations) };
+    if source[0] == 0 || target[0] == 0 {
+        return INVALID_PARAMETER;
+    }
+    let bytes = |a: [u64; 4]| unsafe {
+        let s: Surface = vm::read(a[0]);
+        (s, std::slice::from_raw_parts_mut(a[1] as *mut u8, s.size as usize))
+    };
+    let ((from, source), (to, target)) = (bytes(source), bytes(target));
+    for i in 0..u64::from(c.count) {
+        let r: [i32; 4] = unsafe { vm::read(c.parts + 16 * i) };
+        // It is not made larger or smaller.
+        let moved = |n: usize| usize::try_from(i64::from(r[n]) - i64::from(c.to[n]) + i64::from(c.from[n])).ok();
+        let part = r.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+        let size = |r: [i32; 4]| (i64::from(r[2]) - i64::from(r[0]), i64::from(r[3]) - i64::from(r[1]));
+        let same_size = size(c.to) == size(c.from);
+        let (Some(x), Some(y), true) = (moved(0), moved(1), same_size) else { return NOT_SUPPORTED };
+        let fits = part[0] <= part[2] && part[1] <= part[3] && part[2] <= to.width as usize && part[3] <= to.height as usize;
+        if !fits || x + part[2] - part[0] > from.width as usize || y + part[3] - part[1] > from.height as usize {
+            return INVALID_PARAMETER;
+        }
+        if from.copy_part(source, (x, y), &to, target, part).is_none() {
+            return NOT_SUPPORTED;
+        }
+    }
+    unsafe { vm::write(p, c.commands + u64::from(NOTHING)) };
     SUCCESS
 }
 
@@ -640,7 +763,8 @@ extern "efiapi" fn create_context(_d: u64, p: u64) -> Status {
         // The driver sees to the memory it uses, whose addresses are the process's.
         let virtual_addresses = vm::read::<u32>(p + offset_of!(CreateContext, flags) as u64) & 4 != 0;
         let caps = if virtual_addresses { 2 | 4 } else { 0 };
-        vm::write(p + offset_of!(CreateContext, buffer) as u64, [0x1000u32, 0, 0, 16, 16, 0, caps]);
+        // Observed: with those, the buffer for commands has to be in a segment.
+        vm::write(p + offset_of!(CreateContext, buffer) as u64, [0x1000u32, u32::from(virtual_addresses), 0, 16, 16, 0, caps]);
     }
     SUCCESS
 }
@@ -802,6 +926,7 @@ mod tests {
         assert_eq!((offset_of!(Submit, fence), offset_of!(CreateContext, buffer)), (0x3C, 0x24));
         assert_eq!((size_of::<Bus>(), size_of::<About>()), (0x40, 0x28));
         assert_eq!((size_of::<Allocation>(), offset_of!(Allocation, handle), offset_of!(Allocation, priority)), (0x58, 0x38, 0x50));
+        assert_eq!((offset_of!(Present, to), offset_of!(Present, parts), offset_of!(Present, flags)), (0x3C, 0x60, 0x6C));
         assert_eq!((offset_of!(CreateAllocation, resource), offset_of!(Standard, resource_size)), (0x18, 0x28));
     }
 
@@ -828,6 +953,22 @@ mod tests {
             assert_eq!(create(&bad, size).0, INVALID_PARAMETER);
         }
         assert_eq!(create(&good, size - 4).0, INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn parts_of_pictures() {
+        let (from, to) = (Surface::new(4, 4, 31).unwrap(), Surface::new(4, 4, 21).unwrap());
+        let mut source = vec![0; from.size as usize];
+        let pixel = 0x3FFu32 | 0x200 << 10 | 0x004 << 20;
+        source[2 * 128 + 4..][..4].copy_from_slice(&pixel.to_le_bytes());
+        let mut target = vec![0x11; to.size as usize];
+        from.copy_part(&source, (1, 2), &to, &mut target, [3, 0, 4, 2]).unwrap();
+        // As blue, green, red.
+        assert_eq!((&target[8..16], &target[128 + 12..][..4]), (&[0x11, 0x11, 0x11, 0x11, 1, 0x80, 0xFF, 0xFF][..], &[0, 0, 0, 0xFF][..]));
+        assert_eq!(&target[2 * 128 + 12..][..4], &[0x11; 4]);
+        to.copy_part(&target, (3, 0), &to, &mut source, [0, 0, 1, 1]).unwrap();
+        assert_eq!(&source[..4], &[1, 0x80, 0xFF, 0xFF]);
+        assert!(Surface::new(4, 4, 113).unwrap().copy_part(&source, (0, 0), &to, &mut target, [0, 0, 1, 1]).is_none());
     }
 
     #[test]

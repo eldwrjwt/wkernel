@@ -10,11 +10,13 @@ Measured on Windows 11 in dwm's session, drawn by lavapipe, as the build machine
   switches it on, `CrossAdapterResource` **[D]**. There is no miniport without `wkgpu.dll`, so nothing
   changes where the driver is not installed.
 - **Flip model, with one copy per frame:** from the GPU to memory that both adapters read.
-- **Not seen moving on the screen yet.** dwm shows an early picture of a flipping window and then no newer one,
-  with WARP alone just as with this driver **[M]**. Where another window below changes, the newer picture does appear
-  **[M]**, so dwm has it and does not know that it changed. `window_test` shows this.
-- **Blt model is not written yet.** Nor are surfaces that a program itself shares.
-- **`Present` does not wait for the GPU.** The kernel lets dwm read a picture when Vulkan is done with it.
+- **Blt model, with two copies:** ours to the same kind of memory, and one that the other adapter makes into the
+  window.
+- **Seen moving on the screen:** `window_test`, with both models, before and after a change of size, beside the same
+  windows drawn by WARP **[M]**.
+- **Surfaces that a program itself shares** are not written yet.
+- **`Present` does not wait for the GPU.** The kernel lets dwm read a picture when Vulkan is done with it. The one
+  exception is the first frame after `ResizeBuffers` with the blt model, see 6.
 
 ## 1. What happens in a frame (flip)
 
@@ -62,6 +64,12 @@ The driver has two contexts of the kernel and two fences.
 - **The kernel refuses something:** the surface is released at once, and the error is reported.
 - **Closing a surface** waits for the GPU, as nobody may write to the memory afterwards.
 - **A wait that never ends,** because dwm dies while it shows a surface, was not tried.
+- **The program dies while the GPU copies:** its surfaces are freed, and dwm goes on. A program with six windows, two
+  of them ours and a frame every 3 ms, was killed 80 times at different moments: each time it ended, and the
+  next one drew **[M]**. With lavapipe this shows only the kernel's side, as the GPU is threads of
+  the process that dies. With a real GPU the host's driver keeps imported pages until its work is done **[A]**, so nothing
+  foreign is overwritten on the host. But those pages are the memory of our kernel's section: if it gives the same
+  pages to somebody else at once, a late copy could still write there **[A]**. Not tried, for want of a GPU.
 
 ## 4. Vsync, latency, size, full screen
 
@@ -89,14 +97,32 @@ The driver has two contexts of the kernel and two fences.
 "Hardware" without more is the adapter of the screen, so WARP. A program gets ours if it asks dxgi for high
 performance, or if the user has chosen that for it in Windows's graphics settings. **[M]**
 
-## 6. Blt, as seen in an experiment
+## 6. Blt
 
-Not written yet; all **[M]**.
+All **[M]**.
 
-- At the first `Present` dxgi has the driver make one shared surface itself. Each frame is copied there, and the
-  adapter of the screen copies it into the window's surface: two copies.
-- After `ResizeBuffers` dxgi takes another way: `Present1` without a destination.
+- At the first `Present` dxgi has the driver make one shared surface itself, of the same kind. Each frame is copied
+  there, in the order of 3, and the adapter of the screen copies it into the window's surface.
+- After each `ResizeBuffers` dxgi throws that surface away and has the **kernel** show one frame: `Present1` without a
+  destination. With the next frame it makes a surface again. I do not know why; a program that draws once
+  after a change of size shows nothing if that frame is refused.
+- For that frame the driver copies the picture into a surface of its own, waits for the GPU, and hands the surface to
+  the kernel. dxgkrnl has our miniport copy it into memory of dxgkrnl's, which the miniport does with the processor,
+  and puts it into the window. dxgkrnl reads the copy before `Present` returns, so that one frame waits for
+  the GPU in any case.
+- The miniport makes other orders of colours and 10 bits into the kernel's BGRA. It refuses 16 bit floats there, and that
+  frame is then not shown.
 
+1000x700, 7 series each, in turns, other work on the machine (load of 3 on 16 cores) **[M]**:
+
+| | Frames | Each | Longest | Over 35 ms |
+|---|---|---|---|---|
+| Driver, interval 1 | 4,200 | 15.6 ms | 31.5 ms | 0 |
+| WARP, interval 1 | 4,200 | 15.6 ms | 31.7 ms | 0 |
+| Driver, interval 0 | 14,000 | 1.2 ms | 4.6 ms | 0 |
+| WARP, interval 0 | 14,000 | 0.7 ms | 3.4 ms | 0 |
+
+An early experiment had one frame of 379 ms. It did not come again in these 18,200.
 ## 7. Later, without a copy
 
 Only two adapters make the copy necessary, and dxgi asks for it, not our code. All **[A]**:
@@ -110,7 +136,7 @@ Only two adapters make the copy necessary, and dxgi asks for it, not our code. A
 
 ## 8. Tests
 
-- `present_test`, on Linux: pictures, parts of pictures, order, refusals of the kernel, loss of the device, by
-  import and by fallback. The kernel and dwm are played by the test.
-- In Windows 11: Dear ImGui's `example_win32_directx11` with its swap effect set to `FLIP_DISCARD`. Apart from the
-  time it prints, no pixel of the early picture that dwm keeps differs by more than 2 of 255 from that of WARP. **[M]**
+- `present_test`, on Linux: pictures, parts of pictures, a picture that the kernel shows, order, refusals of the
+  kernel, loss of the device, by import and by fallback. The kernel and dwm are played by the test.
+- `window_test.exe`, in Windows: windows with the number of each frame, for three adapters and both models.
+  `window_test.py` reads the numbers from pictures of the screen and says whether they go on.

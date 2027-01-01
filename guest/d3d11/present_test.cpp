@@ -31,11 +31,13 @@ struct Kernel {
   std::mutex mutex;
   std::condition_variable change;
   uint64_t fences[8] = {};
-  uint32_t used = 0, locked = 0;
+  uint32_t used = 0, locked = 0, allocated = 0, next = 0;
   std::deque<Work> contexts[4];
   uint32_t contexts_used = 0;
   bool given[256] = {}, refuses_waits = false; // tokens, by their numbers
   void *memory[8] = {};
+  bool resident = false;
+  uint32_t shown = 0; // the last picture that the kernel was to show
 
   void run() {
     for (bool more = true; more;) {
@@ -73,6 +75,9 @@ struct Kernel {
 static Kernel &kernel(void *k) { return *static_cast<Kernel *>(k); }
 static uint32_t number(void *token) { return uint32_t(reinterpret_cast<uintptr_t>(token)); }
 
+constexpr uint32_t W = 301, H = 97, PITCH = 1280, BUFFERS = 3, BYTES = PITCH * 100;
+struct Told { uint32_t width, height, pitch, size, format; };
+
 static ddi::KernelCallbacks kernel_callbacks() {
   using namespace ddi;
   KernelCallbacks c = {};
@@ -103,7 +108,28 @@ static ddi::KernelCallbacks kernel_callbacks() {
   };
   c.lock2 = [](void *k, Lock2 *l) { return l->data = kernel(k).memory[l->allocation], kernel(k).locked++, OK; };
   c.unlock2 = [](void *k, Unlock2 *) { return kernel(k).locked--, OK; };
-  c.deallocate = [](void *, Deallocate *) { return OK; };
+  c.allocate = [](void *k, Allocate *a) {
+    Told t;
+    EXPECT(a->count == 1 && a->allocations->size == sizeof t);
+    memcpy(&t, a->allocations->data, sizeof t);
+    EXPECT(t.width == W && t.height == H && t.pitch == PITCH && t.size == BYTES && t.format == 21);
+    return a->allocations->allocation = kernel(k).next, kernel(k).allocated++, OK;
+  };
+  c.deallocate = [](void *k, Deallocate *d) {
+    EXPECT(!d->resource == (d->count == 1)); // what belongs to nothing is named
+    return kernel(k).allocated--, OK;
+  };
+  c.create_paging_queue = [](void *k, CreatePagingQueue *q) {
+    q->queue = 1, q->fence = ++kernel(k).used, q->value = &kernel(k).fences[q->fence];
+    return OK;
+  };
+  c.destroy_paging_queue = [](void *k, DestroyPagingQueue *) { return kernel(k).used--, OK; };
+  c.make_resident = [](void *k, MakeResident *m) {
+    EXPECT(m->queue == 1 && m->count == 1);
+    std::lock_guard lock(kernel(k).mutex);
+    kernel(k).resident = true, m->value = 1, kernel(k).fences[3] = 1, kernel(k).run();
+    return PENDING;
+  };
   return c;
 }
 
@@ -112,11 +138,14 @@ static ddi::KernelCallbacks kernel_callbacks() {
 static ddi::Result last_error;
 static void set_error(void *, ddi::Result r) { last_error = r; }
 
-constexpr uint32_t W = 301, H = 97, PITCH = 1280, BUFFERS = 3, BYTES = PITCH * 100;
-
 struct Program {
   Kernel k;
   ddi::KernelCallbacks calls = kernel_callbacks();
+  ddi::DxgiCallbacks dxgi_calls = {[](void *runtime, ddi::PresentByKernel *p) {
+    Kernel &k = kernel(runtime);
+    EXPECT(k.resident && !p->to && p->context && p->dxgi == &k);
+    return k.shown = *static_cast<uint32_t *>(k.memory[p->from]), ddi::OK;
+  }};
   ddi::CoreCallbacks core = {set_error};
   ddi::AdapterTable adapter = {};
   ddi::DeviceTable t;
@@ -128,14 +157,14 @@ struct Program {
 
   template <class T> T *handle(size_t n) { return static_cast<T *>(memset(malloc(n), 0xCC, n)); }
 
-  Program() {
+  explicit Program(bool opened = true) {
     last_error = 0;
     ddi::OpenAdapter o = {};
     o.table = &adapter;
     DO(open_adapter(&o));
     ddi::CalcPrivateDeviceSize size = {};
     d = handle<ddi::Device>(adapter.calc_private_device_size(o.adapter, &size));
-    ddi::CreateDevice c = {&k, 0, 0, &calls, &t, d, nullptr, &dxgi, nullptr, &core, ddi::LEVEL_11_0 << ddi::LEVEL_SHIFT, nullptr};
+    ddi::CreateDevice c = {&k, 0, 0, &calls, &t, d, &dxgi_calls, &dxgi, nullptr, &core, ddi::LEVEL_11_0 << ddi::LEVEL_SHIFT, nullptr};
     DO(adapter.create_device(o.adapter, &c));
     for (uint32_t i = 0; i < BUFFERS; i++) {
       ddi::MipInfo m = {W, H, 1, W, H, 1};
@@ -144,7 +173,13 @@ struct Program {
       back[i] = handle<ddi::Resource>(t.calc_private_resource_size(d, &b));
       t.create_resource(d, &b, back[i], nullptr);
       k.memory[i] = memset(aligned_alloc(4096, (BYTES + 4095) & ~4095u), 0x11, BYTES);
-      shared[i] = open(i, {W, H, PITCH, BYTES, 21});
+      if (opened) {
+        k.allocated++, shared[i] = open(i, {W, H, PITCH, BYTES, 21});
+      } else { // as for the blt model
+        k.next = i, b.misc = ddi::MISC_SHARED | ddi::MISC_TWO_ADAPTERS;
+        shared[i] = handle<ddi::Resource>(t.calc_private_resource_size(d, &b));
+        t.create_resource(d, &b, shared[i], this);
+      }
       EXPECT(last_error == 0);
     }
     ddi::CreateRenderTargetView v = {back[0], DXGI_FORMAT_B8G8R8A8_UNORM, ddi::TEXTURE2D, {{0, 0, 1}}};
@@ -156,14 +191,13 @@ struct Program {
     for (uint32_t i = 0; i < BUFFERS; i++) t.destroy_resource(d, back[i]), close(shared[i]), free(back[i]), free(k.memory[i]);
     t.destroy_device(d);
     free(d), free(view);
-    EXPECT(!k.locked && !k.used && !k.contexts_used);
+    EXPECT(!k.locked && !k.allocated && !k.used && !k.contexts_used);
   }
-  struct Told { uint32_t width, height, pitch, size, format; };
   ddi::Resource *open(uint32_t allocation, Told told) {
     ddi::OpenedAllocation a = {allocation, &told, sizeof told};
     ddi::OpenResource o = {1, &a, 0, nullptr, 0};
     auto *r = handle<ddi::Resource>(t.calc_private_opened_resource_size(d, &o));
-    t.open_resource(d, &o, r, nullptr);
+    t.open_resource(d, &o, r, this);
     return r;
   }
   void close(ddi::Resource *r) { t.destroy_resource(d, r), free(r); }
@@ -190,8 +224,8 @@ struct Program {
 };
 constexpr uint32_t FREE = 200, LATER = 201; // tokens of the other side
 
-static void test_frames() {
-  Program p;
+static void test_frames(bool opened) {
+  Program p(opened);
   p.k.give(FREE);
   for (uint32_t f = 0; f < 50; f++) {
     p.draw(f);
@@ -212,6 +246,19 @@ static void test_frames() {
   EXPECT(last_error == ddi::INVALID);
 }
 
+static void test_kernel_shows() {
+  Program p(false);
+  p.k.next = 4, p.k.memory[4] = memset(aligned_alloc(4096, (BYTES + 4095) & ~4095u), 0x11, BYTES);
+  for (uint32_t f = 1; f < 4; f++) {
+    p.draw(f), p.k.resident = false;
+    ddi::PresentedSurface from = {p.back[0], 0};
+    ddi::PresentResource r = {p.d, &from, 1, nullptr, 0, &p.k, ddi::PRESENT_BLT, 0};
+    DO(p.dxgi.present1(&r));
+    EXPECT(p.k.shown == p.color(f) && p.k.allocated == BUFFERS);
+  }
+  free(p.k.memory[4]);
+}
+
 static void test_order() {
   Program p;
   p.draw(1);
@@ -229,7 +276,7 @@ static void test_order() {
 
 static void test_what_is_told() {
   Program p;
-  for (Program::Told t : {Program::Told{PITCH / 8 + 1, H, PITCH, BYTES, 113}, {W, 101, PITCH, BYTES, 21}, {W, H, 0, BYTES, 21}, {0, H, PITCH, BYTES, 21}}) {
+  for (Told t : {Told{PITCH / 8 + 1, H, PITCH, BYTES, 113}, {W, 101, PITCH, BYTES, 21}, {W, H, 0, BYTES, 21}, {0, H, PITCH, BYTES, 21}}) {
     last_error = 0;
     ddi::Resource *r = p.open(0, t);
     EXPECT(last_error == ddi::INVALID);
@@ -253,7 +300,7 @@ static void test_loss() {
 int main() {
   for (bool by_processor : {false, true}) {
     surfaces_by_processor = by_processor;
-    test_frames(), test_order();
+    test_frames(true), test_frames(false), test_kernel_shows(), test_order();
     printf("%s: ok\n", copied_by_processor ? "copied by the processor" : "copied by Vulkan");
     EXPECT(copied_by_processor == by_processor);
   }

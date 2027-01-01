@@ -13,7 +13,7 @@ using namespace ddi;
 
 // What is in the memory of the runtime's handles. One object of DXVK's each, so a call costs one load
 // more than calling DXVK.
-// Of a resource that others have made there is only a surface: it can be copied to.
+// Of a resource that others read or have made there is only a surface: it can be copied to.
 struct ddi::Resource {
   ID3D11Resource *p;
   Shared *shared;
@@ -46,6 +46,7 @@ struct ddi::Device {
   const KernelCallbacks *kernel;
   void *runtime;
   Sharing *sharing; // null until something is shared
+  const DxgiCallbacks *dxgi;
 };
 // There is nothing to keep for an adapter: the host has one GPU.
 struct ddi::Adapter {};
@@ -398,8 +399,12 @@ HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource *
   }
 }
 
-void create_resource(Device *d, const CreateResource *c, Resource *r, void *) {
+void create_resource(Device *d, const CreateResource *c, Resource *r, void *runtime) {
   *r = {};
+  if (c->misc & MISC_TWO_ADAPTERS) {
+    Result e = start_sharing(d);
+    return check(d, "surface", e < 0 ? e : d->sharing->create(c, runtime, &r->shared));
+  }
   check(d, "resource", make_resource(d->device, c, &r->p));
 }
 void open_resource(Device *d, const OpenResource *o, Resource *r, void *runtime) {
@@ -560,12 +565,37 @@ Result reclaim_resources(ReclaimResources *r) {
   if (r->discarded) memset(r->discarded, 0, r->count * sizeof *r->discarded);
   return OK;
 }
+// Observed: after ResizeBuffers dxgi has the kernel show one frame in this way, and then goes back to copying
+// into a surface for two adapters, which it makes anew.
+Result present1(PresentResource *p) {
+  Device *d = p->device;
+  ID3D11Texture2D *from = nullptr;
+  if (p->to || p->count != 1 || p->flags != PRESENT_BLT || !p->from->resource->p ||
+      p->from->resource->p->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&from)) < 0) {
+    return log("present: %u surfaces, flags %x", p->count, p->flags), NOT_IMPLEMENTED;
+  }
+  D3D11_TEXTURE2D_DESC t;
+  from->GetDesc(&t);
+  from->Release();
+  MipInfo size = {};
+  size.width = t.Width, size.height = t.Height;
+  CreateResource c = {};
+  c.mips = &size, c.format = t.Format, c.dimension = TEXTURE2D, c.mip_levels = c.array_size = c.samples = 1;
+  Result r = start_sharing(d);
+  if (r < 0) return say("present", r);
+  return say("present", guarded([&] {
+    return d->sharing->present(&c, d->dxgi, p->dxgi, [&](Shared *s) {
+      return host.surfaces->copy(d->sharing->surfaces, s->surface, 0, 0, p->from->resource->p, p->from->index, nullptr) ? OK : INVALID;
+    }, [d] { end_frame(d); });
+  }));
+}
 template <unsigned... N> void fill(DxgiTable *t, std::integer_sequence<unsigned, N...>) {
   static DxgiTable::Missing *const all[] = {missing_dxgi<N>...};
   memcpy(t, all, sizeof *t);
   t->offer_resources = offer_resources;
   t->reclaim_resources = reclaim_resources;
   t->rotate_resource_identities = rotate_resource_identities;
+  t->present1 = present1;
 }
 template <unsigned... N> void fill(DeviceTable *t, std::integer_sequence<unsigned, N...>) {
   static Missing *const all[] = {missing<N>...};
@@ -668,7 +698,7 @@ Result create_device(Adapter *, CreateDevice *c) {
   if (c->flags & NO_EXTRA_THREADS) return log("a device without threads is not possible"), NOT_IMPLEMENTED;
   uint32_t level = c->flags >> LEVEL_SHIFT & LEVEL_MASK;
   if (level > LEVEL_11_0) return INVALID;
-  Device d = {nullptr, nullptr, c->core_callbacks, c->core_layer, 0, {}, c->kernel, c->runtime, nullptr};
+  Device d = {nullptr, nullptr, c->core_callbacks, c->core_layer, 0, {}, c->kernel, c->runtime, nullptr, c->dxgi_callbacks};
   ID3D11Device *first;
   if (Result r = host.create(LEVELS[level], &first); r < 0) return r;
   HRESULT r = first->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void **>(&d.device));

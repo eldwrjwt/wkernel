@@ -86,7 +86,7 @@ of the host's GPU, and programs that ask for "hardware" draw with it:
     guest_test.exe C:\test\dxvk\d3d11.dll
 
 The second draws several scenes both ways and compares them; `bench` behind it measures. The driver
-presents to windows with the flip model only ([present.md](present.md)), and lacks compute, geometry
+presents to windows ([present.md](present.md)), and lacks shared surfaces, compute, geometry
 and tessellation shaders and queries. Those that draw for the desktop it refuses, so that they take
 Windows's own renderer: do not install it for daily use.
 `WKGPU_LOG` in the environment names a file, or a directory with `\` at its end, for what the driver
