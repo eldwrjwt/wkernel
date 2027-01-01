@@ -6,7 +6,7 @@
 use crate::{
     arch,
     guard::guarded,
-    lock::{Bell, Doorbell, Guard, Mutex, forget_tid},
+    lock::{Bell, Doorbell, Guard, Mutex, Shared, forget_tid},
     ob::{ObjId, Object, Tables, tables},
     pe::Pe,
     status::*,
@@ -32,7 +32,7 @@ type Call = Box<dyn FnOnce() + Send>;
 
 pub struct Kernel {
     pub ob: Mutex<Tables>,
-    pub registry: Mutex<Option<wk_registry::Registry>>,
+    pub registry: Shared<Option<wk_registry::Registry>>,
     pub app_hives: Mutex<Vec<crate::nt::apphive::AppHive>>,
     /// Set when one of them may have no user any more.
     pub app_hive_left: Arc<AtomicBool>,
@@ -839,7 +839,7 @@ fn end_when_asked() {
 pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::Infallible> {
     let k = Kernel {
         ob: Mutex::default(),
-        registry: Mutex::default(),
+        registry: Shared::new(None),
         app_hives: Mutex::default(),
         app_hive_left: Arc::default(),
         key_watches: Mutex::default(),

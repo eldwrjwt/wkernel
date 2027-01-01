@@ -600,6 +600,21 @@ impl Registry {
         }
     }
 
+    /// As `open_key` but without reading anything new from a hive: `None` if
+    /// that is needed.
+    pub fn find_key(
+        &self,
+        base: Option<KeyId>,
+        path: &[u16],
+        open_link: bool,
+    ) -> Result<Option<KeyId>> {
+        match self.look(base, path, open_link)? {
+            Walk::Found(i) => Ok(Some(KeyId(i))),
+            Walk::Load { .. } => Ok(None),
+            Walk::Missing { .. } => Err(Error::NotFound),
+        }
+    }
+
     /// Opens or creates the last component of `path`; earlier components must
     /// exist.
     pub fn create_key(

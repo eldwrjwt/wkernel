@@ -2,7 +2,7 @@
 use super::{ex, exports};
 use crate::{
     arch,
-    nt::registry::registry,
+    nt::registry::{look, registry},
     ob::{self, Object},
     status::*,
     vm,
@@ -181,13 +181,13 @@ fn query(place: u32, path: u64, mut table: u64, context: u64) -> Result<()> {
         }
         if q.name == 0 || q.flags & SUBKEY != 0 {
             for i in 0.. {
-                let v = registry().enum_value(now, i).map(|v| (v.name.clone(), v.ty, v.data.to_vec()));
+                let v = look().enum_value(now, i).map(|v| (v.name.clone(), v.ty, v.data.to_vec()));
                 let Ok((n, ty, data)) = v else { break };
                 failed(answer(&q, &n, ty, &data, context))?;
             }
             continue;
         }
-        let v = registry().value(now, &name).map(|v| (v.ty, v.data.to_vec()));
+        let v = look().value(now, &name).map(|v| (v.ty, v.data.to_vec()));
         match v {
             Ok((ty, data)) => {
                 failed(answer(&q, &name, ty, &data, context))?;

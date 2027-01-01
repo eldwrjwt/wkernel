@@ -10,7 +10,7 @@ use super::{
 use crate::{
     fs,
     kernel::kernel,
-    lock::Guard,
+    lock::{Reading, Writing},
     ob::{self, Object},
     status::*,
     vm,
@@ -31,9 +31,9 @@ const HIVES: [(&str, &str); 6] = [
     (r"\REGISTRY\MACHINE\HARDWARE", ""),
 ];
 
-/// The registry while it is locked, and its generation when that began. When it is released,
+/// The registry while it may be changed, and its generation when that began. When it is released,
 /// whoever watches what has changed is told. The object tables must not be held then.
-pub struct Open(Option<Guard<'static, Option<Registry>>>, u64);
+pub struct Open(Option<Writing<'static, Option<Registry>>>, u64);
 impl Deref for Open {
     type Target = Registry;
     fn deref(&self) -> &Registry {
@@ -56,9 +56,34 @@ impl Drop for Open {
 }
 #[track_caller]
 pub fn registry() -> Open {
-    let mut g = kernel().registry.lock();
+    let mut g = kernel().registry.write();
     let n = g.get_or_insert_with(mount).generation();
     Open(Some(g), n)
+}
+
+/// The registry for somebody who only looks, as others may do meanwhile.
+pub struct Look(Reading<'static, Option<Registry>>);
+impl Deref for Look {
+    type Target = Registry;
+    fn deref(&self) -> &Registry {
+        self.0.as_ref().unwrap()
+    }
+}
+#[track_caller]
+pub fn look() -> Look {
+    let r = kernel().registry.read();
+    if r.is_some() {
+        return Look(r);
+    }
+    drop(r);
+    drop(registry());
+    Look(kernel().registry.read())
+}
+/// Opens a key. Most have been read from their hive before.
+#[track_caller]
+fn find(base: Option<KeyId>, name: &[u16], link: bool) -> Result<KeyId> {
+    let found = look().find_key(base, name, link).map_err(status)?;
+    found.map_or_else(|| registry().open_key(base, name, link).map_err(status), Ok)
 }
 
 /// A program to start on the terminal once the system is up.
@@ -372,7 +397,7 @@ fn target_of(a: &Attributes) -> Result<(Option<KeyId>, Vec<u16>)> {
 fn open(cx: &mut Cx, options: u32, t: Option<Arc<Transaction>>) -> Result<Status> {
     let a = Attributes::read(cx.a(2));
     let (base, name) = target_of(&a)?;
-    let k = registry().open_key(base, &name, options & 8 != 0).map_err(status)?;
+    let k = find(base, &name, options & 8 != 0)?;
     cx.put(0, ob::create_as(object(k, t, a.root)?, None, cx.d(1), a.handle())?.0);
     Ok(SUCCESS)
 }
@@ -516,7 +541,7 @@ fn save(cx: &mut Cx, format: u32) -> Result<Status> {
     let Object::File(f) = ob::get(cx.a(1))? else { return Err(OBJECT_TYPE_MISMATCH) };
     let k = key(cx.a(0), rights::NONE)?;
     let now = fs::nt_time(std::time::SystemTime::now());
-    let hive = registry().save_hive(k, format != 1, now).map_err(status)?;
+    let hive = look().save_hive(k, format != 1, now).map_err(status)?;
     note!("{} bytes to {}", hive.len(), f.path);
     let to = f.fd.try_clone().map(std::fs::File::from);
     let wrote = to.and_then(|to| to.set_len(0).and_then(|_| to.write_all_at(&hive, 0)));
@@ -546,7 +571,7 @@ fn load_and_open(cx: &mut Cx) -> Result<Status> {
     // The caller may want the root of the hive opened as well.
     if cx.a(6) != 0 {
         let (base, name) = target(cx.a(0))?;
-        let k = registry().open_key(base, &name, false).map_err(status)?;
+        let k = find(base, &name, false)?;
         cx.put(6, ob::create(Object::Key(k.0), None, cx.d(5)).0);
     }
     Ok(SUCCESS)
@@ -578,30 +603,23 @@ fn full(r: &Registry, base: Option<KeyId>, name: Vec<u16>) -> Result<Vec<u16>> {
 
 /// The full name of a key, by its number in an object.
 pub fn path(k: u32) -> Result<String> {
-    Ok(String::from_utf16_lossy(&registry().key_path(KeyId(k)).map_err(status)?))
+    Ok(String::from_utf16_lossy(&look().key_path(KeyId(k)).map_err(status)?))
 }
 
-/// A number that is configured in the registry.
-pub fn number(key: &str, name: &str) -> Option<u32> {
-    let mut r = registry();
-    let k = r.open_key(None, &utf16(key), false).ok()?;
-    let v = r.value(k, &utf16(name)).ok()?;
-    Some(u32::from_le_bytes(v.data.get(..4)?.try_into().ok()?))
-}
-
+/// The data of a value that is configured in the registry.
 pub fn bytes(key: &str, name: &str) -> Option<Vec<u8>> {
-    let mut r = registry();
-    let k = r.open_key(None, &utf16(key), false).ok()?;
-    let v = r.value(k, &utf16(name)).ok()?;
-    Some(v.data.to_vec())
+    let k = find(None, &utf16(key), false).ok()?;
+    Some(look().value(k, &utf16(name)).ok()?.data.to_vec())
+}
+
+/// The same for a number.
+pub fn number(key: &str, name: &str) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes(key, name)?.get(..4)?.try_into().ok()?))
 }
 
 /// The same for text.
 pub fn text(key: &str, name: &str) -> Option<String> {
-    let mut r = registry();
-    let k = r.open_key(None, &utf16(key), false).ok()?;
-    let v = r.value(k, &utf16(name)).ok()?;
-    Some(units_of(&v.data))
+    bytes(key, name).map(|b| units_of(&b))
 }
 
 /// The last part of a key's name as the registry spells it.
@@ -627,7 +645,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtQueryMultipleValueKey", |cx| {
         let (k, entries, buf, len) = (key(cx.a(0), right::QUERY_VALUE)?, cx.a(1), cx.a(3), cx.a(4));
         let room = unsafe { crate::vm::read::<u32>(len) };
-        let r = registry();
+        let r = look();
         let mut at = 0u32;
         for i in 0..cx.d(2) {
             let e = entries + 0x18 * u64::from(i);
@@ -650,19 +668,19 @@ pub const TABLE: &[(&str, Handler)] = &[
         note!("value {name}");
         let name = utf16(&name);
         // The guest's memory is written to once the registry is free.
-        let (fixed, b) = value_info(&registry().value(k, &name).map_err(status)?, cx.d(2))?;
+        let (fixed, b) = value_info(&look().value(k, &name).map_err(status)?, cx.d(2))?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
     }),
     ("NtEnumerateValueKey", |cx| {
         let k = key(cx.a(0), right::QUERY_VALUE)?;
-        let (fixed, b) = value_info(&registry().enum_value(k, cx.d(1)).map_err(status)?, cx.d(2))?;
+        let (fixed, b) = value_info(&look().enum_value(k, cx.d(1)).map_err(status)?, cx.d(2))?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
     }),
     ("NtEnumerateKey", |cx| {
         let (k, class) = (key(cx.a(0), right::ENUMERATE)?, cx.d(2));
         let i = match class {
-            0 | 1 => registry().enum_subkey(k, cx.d(1)).map(KeyInfo::from),
-            _ => registry().enum_subkey_info(k, cx.d(1)),
+            0 | 1 => look().enum_subkey(k, cx.d(1)).map(KeyInfo::from),
+            _ => look().enum_subkey_info(k, cx.d(1)),
         };
         let (fixed, b) = key_info(&i.map_err(status)?, || Err(INVALID_PARAMETER), class)?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
@@ -672,7 +690,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let need = if matches!(cx.d(1), 3 | 7) { rights::NONE } else { right::QUERY_VALUE };
         let (k, class) = (key(cx.a(0), need)?, cx.d(1));
         let (fixed, b) = {
-            let r = registry();
+            let r = look();
             match class {
                 // Of a hundred queries ninety are for the tags of a handle.
                 6.. => r.check(k).map_err(status).and_then(|_| key_constant(class))?,

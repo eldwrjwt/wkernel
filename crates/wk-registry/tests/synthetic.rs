@@ -603,6 +603,16 @@ fn paths_go_on_behind_links() {
 }
 
 #[test]
+fn a_key_is_found_once_it_was_read() {
+    let (mut r, sys) = mounted();
+    let name = utf16(r"ControlSet001\Control");
+    assert_eq!(r.find_key(Some(sys), &name, false), Ok(None));
+    let k = r.open_key(Some(sys), &name, false).unwrap();
+    assert_eq!(r.find_key(Some(sys), &name, false), Ok(Some(k)));
+    assert_eq!(r.find_key(Some(sys), &utf16("None"), false), Err(Error::NotFound));
+}
+
+#[test]
 fn a_summary_has_all_but_the_largest_lengths() {
     let (mut r, sys) = mounted();
     for k in [sys, open(&mut r, sys, "Setup").unwrap(), open(&mut r, sys, r"ControlSet001\Control").unwrap()] {
