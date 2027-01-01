@@ -458,8 +458,8 @@ fn finish(code: u32, all: bool) -> ! {
             break;
         }
         // Nobody else is there to deal with a failure of ours.
-        if let Err(s) = crate::guard::guarded(|| end_step(step, last, code)) {
-            say!("wkernel: step {step} of the end of thread {:x} fails: {s:#x}", kernel::tid());
+        if let Err((s, at)) = crate::guard::watched(|| end_step(step, last, code)) {
+            say!("wkernel: step {step} of the end of thread {:x} fails: {s:#x}, {at}", kernel::tid());
         }
     }
     if END.get().1 {

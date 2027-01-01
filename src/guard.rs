@@ -10,6 +10,7 @@
 use crate::{arch, km::image, status::*};
 use std::{
     any::Any,
+    cell::RefCell,
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::OnceLock,
@@ -17,6 +18,18 @@ use std::{
 
 /// What the unwinding carries to `guarded`.
 struct Refused(Status);
+
+thread_local! {
+    /// Within `watched`, where an access has failed last.
+    static FAILED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+/// `guarded`, for what must not fail whatever the guest does: if it does, the second is where.
+pub fn watched<R>(f: impl FnOnce() -> R) -> std::result::Result<R, (Status, String)> {
+    FAILED.set(Some(String::new()));
+    let r = guarded(f);
+    let at = FAILED.take().unwrap_or_default();
+    r.map_err(|s| (s, at))
+}
 
 /// Does `f`; if it accesses what is not there, the status for that.
 #[inline]
@@ -113,6 +126,11 @@ fn raise(r: Raise) -> ! {
 pub extern "C-unwind" fn refused(status: u32, kind: u64, at: u64) -> ! {
     let to = nearest();
     note!("no access to {at:#x}: {status:#x} for {to:?}");
+    FAILED.with_borrow_mut(|f| {
+        if let Some(f) = f {
+            *f = format!("no access of kind {kind} to {at:#x}\n{}", std::backtrace::Backtrace::force_capture());
+        }
+    });
     match to {
         Boundary::Guarded => resume_unwind(Box::new(Refused(status))),
         Boundary::Driver => raise(Raise { status, info: [kind, at] }),
@@ -220,6 +238,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tells_where_it_failed() {
+        let p = nowhere();
+        assert_eq!(watched(|| guarded(|| unsafe { vm::read::<u32>(p) }).is_err()), Ok(true));
+        let (status, at) = watched(|| unsafe { vm::read::<u32>(p) }).unwrap_err();
+        assert!(status == ACCESS_VIOLATION && at.starts_with(&format!("no access of kind 0 to {p:#x}\n")));
+        assert!(at.contains("tells_where_it_failed"));
+        assert!(FAILED.take().is_none());
+    }
     #[test]
     fn nests_and_reports_panics() {
         let p = nowhere();
