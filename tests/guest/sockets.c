@@ -198,6 +198,10 @@ API long NtSetInformationThread(H, int, void *, U32);
 API long NtCreateFile(H *, U32, ATTRIBUTES *, U64 *, void *, U32, U32, U32, U32, void *, U32);
 API long NtDeviceIoControlFile(H, H, void *, void *, U64 *, U32, void *, U32, void *, U32);
 API long NtClose(H);
+API long NtGetNextProcess(H, U32, U32, U32, H *);
+API long NtOpenProcessToken(H, U32, H *);
+API long NtDuplicateToken(H, U32, ATTRIBUTES *, int, int, H *);
+API long NtAdjustPrivilegesToken(H, int, void *, U32, void *, U32 *);
 static unsigned char request[256]; static U32 used;
 static void align(U32 to) { while (used % to) request[used++] = 0; }
 static void d(U32 v) { align(4); *(U32 *)(request + used) = v; used += 4; }
@@ -233,6 +237,21 @@ static long open_engine(H *h) {
   ATTRIBUTES a = {sizeof a, 0, &n, 0x40, 0, 0}; U64 io[2];
   return NtCreateFile(h, 0xC0100000, &a, io, 0, 0, 3, 1, 0x20, 0, 0);
 }
+// Acts as a process of the system that may make tokens, as this one may not. Those that start the
+// session do not give that right away.
+static long as_a_maker(ATTRIBUTES *a) {
+  struct { U32 n, id, high, attributes; } right = {1, 2, 0, 2};
+  H p = 0, next, t, own;
+  while (NtGetNextProcess(p, 0x1000, 0, 0, &next) == 0) {
+    p = next;
+    if (NtOpenProcessToken(p, 0xA, &t)) continue;
+    long r = NtDuplicateToken(t, 0x2C, a, 0, 2, &own);
+    NtClose(t);
+    // More than success says that it has no such right.
+    if (r == 0 && NtAdjustPrivilegesToken(own, 0, &right, 0, 0, 0) == 0) return NtSetInformationThread((H)-2, 5, &own, 8);
+  }
+  return -1;
+}
 static void filters(void) {
   static U32 system[] = {0x101, 0x05000000, 18}, service[] = {0x601, 0x05000000, 80, 1383147646, 27650227, 2710666058, 1662982300, 1023958487};
   static struct { U64 n; WHO who; } groups = {1, {service, 7}}; static U32 none[4];
@@ -240,6 +259,7 @@ static void filters(void) {
   struct { U32 len, level; char tracking, effective; } qos = {12, 2, 0, 0}; ATTRIBUTES a = {sizeof a, 0, 0, 0, 0, &qos};
   H token, h = 0, off = 0; U32 yes = 1; char b[8]; IN4 f; int n = sizeof f;
   IS(open_engine(&h), (int)0xC0000022);
+  IS(as_a_maker(&a), 0);
   IS(NtCreateToken(&token, 0xF01FF, &a, 2, &logon, &never, &me, &groups, none, &owner, &owner, &acl, source), 0);
   IS(NtSetInformationThread((H)-2, 5, &token, 8), 0);
   IS(open_engine(&h), 0);
