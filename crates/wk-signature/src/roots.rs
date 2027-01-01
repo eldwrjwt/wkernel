@@ -1,5 +1,5 @@
 //! Whom to trust: the roots that Microsoft publishes at
-//! <https://www.microsoft.com/pkiops/docs/repository.htm>, as their names and public keys.
+//! the public repository of Microsoft PKI Services, as their names and public keys.
 use crate::Anchor;
 
 /// The exponent of both is 65537.
