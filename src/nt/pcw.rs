@@ -4,7 +4,9 @@
 //! instances and a mask of counters. Collecting writes, for every item, the instances that
 //! fit and their counters, each with its size in front.
 //!
-//! Counter sets of programs are not served: registering one fails.
+//! A program registers its counter sets and is told over the completion port of a file when
+//! somebody collects them. Nobody is told here: such a set can be registered, but collecting it
+//! finds no instances and is reported as a gap.
 use super::{Blob, Cx, file, put, usage};
 use crate::{
     lock::Mutex,
@@ -28,6 +30,7 @@ const SET_USER_DATA: u32 = 0x22_400F;
 const COLLECT: u32 = 0x22_4013;
 const ENUMERATE: u32 = 0x22_4017;
 const REGISTER: u32 = 0x22_4023;
+const DISCONNECT: u32 = 0x22_402F;
 const NOTIFIER: u32 = 0x22_4033;
 
 struct Item {
@@ -133,7 +136,8 @@ fn instances(set: &str) -> Vec<Instance> {
     if set.eq_ignore_ascii_case(PROCESSORS) {
         return processors(&usage::of_processors(), usage::megahertz());
     }
-    if OTHERS.iter().any(|o| set.eq_ignore_ascii_case(o)) {
+    // Sets of programs are named by a GUID.
+    if set.starts_with('{') || OTHERS.iter().any(|o| set.eq_ignore_ascii_case(o)) {
         gap!("performance counters of {set}");
     }
     vec![]
@@ -205,7 +209,9 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
         SET_USER_DATA => (0x18, 0, true),
         COLLECT => (8, 0, false),
         ENUMERATE => (0x20, 0, false),
-        REGISTER | NOTIFIER => return Err(NOT_SUPPORTED),
+        REGISTER => (0x18, 8, true),
+        DISCONNECT => (8, 1, true),
+        NOTIFIER => return Err(NOT_SUPPORTED),
         _ => {
             gap!("performance counter control {code:#x}");
             return Err(INVALID_DEVICE_REQUEST);
@@ -242,6 +248,24 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
             items.insert(at, Item { id, set, pattern, instance: d(8), all, counters: q(0x30), user_data: q(0x28) });
             put(out, id);
             return Ok((SUCCESS, 4));
+        }
+        REGISTER => {
+            if !matches!(ob::get(q(0x10))?, Object::File(_)) {
+                return Err(OBJECT_TYPE_MISMATCH);
+            }
+            let set = text(0, 8);
+            if set.is_empty() {
+                return Err(INVALID_BUFFER_SIZE);
+            }
+            note!("counter set {set}");
+            put(out, ob::create_as(Object::Opaque(KIND), None, 0xF_0003, 0)?.0);
+            return Ok((SUCCESS, 8));
+        }
+        // Says whether the port still gets something for the set.
+        DISCONNECT => {
+            let Object::Opaque(KIND) = ob::get(q(0))? else { return Err(OBJECT_TYPE_MISMATCH) };
+            put(out, 0u8);
+            return Ok((SUCCESS, 1));
         }
         REMOVE => {
             let query = query(q(8))?;
