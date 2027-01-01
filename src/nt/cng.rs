@@ -12,13 +12,26 @@ const CONFIGURATION: &str = r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control
 const MAGIC: u32 = 0x1A2B_3C4D;
 const NONE: u64 = u64::MAX;
 
+/// Fills memory of a guest or a driver with random numbers. The host itself cannot write to all
+/// that they can write to.
+pub fn random(out: u64, n: usize) {
+    let mut b = [0u8; 256];
+    for at in (0..n).step_by(b.len()) {
+        let b = &mut b[..(n - at).min(256)];
+        // So few are always given at once.
+        let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+        assert_eq!(got, b.len() as isize, "random numbers of the host");
+        unsafe { vm::store(out + at as u64, b) };
+    }
+}
+
 pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     let (code, input, given, out, room) = (cx.d(5), cx.a(6), cx.d(7) as usize, cx.a(8), cx.d(9) as usize);
     match code {
         // Random numbers.
         0x39_0004 | 0x39_0008 => {
-            let n = unsafe { libc::getrandom(out as *mut _, room, 0) };
-            return Ok((SUCCESS, n.max(0) as u64));
+            random(out, room);
+            return Ok((SUCCESS, room as u64));
         }
         // Encryption of memory within a process, between processes and within a logon session,
         // each with its inverse. The memory stays as it is.

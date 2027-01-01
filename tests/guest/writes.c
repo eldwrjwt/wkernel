@@ -18,6 +18,9 @@ API int CompareObjectHandles(H, H);
 API U32 GetCurrentProcessId(void);
 API H CreateThread(void *, U64, U32 (*)(void *), void *, U32, U32 *);
 API U32 WaitForSingleObject(H, U32);
+API U64 VirtualQuery(const void *, void *, U64);
+API int DeviceIoControl(H, U32, const void *, U32, void *, U32, U32 *, void *);
+API int NtOpenFile(H *, U32, void *, void *, U32, U32);
 API void ExitProcess(U32);
 API H GetStdHandle(U32);
 API int WriteFile(H, const void *, U32, U32 *, void *);
@@ -66,6 +69,14 @@ void start(void) {
   // The kernel writes, here and as another process does.
   H f = CreateFileW(L"C:\\Windows\\System32\\ntdll.dll", 0x80000000, 1, 0, 3, 0, 0);
   IS(ReadFile(f, (void *)(P(7) + 4000), 5000, &n, 0), 1); IS(n, 5000); IS(P(7)[4000], 'M'); IS(asked(1), 0x380);
+  // So do its answers about this very memory, and its random numbers.
+  IS(VirtualQuery((void *)m, (void *)P(12), 48), 48); IS(*(void *volatile *)P(12) == m, 1); IS(asked(1), 0x1000);
+  struct { U64 n; const W *s; } name = { 22 | 24 << 16, L"\\Device\\CNG" };
+  struct { U64 n; H root; void *name; U64 flags; void *sd, *qos; } o = { sizeof o, 0, &name, 0x40, 0, 0 };
+  H cng = 0; U64 iosb[2]; IS(NtOpenFile(&cng, 0x100001, &o, iosb, 7, 0x20), 0);
+  IS(DeviceIoControl(cng, 0x390008, 0, 0, (void *)P(14), 8192, &n, 0), 1); IS(n, 8192);
+  U32 some = 0; for (int i = 0; i < 64; i++) some |= P(15)[4000 + i];
+  IS(some != 0, 1); IS(asked(1), 0xC000);
   H me = OpenProcess(0x1F0FFF, 0, GetCurrentProcessId());
   IS(CompareObjectHandles((H)-1, me), 1); IS(CompareObjectHandles((H)-2, me), 0);
   for (int i = 0; i < 9000; i++) b[i] = i * 7;

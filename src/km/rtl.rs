@@ -1,6 +1,6 @@
 //! Everything else drivers ask the kernel for: settings, tracing.
 use super::{Out as _, exports, image};
-use crate::{boot, status::*, vm};
+use crate::{boot, nt::cng::random, status::*, vm};
 use std::sync::atomic::{AtomicU32, Ordering::*};
 
 /// Which session is at the console, as all see it in KUSER_SHARED_DATA.
@@ -217,7 +217,7 @@ exports! { TABLE:
     ExSystemTimeToLocalTime(from: *const u64, to: *mut u64) { unsafe { to.put(from.read()) } }
     ExQueryFastCacheDevLicense() -> u8 { 0 }
     ExUuidCreate(p: *mut u8) -> Status {
-        random(p, 16);
+        random(p as u64, 16);
         unsafe { *p.add(7) = *p.add(7) & 0xF | 0x40; *p.add(8) = *p.add(8) & 0x3F | 0x80 };
         SUCCESS
     }
@@ -255,7 +255,7 @@ exports! { TABLE:
         unsafe { vm::write(p + 8, crate::nt::sysinfo::memory_pages() * vm::PAGE) };
         p
     }
-    RtlRandomEx(_seed: u64) -> u32 { let mut n = 0u32; random((&raw mut n).cast(), 4); n >> 1 }
+    RtlRandomEx(_seed: u64) -> u32 { let mut n = 0u32; random(&raw mut n as u64, 4); n >> 1 }
     RtlRandom(seed: u64) -> u32 { RtlRandomEx(seed) }
     RtlGetVersion(p: u64) -> Status {
         unsafe {
@@ -296,14 +296,6 @@ exports! { TABLE:
 
 // Random numbers come from the host; the driver would have to gather its own first.
 exports! { CNG:
-    BCryptGenRandom(_algorithm: u64, p: *mut u8, n: u32, _flags: u32) -> Status { random(p, n.into()); SUCCESS }
-    SystemPrng(p: *mut u8, n: u64) -> u8 { random(p, n); 1 }
-}
-
-fn random(p: *mut u8, n: u64) {
-    let mut done = 0;
-    while done < n {
-        let r = unsafe { libc::getrandom(p.add(done as usize).cast(), (n - done) as usize, 0) };
-        done += r.max(0) as u64;
-    }
+    BCryptGenRandom(_algorithm: u64, p: *mut u8, n: u32, _flags: u32) -> Status { random(p as u64, n as usize); SUCCESS }
+    SystemPrng(p: *mut u8, n: u64) -> u8 { random(p as u64, n as usize); 1 }
 }

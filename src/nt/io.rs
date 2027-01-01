@@ -7,7 +7,7 @@
 //! here.
 //!
 //! Lock order: the object tables, then a device's lock, then the list of a process's requests.
-use super::{Cx, Handler, put};
+use super::{Cx, Handler, memory::Landing, put};
 use crate::{
     guard::guarded,
     kernel::{Process, SIG_POKE, Thread, kernel, me, thread, uptime},
@@ -200,8 +200,13 @@ impl Request {
         if self.process.is_me() {
             return guarded(|| unsafe { vm::copy(to, from, n) }).is_ok();
         }
-        let (l, r) = (part(to, n), part(from, n));
-        n == 0 || unsafe { libc::process_vm_readv(self.host(), &l, 1, &r, 1, 0) } == n as isize
+        let mut own = Landing::new(to, n);
+        let (l, r) = (part(own.at(), n), part(from, n));
+        let ok = n == 0 || unsafe { libc::process_vm_readv(self.host(), &l, 1, &r, 1, 0) } == n as isize;
+        if ok {
+            own.land(n);
+        }
+        ok
     }
 
     /// Whether the memory it is about is the current one.

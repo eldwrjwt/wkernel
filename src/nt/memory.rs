@@ -192,62 +192,67 @@ fn query(cx: &mut Cx) -> Result<Status> {
     // The books are in shared memory: no need to go to the other process.
     let p = super::process::target(cx.a(0))?;
     let (addr, class, buf, len) = (cx.a(1), cx.d(2), cx.a(3), cx.d(4));
-    let vm = p.vm.lock();
+    // What is written to may be watched, which needs the lock on one's own books: that on any
+    // others is given back first.
     if class == 4 {
         // Working set: whatever is committed counts as present.
         for i in 0..u64::from(len / 16) {
-            let p = buf + 16 * i;
-            let there = vm.query(unsafe { vm::read(p) }).is_ok_and(|i| i.state == MEM_COMMIT);
-            super::put(p + 8, u64::from(there));
+            let entry = buf + 16 * i;
+            let at = unsafe { vm::read(entry) };
+            let there = p.vm.lock().query(at).is_ok_and(|i| i.state == MEM_COMMIT);
+            super::put(entry + 8, u64::from(there));
         }
         return Ok(SUCCESS);
     }
-    let data = match class {
-        // With 8 for what the caller needs more rights, which is the same.
-        0 | 8 => {
-            let i = vm.query(addr)?;
-            let b = Blob::default().q(i.base).q(i.alloc_base).d(i.alloc_protect).d(0);
-            b.q(i.size).d(i.state).d(i.protect).d(i.kind).d(0)
-        }
-        3 => {
-            let i = vm.query(addr)?;
-            let r = vm.region(addr).ok_or(INVALID_ADDRESS)?.1;
-            let kind = match i.kind {
-                MEM_IMAGE => 4,
-                MEM_MAPPED if r.file.is_some() => 2,
-                // Backed by the paging file.
-                MEM_MAPPED => 8,
-                _ => 1,
-            };
-            let mut b = Blob::default().q(i.alloc_base).d(i.alloc_protect).d(kind);
-            b = b.q(r.size).q(r.size).q(0).q(0);
-            // Older callers know less of it.
-            if len >= 0x18 {
-                b.0.truncate(len as usize);
+    let data = {
+        let vm = p.vm.lock();
+        match class {
+            // With 8 for what the caller needs more rights, which is the same.
+            0 | 8 => {
+                let i = vm.query(addr)?;
+                let b = Blob::default().q(i.base).q(i.alloc_base).d(i.alloc_protect).d(0);
+                b.q(i.size).d(i.state).d(i.protect).d(i.kind).d(0)
             }
-            b
-        }
-        2 => {
-            let path = vm.region(addr).and_then(|r| r.1.file.clone()).ok_or(0xC000_0141u32)?;
-            let path = path.replacen(r"\??\C:", r"\Device\HarddiskVolume1", 1);
-            let n = path.encode_utf16().count() as u16 * 2;
-            Blob::default().w(n).w(n + 2).d(0).q(buf + 16).wide(&path).w(0)
-        }
-        6 => {
-            // MemoryImageInformation
-            let (b, r) = vm.region(addr).ok_or(INVALID_PARAMETER)?;
-            let image = r.kind == MEM_IMAGE;
-            let b = Blob::default().q(if image { b } else { 0 }).q(if image { r.size } else { 0 });
-            b.d(0).d(0)
-        }
-        // No image extension.
-        14 => {
-            let kind: u32 = unsafe { vm::read(buf) };
-            Blob::default().d(kind).d(0).q(0).q(0)
-        }
-        c => {
-            gap!("NtQueryVirtualMemory class {c}");
-            return Err(INVALID_INFO_CLASS);
+            3 => {
+                let i = vm.query(addr)?;
+                let r = vm.region(addr).ok_or(INVALID_ADDRESS)?.1;
+                let kind = match i.kind {
+                    MEM_IMAGE => 4,
+                    MEM_MAPPED if r.file.is_some() => 2,
+                    // Backed by the paging file.
+                    MEM_MAPPED => 8,
+                    _ => 1,
+                };
+                let mut b = Blob::default().q(i.alloc_base).d(i.alloc_protect).d(kind);
+                b = b.q(r.size).q(r.size).q(0).q(0);
+                // Older callers know less of it.
+                if len >= 0x18 {
+                    b.0.truncate(len as usize);
+                }
+                b
+            }
+            2 => {
+                let path = vm.region(addr).and_then(|r| r.1.file.clone()).ok_or(0xC000_0141u32)?;
+                let path = path.replacen(r"\??\C:", r"\Device\HarddiskVolume1", 1);
+                let n = path.encode_utf16().count() as u16 * 2;
+                Blob::default().w(n).w(n + 2).d(0).q(buf + 16).wide(&path).w(0)
+            }
+            6 => {
+                // MemoryImageInformation
+                let (b, r) = vm.region(addr).ok_or(INVALID_PARAMETER)?;
+                let image = r.kind == MEM_IMAGE;
+                let b = Blob::default().q(if image { b } else { 0 }).q(if image { r.size } else { 0 });
+                b.d(0).d(0)
+            }
+            // No image extension.
+            14 => {
+                let kind: u32 = unsafe { vm::read(buf) };
+                Blob::default().d(kind).d(0).q(0).q(0)
+            }
+            c => {
+                gap!("NtQueryVirtualMemory class {c}");
+                return Err(INVALID_INFO_CLASS);
+            }
         }
     };
     if cx.a(5) != 0 {
