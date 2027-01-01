@@ -78,6 +78,11 @@ below it. In a Server Core image, `compare.py` says whether the picture is right
     triangle.exe C:\test\dxvk\d3d11.dll hardware C:\test\picture.raw
     guest/d3d11/compare.py picture.raw
 
+`DIR/out/wkgpu.dll` is the beginning of a driver for Windows's own `d3d11.dll`. With it in the
+guest's `System32`, and `--vulkan`, guests have a graphics adapter with the name of the host's GPU.
+Creating a device on it still fails, and programs that ask for "hardware" get this adapter first: do
+not install it to use it. `WKGPU_LOG` in the environment names a file for what the driver is asked.
+
 `guest/vulkan/test/run.sh` runs the tests of the bridge itself.
 
 ## When something goes wrong

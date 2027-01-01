@@ -1,8 +1,8 @@
 #!/bin/bash
 # build.sh DIR: fetches DXVK into DIR and builds its d3d11.dll and dxgi.dll into DIR/out/dxvk, and
-# the test triangle.exe into DIR/out. DXVK has
-# the licence of zlib and is no part of this repository. Needs git, meson, ninja,
-# glslang and the cross compiler x86_64-w64-mingw32-g++ in the path.
+# into DIR/out the test triangle.exe and wkgpu.dll, the beginning of a driver. Tests the driver's core
+# here. DXVK has the licence of zlib and is no part of this repository. Needs git, meson, ninja,
+# glslang, g++ and the cross compiler x86_64-w64-mingw32-g++ in the path.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); mkdir -p "$1"; dir=$(cd "$1" && pwd)
 version=v2.6.2 commit=9d6f54a1ade20d1d27dd421024717a636f3d8c68
@@ -20,3 +20,8 @@ ninja -C "$dir/build" src/d3d11/d3d11.dll src/dxgi/dxgi.dll
 mkdir -p "$dir/out/dxvk"
 for f in d3d11 dxgi; do x86_64-w64-mingw32-strip -o "$dir/out/dxvk/$f.dll" "$dir/build/src/$f/$f.dll"; done
 x86_64-w64-mingw32-g++ -O1 -Wall -static -s "$here/triangle.cpp" -o "$dir/out/triangle.exe" -lgdi32 -luser32
+# The driver, and its core on this system.
+warn="-std=c++17 -O2 -Wall -Wextra"
+x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$here/core.cpp" "$here/windows.cpp" -o "$dir/out/wkgpu.dll"
+g++ $warn "$here/core.cpp" "$here/core_test.cpp" -o "$dir/out/core_test"
+"$dir/out/core_test"
