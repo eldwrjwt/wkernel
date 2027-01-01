@@ -110,7 +110,8 @@ fn release(p: u64) -> u64 {
     1
 }
 
-/// Makes a handle to an object and gives it its name.
+/// Gives an object its name and makes a handle to it, which takes over the reference of whoever
+/// created it. Without a handle that reference stays with the creator.
 fn insert(p: u64, access: u32, handle: *mut u64) -> Status {
     let of = |p| {
         let mut t = tables();
@@ -123,9 +124,8 @@ fn insert(p: u64, access: u32, handle: *mut u64) -> Status {
     if !handle.is_null() {
         let h = t.give(crate::ob::holder(), Handle { id, access, flags });
         unsafe { handle.put(h) };
+        t.unref(id);
     }
-    // The reference of whoever created it.
-    t.unref(id);
     drop(t);
     super::tidy(false);
     SUCCESS
