@@ -18,6 +18,8 @@ all | while read -r t root; do
   # They start a whole system and tell on its console how it went.
   case $t in devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|handles|locks) script=jobs;; sessions) script=devices;; *) script=$t;; esac
   TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :
-  if grep -a 'FAILED' "$out/$t.txt" || ! grep -aq 'all passed' "$out/$t.txt"; then echo "$t: failed, see $out/$t.txt"; exit 1; fi
+  # Each part says how it went; one that hangs says nothing.
+  parts=1; [ $t != sockets ] || parts=2
+  if grep -a 'FAILED' "$out/$t.txt" || [ "$(grep -ao 'all passed' "$out/$t.txt" | wc -l)" -lt $parts ]; then echo "$t: failed, see $out/$t.txt"; exit 1; fi
   echo "$t: passed"
 done
