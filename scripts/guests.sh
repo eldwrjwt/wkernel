@@ -21,3 +21,11 @@ kernel=$(dirname "$ntdll")/ntoskrnl.exe
 llvm-lib /def:"$out/ntoskrnl.def" /machine:$m /out:"$out/ntoskrnl.lib" >/dev/null
 clang --target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -mno-stack-arg-probe -c "$here/tests/guest/driver.c" -o "$out/driver.obj"
 lld-link /nologo /nodefaultlib /driver /entry:entry /subsystem:native /out:"$out/driver.sys" "$out/driver.obj" "$out/ntoskrnl.lib"
+# A program for the 32-bit ntdll, if there is one. Names of functions have the size of the arguments.
+narrow=$(dirname "$ntdll")/../SysWOW64/ntdll.dll
+if [ $arch = x64 ] && [ -e "$narrow" ]; then
+  clang --target=i686-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe -c "$here/tests/guest/narrow.c" -o "$out/narrow.obj"
+  { echo "LIBRARY ntdll.dll"; echo EXPORTS; llvm-nm -u "$out/narrow.obj" | sed -n 's/^ *U __imp__//p'; } > "$out/narrow.def"
+  llvm-dlltool -m i386 -k -d "$out/narrow.def" -l "$out/narrow.lib"
+  lld-link /nologo /nodefaultlib /machine:x86 /safeseh:no /entry:start /subsystem:native /out:"$out/narrow.exe" "$out/narrow.obj" "$out/narrow.lib"
+fi

@@ -19,7 +19,7 @@ use crate::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*, fence},
     },
     time::Instant,
 };
@@ -60,6 +60,41 @@ impl Default for Io {
     }
 }
 
+/// The I/O status block of a call that may end after it has returned. That from wow64.dll is on a
+/// stack which is then used for other things, and has the address of the program's, for 32 bits.
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub at: u64,
+    /// The size of each part.
+    size: usize,
+}
+impl Block {
+    pub fn new(iosb: u64) -> Block {
+        if iosb != 0 && super::narrow::here() && !crate::km::is_caller() {
+            let at = unsafe { vm::read::<u64>(iosb) };
+            if (1..super::narrow::END).contains(&at) {
+                return Block { at, size: 4 };
+            }
+        }
+        Block { at: iosb, size: 8 }
+    }
+    /// For a process that is the calling one.
+    pub fn put(&self, status: Status, info: u64) {
+        if self.size == 8 {
+            return put_status(self.at, status, info);
+        }
+        unsafe { vm::write(self.at + 4, info as u32) };
+        fence(Release);
+        unsafe { vm::write(self.at, status) };
+    }
+    /// Where a result is, and where its parts go, in the order of `put_status`. The host takes hold
+    /// of the pages of each piece anew, which is a barrier.
+    pub fn parts(&self, result: &[u64; 2]) -> [[libc::iovec; 2]; 2] {
+        let (from, n) = (result.as_ptr() as u64, if self.at == 0 { 0 } else { self.size });
+        [[part(from + 8, n), part(from, n)], [part(self.at + n as u64, n), part(self.at, n)]]
+    }
+}
+
 /// Whom to tell about the end of a call.
 #[derive(Clone, Copy)]
 struct Target {
@@ -68,6 +103,8 @@ struct Target {
     routine: u64,
     context: u64,
     iosb: u64,
+    /// The same if the call ends later.
+    later: Block,
     /// A driver has asked: the routine is called in the kernel.
     driver: bool,
 }
@@ -88,7 +125,7 @@ impl Target {
         if self.routine != 0 && self.driver {
             crate::km::call_later(thread, self.routine, [self.context, self.iosb, 0]);
         } else if self.routine != 0 {
-            thread.apcs.lock().push_back([self.routine, self.context, self.iosb, 0]);
+            thread.apcs.lock().push_back([self.routine, self.context, self.later.at, 0]);
             thread.bell.ring();
         } else if self.context != 0 && !(inline && modes & SKIP_PORT_ON_SUCCESS != 0) {
             let port = *io.port.lock();
@@ -157,15 +194,15 @@ impl Request {
     /// Fixes the result and copies `data` to the caller's buffer. To be called under the
     /// device's lock, once; `finish` must follow without it. False if the memory is not there.
     pub fn settle(&self, status: Status, info: u64, data: &[u8]) -> bool {
-        let iosb = if self.waits { 0 } else { self.to.iosb };
-        note!("settle {:x} at {iosb:x}: {status:#x} {info:#x}", self.key());
+        let block = if self.waits { Block { at: 0, size: 8 } } else { self.to.later };
+        note!("settle {:x} at {:x}: {status:#x} {info:#x}", self.key(), block.at);
         let mut result = [u64::from(status), info];
         let mut ok = true;
         // Who cancels or closes may have freed the memory already; then the host checks it.
         if self.process.is_me() && !is_error(status) {
             let all = guarded(|| {
                 unsafe { vm::store(self.buf, data) };
-                put_status(iosb, status, info);
+                block.put(status, info);
             });
             if let Err(s) = all {
                 ok = false;
@@ -174,22 +211,16 @@ impl Request {
         } else if self.waits && data.len() <= PARCEL {
             *self.parcel.lock() = data.to_vec();
         } else {
-            let n = if iosb == 0 { 0 } else { 8 };
-            // In the order of `put_status`. The host takes hold of the pages of each piece anew,
-            // which is a barrier.
-            let copy = |result: &[u64; 2], n: usize, data: &[u8]| {
-                let at = result.as_ptr() as u64;
-                let l = [part(data.as_ptr() as u64, data.len()), part(at + 8, n), part(at, n)];
-                let r = [part(self.buf, data.len()), part(iosb + 8, n), part(iosb, n)];
-                if n + data.len() == 0 {
-                    return true;
-                }
-                self.process.write(&l, &r) == 2 * n + data.len()
+            let copy = |result: &[u64; 2], data: &[u8]| {
+                let [[a, b], [c, d]] = block.parts(result);
+                let n = data.len() + a.iov_len + b.iov_len;
+                let (from, to) = (part(data.as_ptr() as u64, data.len()), part(self.buf, data.len()));
+                n == 0 || self.process.write(&[from, a, b], &[to, c, d]) == n
             };
-            if !copy(&result, n, data) && !data.is_empty() {
+            if !copy(&result, data) && !data.is_empty() {
                 ok = false;
                 result = [ACCESS_VIOLATION.into(), 0];
-                copy(&result, n, &[]);
+                copy(&result, &[]);
             }
         }
         self.info.store(result[1], Relaxed);
@@ -318,7 +349,7 @@ pub fn begin_with(handle: u64, [event, routine, context, iosb]: [u64; 4]) -> Res
             *signaled = false;
         }
     }
-    let to = Target { file: h.id, event, routine, context, iosb, driver: crate::km::is_caller() };
+    let to = Target { file: h.id, event, routine, context, iosb, later: Block::new(iosb), driver: crate::km::is_caller() };
     Ok(Call { object, access: h.access, handle, to, held })
 }
 

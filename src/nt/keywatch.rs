@@ -5,7 +5,8 @@
 //!
 //! Lock order: the registry or the object tables, then the list of watches.
 use super::{
-    Attributes, Blob, Cx, Handler, put_status,
+    Attributes, Blob, Cx, Handler,
+    io::Block,
     registry::{key, registry},
     sync,
 };
@@ -38,7 +39,7 @@ struct Waiter {
     event: Option<ObjId>,
     routine: u64,
     context: u64,
-    iosb: u64,
+    iosb: Block,
     thread: Arc<Thread>,
     process: Arc<Process>,
     /// It ends with its thread.
@@ -94,13 +95,11 @@ impl Due {
         for (w, status) in self.0 {
             w.status.store(status, Release);
             let result = [u64::from(status), 0];
-            if w.iosb == 0 {
-            } else if w.process.is_me() {
-                put_status(w.iosb, status, 0);
-            } else {
-                let part = |p: u64| libc::iovec { iov_base: p as *mut _, iov_len: 16 };
-                let (from, to) = (part(result.as_ptr() as u64), part(w.iosb));
-                w.process.write(&[from], &[to]);
+            if w.process.is_me() {
+                w.iosb.put(status, 0);
+            } else if w.iosb.at != 0 {
+                let [from, to] = w.iosb.parts(&result);
+                w.process.write(&from, &to);
             }
             if let Some(e) = w.event {
                 if let Object::Event { signaled, .. } = t.object(e) {
@@ -110,7 +109,7 @@ impl Due {
                 t.unref(e);
             }
             if w.routine != 0 {
-                w.thread.apcs.lock().push_back([w.routine, w.context, w.iosb, 0]);
+                w.thread.apcs.lock().push_back([w.routine, w.context, w.iosb.at, 0]);
                 w.thread.bell.ring();
             }
         }
@@ -161,7 +160,7 @@ fn notify(cx: &mut Cx, others: Vec<KeyId>, at: usize) -> Result<Status> {
         event,
         routine: if later { routine } else { 0 },
         context,
-        iosb,
+        iosb: Block::new(iosb),
         thread: thread().clone(),
         process: me().clone(),
         bound: filter & AGNOSTIC == 0,

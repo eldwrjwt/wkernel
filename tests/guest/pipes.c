@@ -284,11 +284,18 @@ static NT stuck_status; static U64 stuck_got;
 static char stuck_buf[8];
 static void stuck(void *h) { stuck_status = rd(h, stuck_buf, 8, &stuck_got); NtTerminateThread(0, 0); }
 
+// On a busy machine the thread may not have come to its read yet.
+static NT cancel(H t) {
+  IOSB io; NT s = 0;
+  for (int i = 0; i < 100 && (s = NtCancelSynchronousIoFile(t, 0, &io)) == (NT)0xC0000225; i++) pause(20);
+  return s;
+}
+
 static void synchronous(void) {
-  H r, w, t; IOSB io;
+  H r, w, t;
   make(&r, &w, 4096, 0);
   t = thread(stuck, r); pause(20);
-  ST(NtCancelSynchronousIoFile(t, 0, &io), 0);
+  ST(cancel(t), 0);
   ST(waitfor(t, 1000), 0); ST(stuck_status, 0xC0000120); NtClose(t);
   t = thread(stuck, r); pause(20);
   ST(NtTerminateThread(t, 1), 0); ST(waitfor(t, 1000), 0); NtClose(t);
@@ -297,7 +304,7 @@ static void synchronous(void) {
   // The host's standard input, on which nothing comes.
   H in = peb->params->in;
   t = thread(stuck, in); pause(20);
-  ST(NtCancelSynchronousIoFile(t, 0, &io), 0);
+  ST(cancel(t), 0);
   ST(waitfor(t, 1000), 0); ST(stuck_status, 0xC0000120); NtClose(t);
   t = thread(stuck, in); pause(20);
   ST(NtTerminateThread(t, 1), 0); ST(waitfor(t, 1000), 0); NtClose(t);
