@@ -1,12 +1,20 @@
 Lets DXVK start where Vulkan has neither surfaces nor swapchains: it can draw then, but not present.
 And lets Flush end a frame: only then, or after some 100,000 more, does DXVK use descriptor sets again,
 and only its own swapchain says so otherwise. Without one a program would run out of them.
+And lets Vulkan take memory of the system's, for pictures that another adapter shows.
 
 diff --git a/src/dxvk/dxvk_extensions.h b/src/dxvk/dxvk_extensions.h
 index 875e143..b8941cb 100644
 --- a/src/dxvk/dxvk_extensions.h
 +++ b/src/dxvk/dxvk_extensions.h
-@@ -327,7 +327,7 @@ namespace dxvk {
+@@ -304,5 +304,6 @@ namespace dxvk {
+     DxvkExt extExtendedDynamicState3          = { VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,           DxvkExtMode::Optional };
++    DxvkExt extExternalMemoryHost             = { VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,               DxvkExtMode::Optional };
+     DxvkExt extFullScreenExclusive            = { VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME,              DxvkExtMode::Optional };
+     DxvkExt extFragmentShaderInterlock        = { VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,          DxvkExtMode::Optional };
+     DxvkExt extGraphicsPipelineLibrary        = { VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,          DxvkExtMode::Optional };
+     DxvkExt extLineRasterization              = { VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME,                 DxvkExtMode::Optional };
+@@ -327,7 +328,7 @@ namespace dxvk {
      DxvkExt khrPipelineLibrary                = { VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,                   DxvkExtMode::Optional };
      DxvkExt khrPresentId                      = { VK_KHR_PRESENT_ID_EXTENSION_NAME,                         DxvkExtMode::Optional };
      DxvkExt khrPresentWait                    = { VK_KHR_PRESENT_WAIT_EXTENSION_NAME,                       DxvkExtMode::Optional };
@@ -15,7 +23,7 @@ index 875e143..b8941cb 100644
      DxvkExt khrSwapchainMutableFormat         = { VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,           DxvkExtMode::Optional };
      DxvkExt khrWin32KeyedMutex                = { VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME,                  DxvkExtMode::Optional };
      DxvkExt nvDescriptorPoolOverallocation    = { VK_NV_DESCRIPTOR_POOL_OVERALLOCATION_EXTENSION_NAME,      DxvkExtMode::Optional };
-@@ -347,7 +347,7 @@ namespace dxvk {
+@@ -347,7 +348,7 @@ namespace dxvk {
      DxvkExt extDebugUtils                   = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME,                      DxvkExtMode::Optional };
      DxvkExt extSurfaceMaintenance1          = { VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,            DxvkExtMode::Optional };
      DxvkExt khrGetSurfaceCapabilities2      = { VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,       DxvkExtMode::Optional };
@@ -24,6 +32,13 @@ index 875e143..b8941cb 100644
    };
    
  }
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -1060,2 +1060,3 @@ namespace dxvk {
+       &devExtensions.extExtendedDynamicState3,
++      &devExtensions.extExternalMemoryHost,
+       &devExtensions.extFragmentShaderInterlock,
 diff --git a/src/wsi/win32/wsi_platform_win32.cpp b/src/wsi/win32/wsi_platform_win32.cpp
 index 03bf40a..a18595a 100644
 --- a/src/wsi/win32/wsi_platform_win32.cpp

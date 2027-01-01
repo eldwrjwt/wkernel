@@ -246,12 +246,10 @@ fn functions() -> [(u64, *const ()); 50] {
         (16, yes),
         (17, about as *const ()),
         (18, create_device as *const ()),
-        // CreateAllocation, DestroyAllocation, DescribeAllocation, GetStandardAllocationDriverData:
-        // memory is the host's Vulkan's.
-        (19, no),
-        (20, no),
-        (21, no),
-        (22, no),
+        (19, create_allocation as *const ()),
+        (20, destroy_allocation as *const ()),
+        (21, describe_allocation as *const ()),
+        (22, standard_allocation as *const ()),
         // Patch
         (25, yes),
         (26, submit as *const ()),
@@ -263,11 +261,12 @@ fn functions() -> [(u64, *const ()); 50] {
         (34, no),
         (35, yes),
         (36, current_fence as *const ()),
-        // ControlInterrupt, DestroyDevice, OpenAllocation, CloseAllocation, Render, Present
+        // ControlInterrupt, DestroyDevice
         (48, yes),
         (50, yes),
-        (51, no),
-        (52, no),
+        (51, open_allocation as *const ()),
+        // CloseAllocation, Render, Present
+        (52, yes),
         (53, no),
         (54, no),
         (58, create_context as *const ()),
@@ -431,6 +430,193 @@ extern "efiapi" fn create_device(_a: u64, p: u64) -> Status {
     SUCCESS
 }
 
+// Memory. That of the host's Vulkan is not seen here. What is: surfaces that another adapter reads,
+// the one with the screen. Our driver copies a picture there, and that adapter shows it.
+
+/// A surface for two adapters: rows of pixels in system memory. Also what our driver in the
+/// process is told of it, in this form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+struct Surface {
+    width: u32,
+    height: u32,
+    pitch: u32,
+    size: u32,
+    /// D3DDDIFORMAT
+    format: u32,
+}
+impl Surface {
+    /// As the documentation demands it for two adapters: rows begin at multiples of 128 bytes, and
+    /// their number is a multiple of 4. None: not possible.
+    fn new(width: u32, height: u32, format: u32) -> Option<Self> {
+        /// The largest texture of Direct3D 11.
+        const MOST: u32 = 16384;
+        let pixel = match format {
+            // A8R8G8B8, X8R8G8B8, A2B10G10R10, A8B8G8R8, X8B8G8R8
+            21 | 22 | 31..=33 => 4,
+            // A16B16G16R16F
+            113 => 8,
+            _ => return None,
+        };
+        if !(1..=MOST).contains(&width) || !(1..=MOST).contains(&height) {
+            return None;
+        }
+        let pitch = (width * pixel).next_multiple_of(128);
+        Some(Self { width, height, pitch, size: pitch.checked_mul(height.next_multiple_of(4))?, format })
+    }
+}
+
+/// DXGKARG_CREATEALLOCATION
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CreateAllocation {
+    private: u64,
+    private_size: u32,
+    count: u32,
+    allocations: u64,
+    resource: u64,
+    flags: u32,
+}
+/// DXGK_ALLOCATIONINFO
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Allocation {
+    private: u64,
+    private_size: u32,
+    alignment: u32,
+    size: u64,
+    size_swizzled: u64,
+    bank: u32,
+    /// Segments: the one it is best in, sets of those for reading and for writing, for eviction.
+    preferred: u32,
+    segments: [u32; 3],
+    renaming: u32,
+    handle: u64,
+    flags: u32,
+    hint: u64,
+    priority: u32,
+}
+/// The processor sees it, and may keep it in its caches.
+const VISIBLE_AND_CACHED: u32 = 1 | 1 << 2;
+/// D3DDDI_ALLOCATIONPRIORITY_NORMAL
+const NORMAL: u32 = 0x7800_0000;
+
+/// What a program wrote may come here, so it is taken only if it is what we would have said.
+extern "efiapi" fn create_allocation(_a: u64, p: u64) -> Status {
+    let c: CreateAllocation = unsafe { vm::read(p) };
+    let infos = (0..u64::from(c.count)).map(|i| c.allocations + i * size_of::<Allocation>() as u64);
+    let surface = |i: u64| {
+        let a: Allocation = unsafe { vm::read(i) };
+        let s: Surface = (a.private_size as usize == size_of::<Surface>()).then(|| unsafe { vm::read(a.private) })?;
+        (Surface::new(s.width, s.height, s.format) == Some(s)).then_some((a, s))
+    };
+    if !infos.clone().all(|i| surface(i).is_some()) {
+        note!("an allocation that is no surface for two adapters");
+        return INVALID_PARAMETER;
+    }
+    for (n, i) in infos.clone().enumerate() {
+        let Some((mut a, s)) = surface(i) else { return INVALID_PARAMETER };
+        a.handle = ex::zeroed(size_of::<Surface>() as u64);
+        if a.handle == 0 {
+            for i in infos.take(n) {
+                ex::free(unsafe { vm::read(i + offset_of!(Allocation, handle) as u64) });
+            }
+            return NO_MEMORY;
+        }
+        unsafe { vm::write(a.handle, s) };
+        a.size = u64::from(s.size).next_multiple_of(vm::PAGE);
+        (a.alignment, a.size_swizzled, a.bank, a.renaming, a.hint) = (0, 0, 0, 0, 0);
+        (a.preferred, a.segments, a.priority) = (1, [1, 1, 0], NORMAL);
+        a.flags |= VISIBLE_AND_CACHED;
+        unsafe { vm::write(i, a) };
+    }
+    if c.resource == 0 {
+        unsafe { vm::write(p + offset_of!(CreateAllocation, resource) as u64, HANDLE) };
+    }
+    SUCCESS
+}
+/// DXGKARG_DESTROYALLOCATION: a number, and a list of handles.
+extern "efiapi" fn destroy_allocation(_a: u64, p: u64) -> Status {
+    let (count, list): (u32, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
+    for i in 0..u64::from(count) {
+        ex::free(unsafe { vm::read(list + 8 * i) });
+    }
+    SUCCESS
+}
+/// DXGKARG_DESCRIBEALLOCATION: our handle, then its size, format, samples and refresh rate.
+extern "efiapi" fn describe_allocation(_a: u64, p: u64) -> Status {
+    unsafe {
+        let s: Surface = vm::read(vm::read(p));
+        vm::write(p + 8, [s.width, s.height, s.format, 1, 0, 0, 0, 0]);
+    }
+    SUCCESS
+}
+
+/// DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA: what dxgkrnl itself makes.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Standard {
+    kind: u32,
+    data: u64,
+    private: u64,
+    private_size: u32,
+    resource: u64,
+    resource_size: u32,
+}
+/// D3DKMDT_GDISURFACEDATA
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct GdiSurface {
+    width: u32,
+    height: u32,
+    format: u32,
+    kind: u32,
+    flags: u32,
+    /// The answer.
+    pitch: u32,
+}
+extern "efiapi" fn standard_allocation(_a: u64, p: u64) -> Status {
+    /// The kind, and that of the surface: of GDI, a texture for two adapters. Observed.
+    const GDI: u32 = 4;
+    const TWO_ADAPTERS: u32 = 7;
+    let s: Standard = unsafe { vm::read(p) };
+    let about = |kind| {
+        note!("dxgkrnl wants standard memory of kind {kind:?} from the host's GPU");
+        NOT_SUPPORTED
+    };
+    if s.kind != GDI {
+        return about((s.kind, 0));
+    }
+    // First without a buffer, for the size.
+    if s.private == 0 {
+        unsafe {
+            vm::write(p + offset_of!(Standard, private_size) as u64, size_of::<Surface>() as u32);
+            vm::write(p + offset_of!(Standard, resource_size) as u64, 0u32);
+        }
+        return SUCCESS;
+    }
+    let g: GdiSurface = unsafe { vm::read(s.data) };
+    let Some(surface) = Surface::new(g.width, g.height, g.format).filter(|_| g.kind == TWO_ADAPTERS) else {
+        return about((g.kind, g.format));
+    };
+    if (s.private_size as usize) < size_of::<Surface>() {
+        return BUFFER_TOO_SMALL;
+    }
+    unsafe {
+        vm::write(s.private, surface);
+        vm::write(s.data + offset_of!(GdiSurface, pitch) as u64, surface.pitch);
+    }
+    SUCCESS
+}
+/// DXGKARG_OPENALLOCATION: a number, and DXGK_OPENALLOCATIONINFO for each, where our handle goes.
+extern "efiapi" fn open_allocation(_d: u64, p: u64) -> Status {
+    let (count, list): (u32, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
+    for i in 0..u64::from(count) {
+        unsafe { vm::write(list + 0x20 * i + 0x18, HANDLE) };
+    }
+    SUCCESS
+}
+
 /// DXGKARG_CREATECONTEXT, with DXGK_CONTEXTINFO in its end.
 #[repr(C)]
 struct CreateContext {
@@ -529,7 +715,9 @@ const FLIP: u32 = 1 << 1;
 /// Work is interrupted between buffers of commands. Observed: the last of these kinds is 500.
 const WHOLE_BUFFERS: u32 = 100;
 /// Takes virtual addresses, which are those of the processor: it needs no page tables of its own.
-const MEMORY: u32 = 1 << 5 | 1 << 7;
+/// And makes surfaces for two adapters, CrossAdapterResource: by that dxgi knows that our pictures
+/// can be shown by the adapter with the screen.
+const MEMORY: u32 = 1 << 4 | 1 << 5 | 1 << 7;
 
 /// DXGKARG_QUERYADAPTERINFO
 #[derive(Clone, Copy)]
@@ -613,6 +801,33 @@ mod tests {
         assert!(size_of::<Caps>() <= 0x250);
         assert_eq!((offset_of!(Submit, fence), offset_of!(CreateContext, buffer)), (0x3C, 0x24));
         assert_eq!((size_of::<Bus>(), size_of::<About>()), (0x40, 0x28));
+        assert_eq!((size_of::<Allocation>(), offset_of!(Allocation, handle), offset_of!(Allocation, priority)), (0x58, 0x38, 0x50));
+        assert_eq!((offset_of!(CreateAllocation, resource), offset_of!(Standard, resource_size)), (0x18, 0x28));
+    }
+
+    #[test]
+    fn surfaces_for_two_adapters() {
+        let s = Surface::new(1001, 701, 21).unwrap();
+        assert_eq!((s.pitch, s.size), (4096, 4096 * 704));
+        assert_eq!(Surface::new(1, 1, 113).map(|s| (s.pitch, s.size)), Some((128, 512)));
+        assert!([(0, 1, 21), (1, 16385, 21), (1, 1, 20), (u32::MAX, 1, 21)].iter().all(|&(w, h, f)| Surface::new(w, h, f).is_none()));
+    }
+
+    #[test]
+    fn allocations() {
+        let good = Surface::new(64, 64, 21).unwrap();
+        let create = |s: &Surface, size: u32| {
+            let mut a: Allocation = unsafe { std::mem::zeroed() };
+            (a.private, a.private_size) = (s as *const _ as u64, size);
+            let c = CreateAllocation { private: 0, private_size: 0, count: 1, allocations: &raw mut a as u64, resource: 0, flags: 0 };
+            (create_allocation(0, &raw const c as u64), a)
+        };
+        let size = size_of::<Surface>() as u32;
+        // No more memory than the rows have, and no rows outside of it.
+        for bad in [Surface { size: 4096, ..good }, Surface { pitch: 1 << 20, ..good }, Surface { height: 1 << 20, ..good }] {
+            assert_eq!(create(&bad, size).0, INVALID_PARAMETER);
+        }
+        assert_eq!(create(&good, size - 4).0, INVALID_PARAMETER);
     }
 
     #[test]

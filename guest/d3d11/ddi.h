@@ -48,13 +48,103 @@ struct CalcPrivateDeviceSize {
 // Flags of a device: that, and its Level. The first is D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS.
 constexpr uint32_t NO_EXTRA_THREADS = 1, LEVEL_SHIFT = 1, LEVEL_MASK = 7;
 struct Device;
+// What the runtime does with the kernel for a driver: D3DDDI_DEVICECALLBACKS. Each function has the
+// runtime's device and one structure.
+struct Deallocate {
+  void *resource; // the runtime's: with all its allocations
+  uint32_t count;
+  const uint32_t *allocations;
+};
+struct Lock2 {
+  uint32_t allocation, flags;
+  void *data;
+};
+struct Unlock2 {
+  uint32_t allocation;
+};
+struct CreateContextVirtual {
+  uint32_t node, affinity, flags;
+  void *data;
+  uint32_t data_size;
+  void *context; // out
+};
+struct DestroyContext {
+  void *context;
+};
+constexpr uint32_t MONITORED_FENCE = 5; // D3DDDI_SYNCHRONIZATIONOBJECT_TYPE, observed
+struct CreateFence { // D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 for a fence of that kind
+  uint32_t type, flags;
+  uint64_t initial;
+  const volatile uint64_t *value; // out: where the processor sees it
+  uint64_t gpu_address;
+  uint32_t affinity, padding;
+  uint64_t reserved[4];
+  uint32_t shared, end_of_info;
+  uint32_t fence; // out
+};
+struct DestroyFence {
+  uint32_t fence;
+};
+struct WaitFromCpu {
+  uint32_t count;
+  const uint32_t *fences;
+  const uint64_t *values;
+  void *event; // null: the call waits
+  uint32_t flags;
+};
+struct SignalFromCpu {
+  uint32_t count;
+  const uint32_t *fences;
+  const uint64_t *values;
+  uint32_t flags;
+};
+struct ContextFences { // both waiting and signalling, in the order of a context's work
+  void *context;
+  uint32_t count;
+  const uint32_t *fences;
+  const uint64_t *values;
+  uint64_t reserved[7];
+};
+struct SyncToken {
+  void *token; // the runtime's
+  uint32_t count;
+  void *const *contexts;
+};
+struct KernelCallbacks {
+  template <class T> using Call = Result (*)(void *runtime, T *);
+  void *allocate;
+  Call<Deallocate> deallocate;
+  void *unused2[13];
+  Call<DestroyContext> destroy_context;
+  void *unused16;
+  Call<DestroyFence> destroy_fence;
+  void *unused18[6];
+  Call<CreateFence> create_fence;
+  void *unused25[6];
+  Call<WaitFromCpu> wait_from_cpu;
+  Call<SignalFromCpu> signal_from_cpu;
+  Call<ContextFences> wait_from_gpu, signal_from_gpu;
+  void *unused35[2];
+  Call<Lock2> lock2;
+  Call<Unlock2> unlock2;
+  void *unused39[5];
+  Call<CreateContextVirtual> create_context_virtual;
+  void *unused45[8];
+  Call<SyncToken> acquire_resource, release_resource;
+};
+static_assert(offsetof(KernelCallbacks, destroy_fence) == 17 * 8 && offsetof(KernelCallbacks, create_fence) == 24 * 8);
+static_assert(offsetof(KernelCallbacks, wait_from_cpu) == 31 * 8 && offsetof(KernelCallbacks, lock2) == 37 * 8);
+static_assert(offsetof(KernelCallbacks, create_context_virtual) == 44 * 8);
+static_assert(offsetof(KernelCallbacks, release_resource) == 54 * 8);
+static_assert(offsetof(CreateFence, fence) == 80 && offsetof(CreateContextVirtual, context) == 32);
+
 struct CoreCallbacks {
   void (*set_error)(void *core_layer, Result); // for functions that return nothing
 };
 struct CreateDevice {
   void *runtime;
   uint32_t version, build;
-  const void *kernel; // D3DDDI_DEVICECALLBACKS
+  const KernelCallbacks *kernel;
   struct DeviceTable *table;
   Device *device; // memory of the size we asked for
   const void *dxgi_callbacks;
@@ -78,10 +168,16 @@ struct ReclaimResources {
   int32_t *discarded; // one for each, or null
   uint32_t count;
 };
+struct RotateResources { // each has then what the next one had, and the last what the first had
+  Device *device;
+  Resource *const *resources;
+  uint32_t count;
+};
 struct DxgiTable {
   using Missing = Result(Device *const *);
-  Missing *present, *get_gamma_caps, *set_display_mode, *set_resource_priority, *query_resource_residency,
-      *rotate_resource_identities, *blt, *resolve_shared_resource, *blt1;
+  Missing *present, *get_gamma_caps, *set_display_mode, *set_resource_priority, *query_resource_residency;
+  Result (*rotate_resource_identities)(RotateResources *);
+  Missing *blt, *resolve_shared_resource, *blt1;
   Result (*offer_resources)(OfferResources *);
   Result (*reclaim_resources)(ReclaimResources *);
   Missing *get_multiplane_overlay_caps, *get_multiplane_overlay_group_caps, *reserved1, *present_multiplane_overlay,
@@ -134,8 +230,9 @@ enum Dimension : uint32_t { BUFFER = 1, TEXTURE1D, TEXTURE2D, TEXTURE3D, TEXTURE
 // Binding and mapping of a resource, observed. Other bits for binding are those of Direct3D 11.
 constexpr uint32_t BIND_PRESENT = 0x80, BIND_UNORDERED_ACCESS = 0x100, MAP_WRITE = 1, MAP_READ = 2;
 // Observed: what a resource is for besides, with the numbers of D3D11_RESOURCE_MISC_FLAG. A cube has
-// a dimension of its own instead.
-constexpr uint32_t MISC_GENERATE_MIPS = 1, MISC_INDIRECT = 0x10, MISC_RAW = 0x20, MISC_STRUCTURED = 0x40;
+// a dimension of its own instead. The second is of swap chains only: what was presented may be lost.
+constexpr uint32_t MISC_GENERATE_MIPS = 1, MISC_DISCARD_ON_PRESENT = 8, MISC_INDIRECT = 0x10, MISC_RAW = 0x20,
+                   MISC_STRUCTURED = 0x40;
 
 struct MipInfo {
   uint32_t width, height, depth, physical_width, physical_height, physical_depth;
@@ -147,6 +244,18 @@ struct CreateResource {
   uint32_t usage, bind, map, misc, format, samples, quality, mip_levels, array_size;
   void *primary; // not null: to be shown on a screen
   uint32_t stride, decoder_buffer, layout;
+};
+struct OpenedAllocation {
+  uint32_t allocation;
+  const void *data; // what the driver of the kernel said of it
+  uint32_t size;
+};
+struct OpenResource {
+  uint32_t count;
+  const OpenedAllocation *allocations;
+  uint32_t kernel_resource;
+  const void *data;
+  uint32_t size;
 };
 struct CreateRenderTargetView {
   Resource *resource;
@@ -281,6 +390,9 @@ struct CounterInfo {
   uint8_t units;
 };
 using CheckCounterInfo = void(Device *, CounterInfo *);
+// Between other users of what is shared and us: our work after the first waits until they are done,
+// theirs after the second until we are. The resource may be null.
+using Synchronize = Result(Device *, Resource *, void *token, void *unused);
 using RelocateFuncs = void(Device *, struct DeviceTable *);
 using Missing = size_t(Device *); // not written yet
 
@@ -342,9 +454,9 @@ struct DeviceTable {
   Missing *resource_is_staging_busy;
   RelocateFuncs *relocate_device_funcs;
   PrivateSize *calc_private_resource_size;
-  Missing *calc_private_opened_resource_size;
+  PrivateSize *calc_private_opened_resource_size;
   Create<CreateResource, Resource> *create_resource;
-  Missing *open_resource;
+  Create<OpenResource, Resource> *open_resource;
   Destroy<Resource> *destroy_resource;
   PrivateSize *calc_private_shader_resource_view_size;
   Create<CreateShaderResourceView, ShaderResourceView> *create_shader_resource_view;
@@ -418,13 +530,15 @@ struct DeviceTable {
   Missing *check_direct_flip_support, *clear_view, *update_tile_mappings, *copy_tile_mappings,
       *copy_tiles, *update_tiles, *tiled_resource_barrier, *get_mip_packing, *resize_tile_pool,
       *set_marker, *set_marker_mode, *set_hardware_protection, *get_resource_layout,
-      *retrieve_shader_comment, *set_hardware_protection_state, *acquire_resource,
-      *release_resource, *calc_private_shader_cache_session_size, *create_shader_cache_session,
+      *retrieve_shader_comment, *set_hardware_protection_state;
+  Synchronize *acquire_resource, *release_resource;
+  Missing *calc_private_shader_cache_session_size, *create_shader_cache_session,
       *destroy_shader_cache_session, *set_shader_cache_session;
 };
 constexpr unsigned ENTRIES = 174;
 static_assert(sizeof(DeviceTable) == ENTRIES * sizeof(void *));
 static_assert(offsetof(DeviceTable, draw) == 7 * 8 && offsetof(DeviceTable, create_resource) == 58 * 8);
+static_assert(offsetof(DeviceTable, acquire_resource) == 168 * 8);
 static_assert(offsetof(DeviceTable, destroy_device) == 99 * 8 && offsetof(DeviceTable, dispatch) == 142 * 8);
 
 } // namespace ddi

@@ -1,6 +1,7 @@
 // The part of wkgpu.dll that knows nothing of Windows: from the driver interface to DXVK.
 #pragma once
 #include "ddi.h"
+#include "surface.h"
 
 struct ID3D11Device;
 
@@ -12,6 +13,7 @@ struct System {
   uint32_t (*level)();
   // Makes a device of DXVK's with such a level.
   ddi::Result (*create)(uint32_t level, ID3D11Device **);
+  const SurfaceCalls *surfaces; // null: nothing can be shared
 };
 extern System host;
 

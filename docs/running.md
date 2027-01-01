@@ -67,7 +67,7 @@ lies beside the program:
 
     guest/vulkan/build.sh OUT x64
 
-There are no surfaces and swapchains yet: programs can draw, but not present. Direct3D 11 works the
+Vulkan has no surfaces and swapchains yet: its programs can draw, but not present. Direct3D 11 works the
 same way on top of it, with DXVK, which the script fetches:
 
     guest/d3d11/build.sh DIR
@@ -86,8 +86,9 @@ of the host's GPU, and programs that ask for "hardware" draw with it:
     guest_test.exe C:\test\dxvk\d3d11.dll
 
 The second draws several scenes both ways and compares them; `bench` behind it measures. The driver
-cannot present yet, and lacks compute, geometry and tessellation shaders and queries. Those that draw
-for the desktop it refuses, so that they take Windows's own renderer: do not install it for daily use.
+presents to windows with the flip model only ([present.md](present.md)), and lacks compute, geometry
+and tessellation shaders and queries. Those that draw for the desktop it refuses, so that they take
+Windows's own renderer: do not install it for daily use.
 `WKGPU_LOG` in the environment names a file, or a directory with `\` at its end, for what the driver
 is asked and cannot do.
 
@@ -98,7 +99,8 @@ The script also builds DXVK and the driver's core for Linux. There the core draw
 
 draws several scenes through the driver's functions and through DXVK's Direct3D, compares them, and
 checks that long runs do not use up the process's mappings. `bench` measures what the driver's
-functions cost. `LIBVULKAN` is the path of the host's `libvulkan.so.1`.
+functions cost. With `TEST=present_test` before it, `test.sh` tests presenting instead. `LIBVULKAN` is
+the path of the host's `libvulkan.so.1`.
 
 `guest/vulkan/test/run.sh` runs the tests of the bridge itself.
 

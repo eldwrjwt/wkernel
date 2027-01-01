@@ -7,12 +7,17 @@
 #include <utility>
 
 #include "shader.h"
+#include "sharing.h"
 
 using namespace ddi;
 
 // What is in the memory of the runtime's handles. One object of DXVK's each, so a call costs one load
 // more than calling DXVK.
-struct ddi::Resource { ID3D11Resource *p; };
+// Of a resource that others have made there is only a surface: it can be copied to.
+struct ddi::Resource {
+  ID3D11Resource *p;
+  Shared *shared;
+};
 struct ddi::RenderTargetView { ID3D11RenderTargetView *p; };
 struct ddi::DepthStencilView { ID3D11DepthStencilView *p; };
 struct ddi::ShaderResourceView { ID3D11ShaderResourceView *p; };
@@ -38,6 +43,9 @@ struct ddi::Device {
   void *core_layer;
   uint32_t sets; // of descriptors, at most, since the last end of a frame
   Frames frames;
+  const KernelCallbacks *kernel;
+  void *runtime;
+  Sharing *sharing; // null until something is shared
 };
 // There is nothing to keep for an adapter: the host has one GPU.
 struct ddi::Adapter {};
@@ -55,11 +63,13 @@ template <class... A> void log(const char *format, A... a) {
   host.log(line);
 }
 
+Result say(const char *what, Result r) {
+  if (r < 0) log("%s: error %08x", what, unsigned(r));
+  return r;
+}
 // How a function that returns nothing fails.
 void check(Device *d, const char *what, HRESULT r) {
-  if (r >= 0) return;
-  log("%s: error %08x", what, unsigned(r));
-  d->callbacks->set_error(d->core_layer, r);
+  if (say(what, r) < 0) d->callbacks->set_error(d->core_layer, r);
 }
 
 // C++ has exceptions for too little memory, the runtime has not.
@@ -213,22 +223,39 @@ void clear_depth_stencil_view(Device *d, DepthStencilView *v, uint32_t what, flo
   d->context->ClearDepthStencilView(v->p, what, depth, stencil);
 }
 
-void resource_copy(Device *d, Resource *to, Resource *from) { d->context->CopyResource(to->p, from->p); }
-
 const D3D11_BOX *box(const Box *b) {
   static_assert(sizeof(Box) == sizeof(D3D11_BOX));
   return reinterpret_cast<const D3D11_BOX *>(b);
 }
+// To a surface, in which there are no levels and no layers.
+void copy_to_surface(Device *d, Resource *to, uint32_t x, uint32_t y, Resource *from, uint32_t from_index, const Box *b) {
+  const SurfaceBox part = b ? SurfaceBox{uint32_t(b->left), uint32_t(b->top), uint32_t(b->right), uint32_t(b->bottom)} : SurfaceBox{};
+  check(d, "copy to a surface", guarded([&] {
+    return from->p && host.surfaces->copy(d->sharing->surfaces, to->shared->surface, x, y, from->p, from_index, b ? &part : nullptr) ? OK : INVALID;
+  }));
+}
+// Reading what somebody else has made is not written yet.
+void no_image(Device *d, const char *what) { check(d, what, NOT_IMPLEMENTED); }
+
+void resource_copy(Device *d, Resource *to, Resource *from) {
+  if (to->shared) return copy_to_surface(d, to, 0, 0, from, 0, nullptr);
+  if (from->shared) return no_image(d, "copy from a surface");
+  d->context->CopyResource(to->p, from->p);
+}
 void resource_copy_region(Device *d, Resource *to, uint32_t to_index, uint32_t x, uint32_t y, uint32_t z, Resource *from,
                           uint32_t from_index, const Box *b, uint32_t flags) {
+  if (to->shared) return copy_to_surface(d, to, x, y, from, from_index, b);
+  if (from->shared) return no_image(d, "copy from a surface");
   d->context->CopySubresourceRegion1(to->p, to_index, x, y, z, from->p, from_index, box(b), flags);
 }
 void update_subresource(Device *d, Resource *r, uint32_t index, const Box *b, const void *data, uint32_t row_pitch,
                         uint32_t depth_pitch, uint32_t flags) {
+  if (r->shared) return no_image(d, "write to a surface");
   needs_sets(d, SETS_OF_A_DRAW); // DXVK may give a buffer new memory for it
   d->context->UpdateSubresource1(r->p, index, box(b), data, row_pitch, depth_pitch, flags);
 }
 void resolve_subresource(Device *d, Resource *to, uint32_t to_index, Resource *from, uint32_t from_index, uint32_t format) {
+  if (to->shared || from->shared) return no_image(d, "resolve to a surface");
   d->context->ResolveSubresource(to->p, to_index, from->p, from_index, DXGI_FORMAT(format));
 }
 void gen_mips(Device *d, ShaderResourceView *v) { d->context->GenerateMips(v->p); }
@@ -286,6 +313,38 @@ int32_t flush(Device *d, uint32_t) {
   return 1;
 }
 
+// --- Presenting. The runtime has us copy each picture to a surface that the adapter with the screen can
+// read, between these two.
+
+Result start_sharing(Device *d) {
+  if (d->sharing) return OK;
+  if (!host.surfaces || !d->kernel) return NOT_IMPLEMENTED;
+  return Sharing::start(d->device, d->kernel, d->runtime, host.surfaces, &d->sharing);
+}
+
+Result acquire_resource(Device *d, Resource *, void *token, void *) {
+  if (!d->sharing) return INVALID;
+  return say("acquire", guarded([&] { return d->sharing->acquire(token, [d] { end_frame(d); }); }));
+}
+Result release_resource(Device *d, Resource *r, void *token, void *) {
+  if (!d->sharing) return INVALID;
+  return say("release", guarded([&] { return d->sharing->release(r ? r->shared : nullptr, token, [d] { end_frame(d); }); }));
+}
+Result rotate_resource_identities(RotateResources *r) {
+  Device *d = r->device;
+  return say("rotate", guarded([&] {
+    if (Result e = start_sharing(d); e < 0) return e;
+    // The surfaces of a swap chain are exchanged too, by themselves.
+    if (r->count && r->resources[0]->shared) {
+      for (uint32_t i = 0; i + 1 < r->count; i++) std::swap(r->resources[i]->shared, r->resources[i + 1]->shared);
+      return OK;
+    }
+    std::vector<ID3D11Resource *> all(r->count);
+    for (uint32_t i = 0; i < r->count; i++) all[i] = r->resources[i]->p;
+    return host.surfaces->rotate(d->sharing->surfaces, all.data(), r->count) ? OK : INVALID;
+  }));
+}
+
 // --- Creating and destroying
 
 template <class T> size_t private_size(Device *, const void *) { return sizeof(T); }
@@ -293,12 +352,16 @@ template <class T> size_t private_size(Device *, const void *) { return sizeof(T
 template <class T> void destroy(Device *, T *t) {
   if (t->p) t->p->Release();
 }
+template <> void destroy(Device *d, Resource *r) {
+  if (r->p) r->p->Release();
+  if (r->shared) d->sharing->close(r->shared);
+}
 
 HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource **out) {
   // What is asked of a resource beyond this is not written yet.
   constexpr uint32_t BIND = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_CONSTANT_BUFFER |
-                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL;
-  constexpr uint32_t MISC = MISC_GENERATE_MIPS | MISC_INDIRECT | MISC_RAW | MISC_STRUCTURED;
+                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | BIND_PRESENT;
+  constexpr uint32_t MISC = MISC_GENERATE_MIPS | MISC_INDIRECT | MISC_RAW | MISC_STRUCTURED | MISC_DISCARD_ON_PRESENT;
   if (c->bind & ~BIND || c->misc & ~MISC || c->primary) {
     log("a resource of kind %u, %ux%u, format %u, bind %x, misc %x, map %x, usage %u%s is not possible yet", c->dimension,
         c->mips[0].width, c->mips[0].height, c->format, c->bind, c->misc, c->map, c->usage, c->primary ? ", for a screen" : "");
@@ -308,25 +371,27 @@ HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource *
   auto usage = D3D11_USAGE(c->usage);
   auto format = DXGI_FORMAT(c->format);
   uint32_t access = (c->map & MAP_WRITE ? D3D11_CPU_ACCESS_WRITE : 0) | (c->map & MAP_READ ? D3D11_CPU_ACCESS_READ : 0);
-  uint32_t misc = c->misc;
+  // To be presented is nothing special for an image: it is copied from. The number of that bit means
+  // something else in Direct3D 11.
+  uint32_t bind = c->bind & ~BIND_PRESENT, misc = c->misc & ~MISC_DISCARD_ON_PRESENT;
   const MipInfo &m = c->mips[0];
   switch (c->dimension) {
   case BUFFER: {
-    D3D11_BUFFER_DESC b = {m.width, usage, c->bind, access, misc, c->stride};
+    D3D11_BUFFER_DESC b = {m.width, usage, bind, access, misc, c->stride};
     return d->CreateBuffer(&b, data, reinterpret_cast<ID3D11Buffer **>(out));
   }
   case TEXTURE1D: {
-    D3D11_TEXTURE1D_DESC t = {m.width, c->mip_levels, c->array_size, format, usage, c->bind, access, misc};
+    D3D11_TEXTURE1D_DESC t = {m.width, c->mip_levels, c->array_size, format, usage, bind, access, misc};
     return d->CreateTexture1D(&t, data, reinterpret_cast<ID3D11Texture1D **>(out));
   }
   case TEXTURECUBE: misc |= D3D11_RESOURCE_MISC_TEXTURECUBE; [[fallthrough]];
   case TEXTURE2D: {
     D3D11_TEXTURE2D_DESC t = {m.width, m.height, c->mip_levels, c->array_size, format,
-                              {c->samples, c->quality}, usage, c->bind, access, misc};
+                              {c->samples, c->quality}, usage, bind, access, misc};
     return d->CreateTexture2D(&t, data, reinterpret_cast<ID3D11Texture2D **>(out));
   }
   case TEXTURE3D: {
-    D3D11_TEXTURE3D_DESC t = {m.width, m.height, m.depth, c->mip_levels, format, usage, c->bind, access, misc};
+    D3D11_TEXTURE3D_DESC t = {m.width, m.height, m.depth, c->mip_levels, format, usage, bind, access, misc};
     return d->CreateTexture3D(&t, data, reinterpret_cast<ID3D11Texture3D **>(out));
   }
   default: return NOT_IMPLEMENTED;
@@ -334,8 +399,13 @@ HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource *
 }
 
 void create_resource(Device *d, const CreateResource *c, Resource *r, void *) {
-  r->p = nullptr;
+  *r = {};
   check(d, "resource", make_resource(d->device, c, &r->p));
+}
+void open_resource(Device *d, const OpenResource *o, Resource *r, void *runtime) {
+  *r = {};
+  Result e = start_sharing(d);
+  check(d, "surface", e < 0 ? e : d->sharing->open(o, runtime, &r->shared));
 }
 
 // Views always are of arrays: the runtime does not say which kind a program has asked for, and DXVK
@@ -465,6 +535,7 @@ HRESULT make_frames(ID3D11Device *d, Frames *f) {
 }
 
 void destroy_device(Device *d) {
+  if (d->sharing) d->sharing->stop();
   for (auto *e : d->frames.end) if (e) e->Release();
   if (d->frames.from) d->frames.from->Release();
   d->context->Release();
@@ -494,6 +565,7 @@ template <unsigned... N> void fill(DxgiTable *t, std::integer_sequence<unsigned,
   memcpy(t, all, sizeof *t);
   t->offer_resources = offer_resources;
   t->reclaim_resources = reclaim_resources;
+  t->rotate_resource_identities = rotate_resource_identities;
 }
 template <unsigned... N> void fill(DeviceTable *t, std::integer_sequence<unsigned, N...>) {
   static Missing *const all[] = {missing<N>...};
@@ -568,6 +640,10 @@ void fill(DeviceTable *t) {
   OBJECT(rasterizer_state, RasterizerState)
   OBJECT(sampler, Sampler)
 #undef OBJECT
+  t->calc_private_opened_resource_size = private_size<Resource>;
+  t->open_resource = open_resource;
+  t->acquire_resource = acquire_resource;
+  t->release_resource = release_resource;
   t->calc_private_shader_size = private_shader_size;
   t->create_vertex_shader = create_shader<ID3D11VertexShader, &ID3D11Device::CreateVertexShader>;
   t->create_pixel_shader = create_shader<ID3D11PixelShader, &ID3D11Device::CreatePixelShader>;
@@ -592,7 +668,7 @@ Result create_device(Adapter *, CreateDevice *c) {
   if (c->flags & NO_EXTRA_THREADS) return log("a device without threads is not possible"), NOT_IMPLEMENTED;
   uint32_t level = c->flags >> LEVEL_SHIFT & LEVEL_MASK;
   if (level > LEVEL_11_0) return INVALID;
-  Device d = {nullptr, nullptr, c->core_callbacks, c->core_layer, 0, {}};
+  Device d = {nullptr, nullptr, c->core_callbacks, c->core_layer, 0, {}, c->kernel, c->runtime, nullptr};
   ID3D11Device *first;
   if (Result r = host.create(LEVELS[level], &first); r < 0) return r;
   HRESULT r = first->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void **>(&d.device));
