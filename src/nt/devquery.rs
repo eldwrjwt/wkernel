@@ -8,7 +8,7 @@
 use super::{
     Attributes, Blob, Cx,
     io::{self, Call, Device, Io, Request},
-    pnp,
+    pnp, swdevice,
 };
 use crate::{
     km,
@@ -17,7 +17,10 @@ use crate::{
     status::*,
     vm,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 pub const PATH: &str = r"\Device\DeviceApi\Dev\Query";
 const START: u32 = 0x47_0000;
@@ -34,8 +37,14 @@ const ROOM: usize = 0x1_0000;
 /// Kinds of objects.
 const INTERFACE: u32 = 1;
 const DEVICE: u32 = 3;
-/// All properties are wanted, not only those that are named.
+/// Flags: changes are wanted too, and all properties, not only those that are named.
+const CHANGES: u32 = 1;
 const ALL: u32 = 2;
+
+/// What records say of an object.
+const ADDED: u32 = 1;
+const CHANGED: u32 = 2;
+const REMOVED: u32 = 3;
 
 // Types of properties.
 const EMPTY: u32 = 0;
@@ -55,6 +64,7 @@ struct Filter {
     value: Value,
 }
 /// What is looked for.
+#[derive(Default)]
 struct Question {
     kind: u32,
     /// Only objects with these names.
@@ -66,7 +76,7 @@ struct Question {
 }
 
 /// Reads what RPC has written.
-struct Reader<'a> {
+pub struct Reader<'a> {
     b: &'a [u8],
     at: usize,
 }
@@ -76,17 +86,20 @@ impl Reader<'_> {
         self.at += n;
         Ok(part)
     }
-    fn number(&mut self) -> Result<u32> {
+    pub fn number(&mut self) -> Result<u32> {
         self.at = self.at.next_multiple_of(4);
         Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
     }
     /// Whether a pointer leads somewhere; what it points to comes after the structure.
-    fn pointer(&mut self) -> Result<bool> {
+    pub fn pointer(&mut self) -> Result<bool> {
         Ok(self.number()? != 0)
     }
-    fn key(&mut self) -> Result<Key> {
+    pub fn guid(&mut self) -> Result<[u8; 16]> {
         self.at = self.at.next_multiple_of(4);
-        Ok((self.bytes(16)?.try_into().unwrap(), self.number()?))
+        Ok(self.bytes(16)?.try_into().unwrap())
+    }
+    fn key(&mut self) -> Result<Key> {
+        Ok((self.guid()?, self.number()?))
     }
     fn wide(&mut self, n: u32) -> Result<String> {
         let b = self.bytes(2 * n as usize)?;
@@ -94,7 +107,7 @@ impl Reader<'_> {
         Ok(String::from_utf16_lossy(&all))
     }
     /// Text with its room, where it begins, and its length with the zero.
-    fn text(&mut self) -> Result<String> {
+    pub fn text(&mut self) -> Result<String> {
         let [_, _, n] = [self.number()?, self.number()?, self.number()?];
         Ok(self.wide(n)?.trim_end_matches('\0').into())
     }
@@ -103,19 +116,38 @@ impl Reader<'_> {
         let n = if there { self.number()? } else { 0 };
         (0..n).map(|_| f(self)).collect()
     }
-    fn data(&mut self, there: bool) -> Result<Vec<u8>> {
+    pub fn data(&mut self, there: bool) -> Result<Vec<u8>> {
         let n = if there { self.number()? } else { 0 };
         Ok(self.bytes(n as usize)?.to_vec())
     }
     /// A list of texts with an empty one at its end.
-    fn names(&mut self, there: bool) -> Result<Vec<String>> {
+    pub fn names(&mut self, there: bool) -> Result<Vec<String>> {
         let n = if there { self.number()? } else { 0 };
         Ok(self.wide(n)?.split('\0').filter(|s| !s.is_empty()).map(Into::into).collect())
+    }
+    /// A property without its data, and whether there is a language and data.
+    fn property(&mut self) -> Result<(Key, u32, [bool; 2])> {
+        let key = self.key()?;
+        // Where to look.
+        self.number()?;
+        let (language, ty, _, data) = (self.pointer()?, self.number()?, self.number()?, self.pointer()?);
+        Ok((key, ty, [language, data]))
+    }
+    /// The rest of it.
+    fn value(&mut self, ty: u32, [language, data]: [bool; 2]) -> Result<Value> {
+        if language {
+            self.text()?;
+        }
+        Ok((ty, self.data(data)?))
+    }
+    pub fn properties(&mut self, there: bool) -> Result<Vec<(Key, Value)>> {
+        let heads = self.array(there, Self::property)?;
+        heads.into_iter().map(|(key, ty, rest)| Ok((key, self.value(ty, rest)?))).collect()
     }
 }
 
 /// The structure behind the start and its own size.
-fn body(b: &[u8]) -> Result<Reader<'_>> {
+pub fn body(b: &[u8]) -> Result<Reader<'_>> {
     if b.len() < 16 || b[..4] != COMMON[..4] {
         return Err(INVALID_PARAMETER);
     }
@@ -163,18 +195,10 @@ fn question(b: &[u8]) -> Result<Question> {
             r.text()?;
         }
     }
-    let heads = r.array(there[2], |r| {
-        let (operator, key) = (r.number()?, r.key()?);
-        // Where to look.
-        r.number()?;
-        Ok((operator, key, r.pointer()?, r.number()?, r.number()?, r.pointer()?))
-    })?;
+    let heads = r.array(there[2], |r| Ok((r.number()?, r.property()?)))?;
     let mut filters = vec![];
-    for (operator, key, language, ty, _, data) in heads {
-        if language {
-            r.text()?;
-        }
-        filters.push(Filter { operator, key, value: (ty, r.data(data)?) });
+    for (operator, (key, ty, rest)) in heads {
+        filters.push(Filter { operator, key, value: r.value(ty, rest)? });
     }
     Ok(Question { kind, names, flags, wanted: wanted.into_iter().map(|w| (w.0, w.1)).collect(), filters })
 }
@@ -190,13 +214,13 @@ fn record(action: u32, rest: impl FnOnce(Blob) -> Blob) -> Vec<u8> {
 fn complete() -> Vec<u8> {
     record(0, |b| b.d(1))
 }
-fn result(kind: u32, name: &str, properties: &[((Key, u32), Value)]) -> Vec<u8> {
+fn result(action: u32, kind: u32, name: &str, properties: &[((Key, u32), Value)]) -> Vec<u8> {
     fn pad(mut b: Blob) -> Blob {
         b.0.resize(b.0.len().next_multiple_of(4), 0);
         b
     }
     let there = |yes: bool| if yes { 0x2_0004 } else { 0 };
-    record(1, |b| {
+    record(action, |b| {
         let n = properties.len() as u32;
         let len = name.encode_utf16().count() as u32 + 1;
         let mut b = b.d(kind).d(there(true)).d(n).d(there(n != 0));
@@ -237,15 +261,17 @@ impl Thing {
             ((OF_INTERFACE, 3), Some(i)) => Some(truth(i.1)),
             ((OF_INTERFACE, 4), Some(i)) => Some((GUID, i.0.to_vec())),
             // An interface has nothing of its device but the name.
-            (k, Some(_)) if k != pnp::INSTANCE => None,
+            (k, Some(_)) if k != pnp::INSTANCE => swdevice::of_interface(&self.name, k),
             _ => pnp::about(&self.device, key).ok(),
         }
     }
     fn keys(&self) -> Vec<Key> {
-        match self.interface {
-            Some(_) => vec![(OF_INTERFACE, 3), (OF_INTERFACE, 4), pnp::INSTANCE],
-            None => pnp::keys().collect(),
-        }
+        let (mut keys, given) = match self.interface {
+            Some(_) => (vec![(OF_INTERFACE, 3), (OF_INTERFACE, 4), pnp::INSTANCE], swdevice::keys_of_interface(&self.name)),
+            None => (pnp::keys().collect(), swdevice::with(&self.name, |d| d.keys()).unwrap_or_default()),
+        };
+        keys.extend(given.into_iter().filter(|k| !keys.contains(k)).collect::<Vec<_>>());
+        keys
     }
 }
 
@@ -351,8 +377,11 @@ fn group(f: &mut std::slice::Iter<Filter>, end: u32, any: bool, value: &dyn Fn(K
     r
 }
 
-fn results(q: &Question) -> Vec<Vec<u8>> {
-    let mut all = vec![];
+/// What there is for a question: names and properties.
+type Found = BTreeMap<String, Vec<((Key, u32), Value)>>;
+
+fn results(q: &Question) -> Found {
+    let mut all = Found::new();
     for t in things(q.kind) {
         let named = |n: &Vec<String>| n.iter().any(|n| n.eq_ignore_ascii_case(&t.name));
         if !q.names.as_ref().is_none_or(named) || !group(&mut q.filters.iter(), !0, false, &|k| t.value(k)) {
@@ -363,10 +392,18 @@ fn results(q: &Question) -> Vec<Vec<u8>> {
         } else {
             q.wanted.iter().map(|w| (*w, t.value(w.0).unwrap_or((EMPTY, vec![])))).collect()
         };
-        all.push(result(t.kind, &t.name, &properties));
+        all.insert(t.name, properties);
     }
-    all.push(complete());
     all
+}
+/// Records that lead from what was there to what is.
+fn steps(kind: u32, old: &Found, new: &Found) -> Vec<Vec<u8>> {
+    let gone = old.keys().filter(|n| !new.contains_key(*n)).map(|n| result(REMOVED, kind, n, &[]));
+    let others = new.iter().filter_map(|(n, p)| match old.get(n) {
+        None => Some(result(ADDED, kind, n, p)),
+        Some(before) => (before != p).then(|| result(CHANGED, kind, n, p)),
+    });
+    gone.chain(others).collect()
 }
 
 /// As many records as fit, and what to do next.
@@ -385,6 +422,9 @@ fn answer(records: &mut VecDeque<Vec<u8>>, room: usize) -> Vec<u8> {
 
 #[derive(Default)]
 struct State {
+    question: Question,
+    /// What the program knows of or will when it has fetched all.
+    known: Found,
     /// What has not been fetched, once the query has started.
     records: Option<VecDeque<Vec<u8>>>,
     /// Requests for changes.
@@ -409,9 +449,10 @@ pub fn open(cx: &mut Cx, path: &str, options: u32) -> Result<Option<Status>> {
     if !path.eq_ignore_ascii_case(PATH) {
         return Ok(None);
     }
-    let q = Query { io: Io::new(options), state: Mutex::default() };
+    let q = Arc::new(Query { io: Io::new(options), state: Mutex::default() });
+    km::pnp::queries().lock().push(Arc::downgrade(&q));
     let flags = Attributes::read(cx.a(2)).handle();
-    cx.put(0, ob::create_as(Object::Query(q.into()), None, cx.d(1), flags)?.0);
+    cx.put(0, ob::create_as(Object::Query(q), None, cx.d(1), flags)?.0);
     // FILE_OPENED
     cx.put(3, [0u64, 1]);
     Ok(Some(SUCCESS))
@@ -422,6 +463,35 @@ pub fn closed(t: &mut Tables, q: &Query) {
     for r in waiting {
         r.settle(CANCELLED, 0, &[]);
         io::finish_in(t, &r);
+    }
+}
+
+/// Devices have come, changed or gone: tells those who wait.
+pub fn changed() {
+    let all: Vec<_> = {
+        let mut all = km::pnp::queries().lock();
+        all.retain(|q| q.strong_count() != 0);
+        all.iter().filter_map(|q| q.upgrade()).collect()
+    };
+    for q in all {
+        let mut s = q.state.lock();
+        if s.question.flags & CHANGES == 0 || s.records.is_none() {
+            continue;
+        }
+        let now = results(&s.question);
+        let new = steps(s.question.kind, &s.known, &now);
+        s.known = now;
+        let State { records: Some(records), waiting, .. } = &mut *s else { continue };
+        records.extend(new);
+        let mut done = vec![];
+        while !records.is_empty() && !waiting.is_empty() {
+            let r = waiting.remove(0);
+            let b = answer(records, r.len);
+            r.settle(SUCCESS, b.len() as u64, &b);
+            done.push(r);
+        }
+        drop(s);
+        io::finish(done);
     }
 }
 
@@ -441,18 +511,27 @@ pub fn control(cx: &mut Cx, q: &Arc<Query>) -> Result<Status> {
                     return c.end(cx, Err(e));
                 }
             };
+            // Under the lock, so that no change is missed.
+            let mut s = q.state.lock();
             let found = results(&asked);
-            note!("query for devices of kind {} {:?}: {} found", asked.kind, asked.names, found.len() - 1);
+            note!("query for devices of kind {} {:?}: {} found", asked.kind, asked.names, found.len());
             for f in &asked.filters {
                 note!("  by {:#x} {:02x?} {:02x?}", f.operator, f.key, f.value);
             }
-            q.state.lock().records = Some(found.into());
+            let mut records = steps(asked.kind, &Found::new(), &found);
+            records.push(complete());
+            *s = State { question: asked, known: found, records: Some(records.into()), waiting: std::mem::take(&mut s.waiting) };
         }
         FETCH => {}
-        // Nothing changes, so it ends with the query.
         WAIT => {
             return c.run(cx, q.clone(), (out, room), (None, false), |r| {
-                q.state.lock().waiting.extend(r.cloned());
+                let mut s = q.state.lock();
+                if let Some(records) = s.records.as_mut().filter(|r| !r.is_empty()) {
+                    let b = answer(records, room);
+                    unsafe { vm::store(out, &b) };
+                    return Ok((SUCCESS, b.len() as u64));
+                }
+                s.waiting.extend(r.cloned());
                 Err(PENDING)
             });
         }
@@ -496,7 +575,7 @@ mod tests {
 
     #[test]
     fn records_are_read_back() {
-        let r = result(DEVICE, "ab", &[((([7; 16], 2), 0), (TEXT, wide("x\0"))), ((([8; 16], 3), 0), (EMPTY, vec![]))]);
+        let r = result(ADDED, DEVICE, "ab", &[((([7; 16], 2), 0), (TEXT, wide("x\0"))), ((([8; 16], 3), 0), (EMPTY, vec![]))]);
         assert_eq!((r.len() % 8, r.len()), (0, 8 + u32::from_le_bytes(r[..4].try_into().unwrap()) as usize));
         let mut b = Reader { b: &r[8..], at: 0 };
         let head: Vec<_> = (0..7).map(|_| b.number().unwrap()).collect();
@@ -518,6 +597,17 @@ mod tests {
         assert!(is(&[mark(OR), no(), yes(), mark(OR + END), yes()]));
         assert!(!is(&[mark(NONE_OF), yes(), mark(NONE_OF + END)]) && is(&[filter(2 | NOT, NUMBER, &[1; 4])]));
         assert!(is(&[filter(7, TEXT, &wide("Mo"))]) && is(&[filter(9, TEXT, &wide("us"))]));
+    }
+
+    #[test]
+    fn changes_are_steps() {
+        let with = |all: &[(&str, u8)]| -> Found {
+            all.iter().map(|(n, v)| (n.to_string(), vec![((([7; 16], 2), 0), (NUMBER, vec![*v; 4]))])).collect()
+        };
+        let (old, new) = (with(&[("a", 1), ("b", 1), ("c", 1)]), with(&[("b", 2), ("c", 1), ("d", 1)]));
+        let actions: Vec<_> = steps(DEVICE, &old, &new).iter().map(|r| r[12]).collect();
+        assert_eq!(actions, [REMOVED, CHANGED, ADDED].map(|a| a as u8));
+        assert!(steps(DEVICE, &new, &new).is_empty());
     }
 
     #[test]

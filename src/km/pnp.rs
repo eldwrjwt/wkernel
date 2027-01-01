@@ -6,8 +6,11 @@ use crate::{
     kernel::kernel,
     lock::Mutex,
     nt::{
+        devquery::Query,
         input::{KINDS, Kind, answer},
-        section, ustr,
+        section,
+        swdevice::Software,
+        ustr,
     },
     ob::{Object, tables},
     status::*,
@@ -15,7 +18,10 @@ use crate::{
 };
 use std::{
     os::fd::AsRawFd,
-    sync::atomic::{AtomicU64, Ordering::*},
+    sync::{
+        Weak,
+        atomic::{AtomicU64, Ordering::*},
+    },
 };
 
 /// Something a device offers, for others to find.
@@ -51,30 +57,43 @@ pub struct Pnp {
     nodes: Mutex<Vec<Node>>,
     interfaces: Mutex<Vec<Interface>>,
     listeners: Mutex<Vec<Listener>>,
+    /// Devices that programs have made.
+    software: Mutex<Vec<Software>>,
+    /// Those who look for devices.
+    queries: Mutex<Vec<Weak<Query>>>,
     extensions: Mutex<Vec<(u64, u64, u64)>>,
     /// The section behind the screen.
     screen: AtomicU64,
 }
-/// Devices by instance, each with the name of its driver.
+/// Devices by instance, each with the name of its driver, if it has one.
 pub fn devices() -> Vec<(String, String)> {
-    let all = pnp().nodes.lock();
-    all.iter().map(|n| (format!(r"ROOT\{}\0000", n.name.to_uppercase()), n.name.clone())).collect()
+    let of = |n: &Node| (format!(r"ROOT\{}\0000", n.name.to_uppercase()), n.name.clone());
+    let mut all: Vec<_> = pnp().nodes.lock().iter().map(of).collect();
+    all.extend(pnp().software.lock().iter().map(|d| (d.name.clone(), String::new())));
+    all
 }
 /// The class of a device by its instance.
 pub fn class_of(name: &str) -> Option<Class> {
-    let node = name.split('\\').nth(1)?;
+    let node = name.strip_prefix(r"ROOT\")?.split('\\').next()?;
     pnp().nodes.lock().iter().find(|n| n.name.eq_ignore_ascii_case(node)).map(|n| n.class)
 }
 /// What devices offer of a class, as programs open it, and whether it can be used now.
 pub fn offers(class: &[u8; 16]) -> Vec<(String, bool)> {
-    let all = pnp().interfaces.lock();
-    let text = |i: &Interface| i.link.replacen(r"\??\", r"\\?\", 1);
-    all.iter().filter(|i| i.class == *class).map(|i| (text(i), i.on)).collect()
+    interfaces().into_iter().filter(|i| i.1 == *class).map(|i| (i.0, i.2)).collect()
 }
 /// All that devices offer, and the classes.
 pub fn interfaces() -> Vec<(String, [u8; 16], bool)> {
-    let all = pnp().interfaces.lock();
-    all.iter().map(|i| (i.link.replacen(r"\??\", r"\\?\", 1), i.class, i.on)).collect()
+    let of = |i: &Interface| (i.link.replacen(r"\??\", r"\\?\", 1), i.class, i.on);
+    let mut all: Vec<_> = pnp().interfaces.lock().iter().map(of).collect();
+    let software = pnp().software.lock();
+    all.extend(software.iter().flat_map(|d| &d.interfaces).map(|i| (i.link.clone(), i.class, i.on)));
+    all
+}
+pub fn software() -> &'static Mutex<Vec<Software>> {
+    &pnp().software
+}
+pub fn queries() -> &'static Mutex<Vec<Weak<Query>>> {
+    &pnp().queries
 }
 fn pnp() -> &'static Pnp {
     &state().pnp
@@ -95,7 +114,7 @@ const DEVICE_CONTROL: u8 = 14;
 fn guid(p: u64) -> [u8; 16] {
     unsafe { vm::read(p) }
 }
-fn braces(g: &[u8; 16]) -> String {
+pub fn braces(g: &[u8; 16]) -> String {
     let n = |r: std::ops::Range<usize>| g[r].iter().rev().map(|b| format!("{b:02x}")).collect::<String>();
     let m = |r: std::ops::Range<usize>| g[r].iter().map(|b| format!("{b:02x}")).collect::<String>();
     format!("{{{}-{}-{}-{}-{}}}", n(0..4), n(4..6), n(6..8), m(8..10), m(10..16))

@@ -34,6 +34,7 @@ pub enum Object {
     Input(Arc<crate::nt::input::End>),
     /// A search for devices.
     Query(Arc<crate::nt::devquery::Query>),
+    Software(Arc<crate::nt::swdevice::Maker>),
     Section(Arc<Section>),
     Event { manual: bool, signaled: bool },
     Mutant { owner: u32, count: u32, abandoned: bool },
@@ -71,9 +72,13 @@ pub enum Object {
 impl Object {
     pub fn kind(&self) -> &'static str {
         match self {
-            Object::File(_) | Object::Pipe(_) | Object::Console(_) | Object::Socket(_) | Object::Input(_) | Object::Query(_) => {
-                "File"
-            }
+            Object::File(_)
+            | Object::Pipe(_)
+            | Object::Console(_)
+            | Object::Socket(_)
+            | Object::Input(_)
+            | Object::Query(_)
+            | Object::Software(_) => "File",
             Object::Section(_) => "Section",
             Object::Event { .. } => "Event",
             Object::Mutant { .. } => "Mutant",
@@ -89,7 +94,7 @@ impl Object {
             Object::Job(_) => "Job",
             Object::Port(_) => "ALPC Port",
             Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => "Key",
-            Object::Transaction(_) => "RegistryTransaction",
+            Object::Transaction(t) => t.kind(),
             Object::Token(_) => "Token",
             Object::Opaque(k) | Object::Driver(k) | Object::Trace(k) | Object::Held(k, _) => k,
         }
@@ -103,6 +108,7 @@ impl Object {
             Object::Socket(s) => Some(&s.io),
             Object::Input(e) => Some(&e.io),
             Object::Query(q) => Some(&q.io),
+            Object::Software(m) => Some(&m.io),
             _ => None,
         }
     }
@@ -377,6 +383,7 @@ impl Tables {
             Object::Socket(_) => r"\Device\Afd".into(),
             Object::Input(e) => e.kind.device().into(),
             Object::Query(_) => crate::nt::devquery::PATH.into(),
+            Object::Software(_) => crate::nt::swdevice::PATH.into(),
             Object::Directory { path } => path.clone(),
             _ => String::new(),
         }
@@ -493,6 +500,7 @@ impl Tables {
                     done.iter().for_each(|r| crate::nt::io::finish_in(self, r));
                 }
                 Object::Query(q) => crate::nt::devquery::closed(self, &q),
+                Object::Software(m) => crate::nt::swdevice::closed(&m),
                 Object::File(f) => crate::nt::file::closed(self, &f),
                 Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => crate::nt::keywatch::closed(self, id),
                 Object::Transaction(t) => crate::nt::keywatch::abandoned(&t),
@@ -648,7 +656,12 @@ impl Tables {
             Object::Process(p) => p.exit.load(Acquire) != LAST,
             Object::Completion(c) => !c.state.lock().queue.is_empty(),
             Object::Port(p) => p.ready(),
-            Object::File(_) | Object::Pipe(_) | Object::Socket(_) | Object::Input(_) | Object::Query(_) => {
+            Object::File(_)
+            | Object::Pipe(_)
+            | Object::Socket(_)
+            | Object::Input(_)
+            | Object::Query(_)
+            | Object::Software(_) => {
                 self.slot(id).object.io().is_some_and(|io| io.signaled.load(Acquire))
             }
             Object::Console(e) => e.signaled(),

@@ -41,6 +41,18 @@ in the options count from `STATE`. Guests reach no other machine unless `--net` 
 For finding out what goes wrong there are `--trace` (every system call; slow), `--clock` (where
 the time goes) and breakpoints in the drivers, which `src/km/debug.rs` describes.
 
+When a service or program of Windows itself crashes, let Windows Error Reporting write a dump:
+
+    --set 'SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\DumpType=1'
+    --set 'SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\DumpFolder=C:\dumps'
+
+    scripts/dump.py STATE/up/dumps/NAME.dmp DIR
+
+prints the exception, the registers and the exact stack (x86-64). That needs Windows 11 or a
+Server with Windows Error Reporting; programs that end themselves leave no dump. Dumps contain
+memory of the guest: treat them like the files of Windows. Which services fail, and with which
+error, is in the guest's own event log, `Windows/System32/winevt/Logs/System.evtx`.
+
 ## Tests
 
     scripts/test.sh NANO OUT [CORE]

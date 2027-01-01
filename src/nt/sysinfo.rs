@@ -147,6 +147,16 @@ fn available() -> u64 {
     line.and_then(|l| l.trim().trim_end_matches(" kB").parse::<u64>().ok()).unwrap_or(1 << 20) << 10
 }
 
+/// A new GUID of random bits, marked as such.
+pub fn random_guid() -> [u8; 16] {
+    let mut g = [0; 16];
+    let n = unsafe { libc::getrandom(g.as_mut_ptr().cast(), 16, 0) };
+    assert!(n == 16, "the host has no random numbers");
+    g[7] = g[7] & 0xF | 0x40;
+    g[8] = g[8] & 0x3F | 0x80;
+    g
+}
+
 /// BOOT_ENTROPY_NT_RESULT: what each of ten sources gave at the start, and a seed for the kernel's
 /// cryptography. There is one source, the host's generator.
 fn entropy() -> Blob {

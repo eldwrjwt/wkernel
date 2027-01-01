@@ -80,6 +80,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             Object::Socket(s) => afd::control(cx, &s),
             Object::Input(_) => io::at_once(cx, input::control),
             Object::Query(q) => devquery::control(cx, &q),
+            Object::Software(m) => super::swdevice::control(cx, &m),
             _ => io::at_once(cx, control),
         }
     }),
@@ -133,7 +134,22 @@ pub(super) fn metadata(host: &Path) -> Result<Metadata> {
     host.metadata().map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
 }
 
+/// Files take no part in transactions. Who has set one for the thread must not take for undone
+/// later what is done at once.
+fn no_transaction() -> Result<()> {
+    const CURRENT: u64 = 0x17B8;
+    // STATUS_RM_NOT_ACTIVE: the file system does not have them.
+    const NOT_STARTED: Status = 0xC019_0005;
+    let teb = crate::kernel::thread().teb;
+    if teb == 0 || crate::km::is_caller() || unsafe { vm::read::<u64>(teb + CURRENT) } == 0 {
+        return Ok(());
+    }
+    gap!("a file is used in a transaction");
+    Err(NOT_STARTED)
+}
+
 fn by_name(oa: u64) -> Result<Metadata> {
+    no_transaction()?;
     let path = fs::by_letter(Attributes::read(oa).full()?.ok_or(OBJECT_NAME_INVALID)?);
     note!("path {path}");
     metadata(&fs::resolve(&path)?)
@@ -158,6 +174,7 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
     if let Some(s) = pipe::open(cx, disposition, options)? {
         return Ok(s);
     }
+    no_transaction()?;
     let access = cx.d(1);
     let path = fs::by_letter(Attributes::read(cx.a(2)).full()?.ok_or(OBJECT_NAME_INVALID)?);
     note!("path {path}");
@@ -165,6 +182,9 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
         return Ok(s);
     }
     if let Some(s) = devquery::open(cx, &path, options)? {
+        return Ok(s);
+    }
+    if let Some(s) = super::swdevice::open(cx, &path, options)? {
         return Ok(s);
     }
     // Stands in for the directories of the mailslot file system.

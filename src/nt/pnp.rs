@@ -1,5 +1,5 @@
-//! What programs ask the plug and play manager. There are only the devices that drivers
-//! report, and none ever comes or goes.
+//! What programs ask the plug and play manager. There are the devices that drivers report,
+//! which stay, and those that programs make.
 use super::{
     Blob, Cx,
     devquery::{self, GUID, Key, NUMBER, TEXT, TRUTH, Value},
@@ -7,7 +7,7 @@ use super::{
     etw::guid,
     put,
     registry::registry,
-    wnf,
+    swdevice, wnf,
 };
 use crate::{km::pnp, ob::{self, Object}, status::*, vm::{self, read}};
 use wk_registry::utf16;
@@ -32,11 +32,11 @@ const LOCATE: u32 = 0x47_0843;
 /// After REGISTER: from now on.
 const LISTEN: u32 = 0x47_080C;
 /// What is known about devices, by name.
-const ENUM: &str = r"\Registry\Machine\System\CurrentControlSet\Enum";
+pub const ENUM: &str = r"\Registry\Machine\System\CurrentControlSet\Enum";
 /// The parent, a child or the next sibling of a device.
 const RELATION: u32 = 0x47_0823;
 /// DELETE_PENDING, which programs take for the answer that there is no such device.
-const NO_SUCH_DEVICE: Status = 0xC000_0056;
+const GONE: Status = 0xC000_0056;
 /// The device that all others are below.
 const ROOT: &str = r"HTREE\ROOT\0";
 
@@ -124,23 +124,34 @@ const MACHINE: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 const STATE: [u8; 16] = [0xC5, 0xA6, 0x40, 0x43, 0xFA, 0x93, 0x06, 0x47, 0x97, 0x2C, 0x7B, 0x64, 0x80, 0x08, 0xA5, 0xA7];
 const STATUS: Key = (STATE, 2);
 const PROBLEM: Key = (STATE, 3);
+/// The device it is below.
+const PARENT: Key = (STATE, 8);
 /// Has its driver and has started, and was not found by a bus.
 const WORKS: u32 = 0x0180_000B;
 
 /// The device with this name, or which offers the interface with it, and its driver.
 fn by_name(name: &str) -> Result<(String, String)> {
     let plain = name.trim_start_matches(r"\\?\").replace('#', r"\");
-    pnp::devices().into_iter().find(|d| below(&plain, &d.0)).ok_or(NO_SUCH_DEVICE)
+    pnp::devices().into_iter().find(|d| below(&plain, &d.0)).ok_or(GONE)
 }
-/// The relative of a device by its kind: 1, 2 or 3 as at RELATION. All are below the root.
-fn relative(all: &[String], name: &str, kind: u32) -> Option<String> {
-    let place = all.iter().position(|d| d.eq_ignore_ascii_case(name));
+/// The relative of a device by its kind: 1, 2 or 3 as at RELATION. Each comes with its parent.
+fn relative(all: &[(String, String)], name: &str, kind: u32) -> Option<String> {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || is_root(a) && is_root(b);
+    let place = all.iter().position(|d| same(&d.0, name));
     match (kind, place) {
-        (1, Some(_)) => Some(ROOT.into()),
-        (2, None) if is_root(name) => all.first().cloned(),
-        (3, Some(i)) => all.get(i + 1).cloned(),
+        (1, Some(i)) => Some(all[i].1.clone()),
+        (2, _) => all.iter().find(|d| same(&d.1, name)).map(|d| d.0.clone()),
+        (3, Some(i)) => all[i + 1..].iter().find(|d| same(&d.1, &all[i].1)).map(|d| d.0.clone()),
         _ => None,
     }
+}
+/// The parent of a device.
+fn parent(name: &str) -> String {
+    swdevice::with(name, |d| d.parent.clone()).unwrap_or_else(|| ROOT.into())
+}
+/// Whether there is a device with a name.
+pub fn is_there(name: &str) -> bool {
+    is_root(name) || pnp::devices().iter().any(|d| d.0.eq_ignore_ascii_case(name))
 }
 fn is_root(name: &str) -> bool {
     name.to_uppercase().starts_with(r"HTREE\ROOT\")
@@ -162,22 +173,27 @@ fn value(device: &(String, String), number: u32) -> Result<(u32, Vec<u8>)> {
     let found = r.open_key(None, &utf16(&path), false).and_then(|k| r.value(k, &utf16(name)).map(|v| (v.ty, v.data.to_vec())));
     match found {
         Ok(v) => Ok(v),
-        Err(_) if name == "Service" => text(&device.1),
+        Err(_) if name == "Service" && !device.1.is_empty() => text(&device.1),
         Err(_) => Err(NOT_FOUND),
     }
 }
 /// A property of a device by its key, with its type.
 pub fn about(device: &(String, String), key: Key) -> Result<Value> {
     let class = || pnp::class_of(&device.0).ok_or(NOT_FOUND);
+    if let Some(v) = swdevice::with(&device.0, |d| d.property(key)).flatten() {
+        return Ok(v);
+    }
     match key {
         // The bus that reports it says so; the registry may know more.
         (GENERAL, 9) => Ok((TEXT, Blob::default().wide(class()?.0).w(0).0)),
         (GENERAL, CLASS) => Ok((GUID, guid(class()?.1).ok_or(NOT_FOUND)?.to_vec())),
         INSTANCE => Ok((TEXT, Blob::default().wide(&device.0).w(0).0)),
-        PRESENT | IN_MACHINE => Ok((TRUTH, vec![0xFF])),
-        CONTAINER => Ok((GUID, MACHINE.to_vec())),
-        STATUS => Ok((NUMBER, WORKS.to_le_bytes().to_vec())),
-        PROBLEM => Ok((NUMBER, vec![0; 4])),
+        PRESENT => Ok((TRUTH, vec![0xFF])),
+        IN_MACHINE => Ok((TRUTH, vec![if container(&device.0) == MACHINE { 0xFF } else { 0 }])),
+        CONTAINER => Ok((GUID, container(&device.0).to_vec())),
+        PARENT => Ok((TEXT, Blob::default().wide(&parent(&device.0)).w(0).0)),
+        STATUS => Ok((NUMBER, condition(&device.0).0.to_le_bytes().to_vec())),
+        PROBLEM => Ok((NUMBER, condition(&device.0).1.to_le_bytes().to_vec())),
         (GENERAL, n @ 2..) => {
             let (ty, data) = value(device, n - 1)?;
             Ok(match ty {
@@ -189,6 +205,13 @@ pub fn about(device: &(String, String), key: Key) -> Result<Value> {
         }
         _ => Err(NOT_FOUND),
     }
+}
+fn container(name: &str) -> [u8; 16] {
+    swdevice::with(name, |d| d.container()).flatten().unwrap_or(MACHINE)
+}
+/// The state of a device and what is wrong with it.
+fn condition(name: &str) -> (u32, u32) {
+    swdevice::with(name, |d| d.condition()).unwrap_or((WORKS, 0))
 }
 /// The keys that a device can have properties for.
 pub fn keys() -> impl Iterator<Item = Key> {
@@ -204,14 +227,13 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             put(out, wnf::temporary());
             Ok((SUCCESS, 8))
         }
-        // Nothing changes, so there is nothing to begin with.
+        // There is nothing to begin with.
         ("cmnotify", LISTEN) => Ok((SUCCESS, 0)),
         // The size, flags, a kind, and the name. If the flags say 2, the registry is enough.
         ("cmapi", LOCATE) if cx.d(7) >= 0x28 && room >= 8 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let known = || registry().open_key(None, &utf16(&format!(r"{ENUM}\{name}")), false).is_ok();
-            let there = is_root(&name)
-                || pnp::devices().iter().any(|d| d.0.eq_ignore_ascii_case(&name))
+            let there = is_there(&name)
                 || unsafe { read::<u32>(input + 4) } & 2 != 0 && known();
             note!("device {name} is {}", if there { "there" } else { "not there" });
             put(out, [8, if there { SUCCESS } else { OBJECT_NAME_NOT_FOUND }]);
@@ -221,8 +243,8 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
         ("cmapi", RELATION) if cx.d(7) >= 0x28 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let kind = unsafe { read(input + 0x1C) };
-            let all: Vec<_> = pnp::devices().into_iter().map(|d| d.0).collect();
-            let found = relative(&all, &name, kind).ok_or(NO_SUCH_DEVICE);
+            let all: Vec<_> = pnp::devices().into_iter().map(|d| (parent(&d.0), d.0)).map(|(p, d)| (d, p)).collect();
+            let found = relative(&all, &name, kind).ok_or(GONE);
             note!("relative {kind} of {name}: {found:x?}");
             answer(out, &property(found.map(|n| (0, Blob::default().wide(&n).w(0).0)), room as usize))
         }
@@ -276,7 +298,10 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             let (group, number): ([u8; 16], u32) = unsafe { (read(input + 0x1C), read(input + 0x2C)) };
             let found = match unsafe { read(input + 8) } {
                 kind if driverdb::is_kind(kind) => driverdb::property(kind, &name, &group, number),
-                _ => by_name(&name).and_then(|d| about(&d, (group, number))),
+                _ => match swdevice::of_interface(&name, (group, number)) {
+                    Some(v) => Ok(v),
+                    None => by_name(&name).and_then(|d| about(&d, (group, number))),
+                },
             };
             note!("property {group:02x?} {number} of {name}: {:x?}", found.as_ref().map(|f| f.0));
             answer(out, &property(found, room as usize))
@@ -291,12 +316,12 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
         ("cmapi", CONDITION) if cx.d(7) >= 0x28 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             note!("condition of {name}");
-            let (status, flags) = match by_name(&name) {
-                Ok(_) => (SUCCESS, WORKS),
-                Err(_) if is_root(&name) => (SUCCESS, 0x0180_000A),
-                Err(e) => (e, 0),
+            let (status, (flags, problem)) = match by_name(&name) {
+                Ok(d) => (SUCCESS, condition(&d.0)),
+                Err(_) if is_root(&name) => (SUCCESS, (0x0180_000A, 0)),
+                Err(e) => (e, (0, 0)),
             };
-            answer(out, &Blob::default().d(0x14).d(status).d(flags).d(0).d(0).0)
+            answer(out, &Blob::default().d(0x14).d(status).d(flags).d(problem).d(0).0)
         }
         _ => {
             gap!("plug and play request {code:#x} on {device}");
@@ -328,11 +353,13 @@ mod tests {
 
     #[test]
     fn devices_are_siblings_below_the_root() {
-        let all = [r"ROOT\A\0000", r"ROOT\B\0000"].map(String::from);
+        let (a, b, below) = (r"ROOT\A\0000", r"ROOT\B\0000", r"SWD\C\D");
+        let all = [(a, ROOT), (below, a), (b, ROOT)].map(|(d, p)| (d.to_string(), p.to_string()));
         let of = |name: &str, kind| relative(&all, name, kind);
-        assert_eq!((of(&all[1], 1), of(ROOT, 1)), (Some(ROOT.into()), None));
-        assert_eq!((of(ROOT, 2), of(&all[0], 2)), (Some(all[0].clone()), None));
-        assert_eq!((of(r"root\a\0000", 3), of(&all[1], 3)), (Some(all[1].clone()), None));
+        let is = |name: &str| Some(name.to_string());
+        assert_eq!((of(b, 1), of(ROOT, 1), of(below, 1)), (is(ROOT), None, is(a)));
+        assert_eq!((of(ROOT, 2), of(a, 2), of(b, 2)), (is(a), is(below), None));
+        assert_eq!((of(r"root\a\0000", 3), of(b, 3), of(below, 3)), (is(b), None, None));
     }
 
     #[test]

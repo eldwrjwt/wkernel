@@ -5,7 +5,7 @@
 //!
 //! Lock order: the registry or the object tables, then the list of watches.
 use super::{
-    Attributes, Cx, Handler, put,
+    Attributes, Blob, Cx, Handler, put,
     registry::{key, registry},
     sync,
 };
@@ -14,6 +14,7 @@ use crate::{
     lock::Mutex,
     ob::{self, How, ObjId, Object, Tables, tables},
     status::*,
+    vm,
 };
 use std::sync::{
     Arc,
@@ -208,9 +209,25 @@ fn notify(cx: &mut Cx, others: Vec<KeyId>, at: usize) -> Result<Status> {
 // ---- transactions -----------------------------------------------------
 
 /// Changes of a transaction are made at once and undone if it is given up. Others can see them
-/// before it is committed, which on NT they cannot.
+/// before it is committed, which on NT they cannot. Those of the kernel transaction manager are
+/// the same with a name of their own; only the registry takes part in them, no files.
 #[derive(Default)]
-pub struct Transaction(Mutex<(bool, Vec<Undo>)>);
+pub struct Transaction {
+    state: Mutex<(Outcome, Vec<Undo>)>,
+    managed: Option<Managed>,
+}
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Outcome {
+    #[default]
+    Open = 1,
+    Committed,
+    Aborted,
+}
+/// What the transaction manager knows of one: its GUID and what the maker says.
+struct Managed {
+    id: [u8; 16],
+    description: String,
+}
 
 pub enum Undo {
     /// What the value was, if it was there.
@@ -263,19 +280,29 @@ impl Undo {
 }
 
 impl Transaction {
+    pub fn kind(&self) -> &'static str {
+        if self.managed.is_some() { MANAGED } else { OF_REGISTRY }
+    }
     pub fn check(&self) -> Result<()> {
-        if self.0.lock().0 { Err(NOT_ACTIVE) } else { Ok(()) }
+        if self.state.lock().0 == Outcome::Open { Ok(()) } else { Err(NOT_ACTIVE) }
     }
     pub fn did(&self, u: Undo) {
-        self.0.lock().1.push(u);
+        self.state.lock().1.push(u);
     }
     /// Ends it; what there is to undo.
-    fn end(&self) -> Result<Vec<Undo>> {
-        let mut s = self.0.lock();
-        if std::mem::replace(&mut s.0, true) { Err(NOT_ACTIVE) } else { Ok(std::mem::take(&mut s.1)) }
+    fn end(&self, how: Outcome) -> Result<Vec<Undo>> {
+        let mut s = self.state.lock();
+        if s.0 != Outcome::Open {
+            return Err(NOT_ACTIVE);
+        }
+        s.0 = how;
+        Ok(std::mem::take(&mut s.1))
+    }
+    fn commit(&self) -> Result<Status> {
+        self.end(Outcome::Committed).map(|_| SUCCESS)
     }
     fn roll_back(&self) -> Result<Status> {
-        let all = self.end()?;
+        let all = self.end(Outcome::Aborted)?;
         undo(&mut registry(), all);
         Ok(SUCCESS)
     }
@@ -305,6 +332,65 @@ pub fn transaction(h: u64) -> Result<Arc<Transaction>> {
     }
 }
 
+/// The same only if it is of the kind that the call is for.
+fn of_kind(cx: &Cx, kind: &str) -> Result<Arc<Transaction>> {
+    match ob::get(cx.a(0))? {
+        Object::Transaction(t) if t.kind() == kind => Ok(t),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// NtCreateTransaction: after the attributes a GUID for it, a transaction manager, options, how
+/// isolated it is, when it is given up, and a description.
+fn create_managed(cx: &mut Cx) -> Result<Status> {
+    let (id, manager, timeout) = (cx.a(3), cx.a(4), cx.a(8));
+    if manager != 0 {
+        gap!("a transaction of a given transaction manager");
+        return Err(NOT_SUPPORTED);
+    }
+    if timeout != 0 && unsafe { vm::read::<i64>(timeout) } != 0 {
+        gap!("a transaction is not given up after a time");
+    }
+    let id = if id != 0 { unsafe { vm::read(id) } } else { super::sysinfo::random_guid() };
+    let description = super::ustr(cx.a(9));
+    note!("transaction {id:02x?} {description}");
+    sync::create(cx, Object::Transaction(Arc::new(Transaction { managed: Some(Managed { id, description }), ..Default::default() })))
+}
+
+fn about(cx: &mut Cx) -> Result<Status> {
+    let t = of_kind(cx, MANAGED)?;
+    let m = t.managed.as_ref().ok_or(OBJECT_TYPE_MISMATCH)?;
+    let outcome = t.state.lock().0;
+    let b = match cx.d(1) {
+        // TRANSACTION_BASIC_INFORMATION: the GUID, a state, which is normal, and the outcome.
+        0 => {
+            let mut b = Blob::default();
+            b.0.extend(m.id);
+            b.d(1).d(outcome as u32).0
+        }
+        // TRANSACTION_PROPERTIES_INFORMATION: isolation, a timeout, the outcome, the description.
+        1 => {
+            let n = 2 * m.description.encode_utf16().count() as u32;
+            Blob::default().d(0).d(0).q(0).d(outcome as u32).d(n).wide(&m.description).0
+        }
+        c => {
+            gap!("NtQueryInformationTransaction class {c}");
+            return Err(INVALID_INFO_CLASS);
+        }
+    };
+    if cx.a(4) != 0 {
+        cx.put(4, b.len() as u32);
+    }
+    if (cx.d(3) as usize) < b.len() {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    unsafe { vm::store(cx.a(2), &b) };
+    Ok(SUCCESS)
+}
+
+const MANAGED: &str = "TmTx";
+const OF_REGISTRY: &str = "RegistryTransaction";
+
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtNotifyChangeKey", |cx| notify(cx, vec![], 1)),
     ("NtNotifyChangeMultipleKeys", |cx| {
@@ -320,9 +406,20 @@ pub const TABLE: &[(&str, Handler)] = &[
         notify(cx, others, 3)
     }),
     ("NtCreateRegistryTransaction", |cx| sync::create(cx, Object::Transaction(Arc::default()))),
-    ("NtOpenRegistryTransaction", |cx| sync::open(cx, "RegistryTransaction")),
-    ("NtCommitRegistryTransaction", |cx| transaction(cx.a(0))?.end().map(|_| SUCCESS)),
-    ("NtRollbackRegistryTransaction", |cx| transaction(cx.a(0))?.roll_back()),
+    ("NtOpenRegistryTransaction", |cx| sync::open(cx, OF_REGISTRY)),
+    ("NtCommitRegistryTransaction", |cx| of_kind(cx, OF_REGISTRY)?.commit()),
+    ("NtRollbackRegistryTransaction", |cx| of_kind(cx, OF_REGISTRY)?.roll_back()),
+    ("NtCreateTransaction", create_managed),
+    ("NtOpenTransaction", |cx| {
+        if cx.a(3) != 0 {
+            gap!("a transaction is opened by its GUID");
+            return Err(NOT_SUPPORTED);
+        }
+        sync::open(cx, MANAGED)
+    }),
+    ("NtCommitTransaction", |cx| of_kind(cx, MANAGED)?.commit()),
+    ("NtRollbackTransaction", |cx| of_kind(cx, MANAGED)?.roll_back()),
+    ("NtQueryInformationTransaction", about),
 ];
 
 #[cfg(test)]

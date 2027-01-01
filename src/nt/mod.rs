@@ -36,6 +36,7 @@ pub mod process;
 pub mod registry;
 mod reparse;
 pub mod section;
+pub mod swdevice;
 mod sync;
 pub use sync::deadline;
 pub mod sysinfo;
