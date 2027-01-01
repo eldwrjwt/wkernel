@@ -5,11 +5,18 @@
 //! Consequence: after a fork both processes see the same heap, but each has its own copy of
 //! the statics that point into it. Anything mutable therefore lives in `kernel()`, never in
 //! a static that was filled before the fork.
-use crate::{arch, lock::RawLock};
+//!
+//! It has several parts, so that threads seldom wait for each other. Each part has chunks of
+//! the range, and a block goes back to the part it came from, whoever frees it. There are no
+//! caches of threads or processes, as what one of them has is lost when it is killed.
+use crate::{
+    arch,
+    lock::{self, RawLock},
+};
 use std::{
     alloc::{GlobalAlloc, Layout},
     ptr::null_mut,
-    sync::atomic::{AtomicPtr, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering::*},
 };
 
 /// Above the guest and inside a 39-bit address space.
@@ -19,11 +26,25 @@ const CLASSES: usize = 80;
 /// Freed blocks from this size on give their pages back.
 const LARGE: usize = 1 << 18;
 
+const CHUNK: usize = 1 << 20;
+const PARTS: usize = 32;
+
+/// Alone in its cache lines.
+#[repr(C, align(128))]
+struct Part {
+    lock: RawLock,
+    /// What is left of its newest chunk.
+    next: AtomicU64,
+    end: AtomicU64,
+    free: [AtomicPtr<Node>; CLASSES],
+}
 #[repr(C)]
 struct Head {
-    lock: RawLock,
+    /// Where the chunks end that are in use.
     next: AtomicU64,
-    free: [AtomicPtr<Node>; CLASSES],
+    parts: [Part; PARTS],
+    /// Which part each chunk belongs to.
+    owners: [AtomicU8; SIZE / CHUNK],
 }
 struct Node(*mut Node);
 
@@ -49,7 +70,7 @@ fn head() -> &'static Head {
             if m != p.cast() {
                 libc::abort();
             }
-            (*p).next.store((BASE + 4096) as u64, Relaxed);
+            (*p).next.store((BASE + size_of::<Head>()).next_multiple_of(CHUNK) as u64, Relaxed);
         }
         MAPPED.store(1, Release);
     }
@@ -71,6 +92,36 @@ fn class(l: Layout) -> (usize, usize) {
     if n <= half && l.align() <= 16 && half >= 48 { (2 * k - 1, half) } else { (2 * k, up) }
 }
 
+impl Head {
+    fn owner(&self, p: *mut u8) -> &Part {
+        &self.parts[self.owners[(p as usize - BASE) / CHUNK].load(Relaxed) as usize]
+    }
+
+    /// Room that was never used, a whole number of chunks; 0 if there is none.
+    fn chunks(&self, size: usize, part: usize) -> u64 {
+        let size = size.next_multiple_of(CHUNK) as u64;
+        let at = self.next.fetch_add(size, Relaxed);
+        if at + size > (BASE + SIZE) as u64 {
+            self.next.fetch_sub(size, Relaxed);
+            return 0;
+        }
+        for c in (at - BASE as u64) / CHUNK as u64..(at + size - BASE as u64) / CHUNK as u64 {
+            self.owners[c as usize].store(part as u8, Relaxed);
+        }
+        at
+    }
+
+    /// Takes the lock of a part, if possible of one that nobody is using.
+    fn part(&self) -> usize {
+        let first = lock::host_tid() as usize % PARTS;
+        let free = (0..4).map(|i| (first + i) % PARTS).find(|i| self.parts[*i].lock.try_lock());
+        free.unwrap_or_else(|| {
+            self.parts[first].lock.lock();
+            first
+        })
+    }
+}
+
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let (c, size) = class(l);
@@ -78,36 +129,49 @@ unsafe impl GlobalAlloc for Heap {
         if c >= CLASSES {
             return null_mut();
         }
-        h.lock.lock();
-        let n = h.free[c].load(Relaxed);
-        let p = if n.is_null() {
-            let align = (1u64 << size.trailing_zeros()).min(4096);
-            let at = (h.next.load(Relaxed) + align - 1) & !(align - 1);
-            if at + size as u64 > (BASE + SIZE) as u64 {
-                0
-            } else {
-                h.next.store(at + size as u64, Relaxed);
-                at
-            }
-        } else {
-            h.free[c].store(unsafe { (*n).0 }, Relaxed);
+        let i = h.part();
+        let part = &h.parts[i];
+        let n = part.free[c].load(Relaxed);
+        let p = if !n.is_null() {
+            part.free[c].store(unsafe { (*n).0 }, Relaxed);
             n as u64
+        } else if size > CHUNK / 4 {
+            h.chunks(size, i)
+        } else {
+            let align = (1u64 << size.trailing_zeros()).min(4096);
+            let mut at = part.next.load(Relaxed).next_multiple_of(align);
+            if at + size as u64 > part.end.load(Relaxed) {
+                at = h.chunks(CHUNK, i);
+                part.end.store(if at == 0 { 0 } else { at + CHUNK as u64 }, Relaxed);
+            }
+            part.next.store(if at == 0 { 0 } else { at + size as u64 }, Relaxed);
+            at
         };
-        h.lock.unlock();
+        part.lock.unlock();
         p as *mut u8
+    }
+
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { self.alloc(l) };
+        if !p.is_null() {
+            // The pages of large blocks are as new; only the first word may have been used.
+            let used = if class(l).1 >= LARGE { size_of::<Node>() } else { l.size() };
+            unsafe { p.write_bytes(0, used) };
+        }
+        p
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let (c, size) = class(l);
-        if size >= LARGE {
-            unsafe { libc::madvise(p.cast(), size, libc::MADV_REMOVE) };
+        if size >= LARGE && unsafe { libc::madvise(p.cast(), size, libc::MADV_REMOVE) } != 0 {
+            unsafe { p.write_bytes(0, size) };
         }
-        let h = head();
+        let part = head().owner(p);
         let n = p as *mut Node;
-        h.lock.lock();
-        unsafe { n.write(Node(h.free[c].load(Relaxed))) };
-        h.free[c].store(n, Relaxed);
-        h.lock.unlock();
+        part.lock.lock();
+        unsafe { n.write(Node(part.free[c].load(Relaxed))) };
+        part.free[c].store(n, Relaxed);
+        part.lock.unlock();
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
@@ -122,6 +186,62 @@ unsafe impl GlobalAlloc for Heap {
                 self.dealloc(p, l);
             }
             q
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_go_back_to_where_they_came_from() {
+        let l = Layout::from_size_align(3000, 8).unwrap();
+        let of = |p: usize| head().owners[(p - BASE) / CHUNK].load(Relaxed);
+        let all: Vec<usize> = (0..2000).map(|_| unsafe { HEAP.alloc(l) } as usize).collect();
+        let parts: Vec<u8> = all.iter().map(|p| of(*p)).collect();
+        for (i, p) in all.iter().enumerate() {
+            unsafe { (*p as *mut u8).write_bytes(i as u8, 3000) };
+        }
+        let (a, b) = (all.clone(), parts.clone());
+        let other = std::thread::spawn(move || {
+            for (i, p) in a.iter().enumerate() {
+                let p = *p as *mut u8;
+                assert!((0..3000).all(|n| unsafe { *p.add(n) } == i as u8));
+                unsafe { HEAP.dealloc(p, l) };
+            }
+            a.iter().zip(b).all(|(p, part)| of(*p) == part)
+        });
+        assert!(other.join().unwrap());
+    }
+
+    #[test]
+    fn zeroed_blocks_are_zero() {
+        for size in [100, 5000, LARGE, 3 * LARGE] {
+            let l = Layout::from_size_align(size, 16).unwrap();
+            for _ in 0..4 {
+                unsafe {
+                    let p = HEAP.alloc_zeroed(l);
+                    assert!(std::slice::from_raw_parts(p, size).iter().all(|b| *b == 0));
+                    p.write_bytes(0xAA, size);
+                    HEAP.dealloc(p, l);
+                }
+            }
+        }
+    }
+
+    /// A process that is killed while it has the locks does not stop the others.
+    #[test]
+    fn a_killed_process_leaves_the_heap_usable() {
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            lock::forget_tid();
+            head().parts.iter().for_each(|p| p.lock.lock());
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        }
+        unsafe { libc::waitpid(child, null_mut(), 0) };
+        for _ in 0..PARTS {
+            std::thread::spawn(|| drop(vec![1u8; 100])).join().unwrap();
         }
     }
 }

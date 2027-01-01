@@ -56,6 +56,11 @@ impl RawLock {
             self.contend(me);
         }
     }
+    /// Takes it only if it is free.
+    #[inline]
+    pub fn try_lock(&self) -> bool {
+        self.0.load(Relaxed) == 0 && self.0.compare_exchange(0, host_tid(), Acquire, Relaxed).is_ok()
+    }
     #[cold]
     fn contend(&self, me: u32) {
         for _ in 0..100 {
