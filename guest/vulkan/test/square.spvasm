@@ -1,0 +1,34 @@
+; Every number of the buffer becomes its index times itself plus 7.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %id %data
+OpExecutionMode %main LocalSize 64 1 1
+OpDecorate %id BuiltIn GlobalInvocationId
+OpDecorate %arr ArrayStride 4
+OpDecorate %buf Block
+OpMemberDecorate %buf 0 Offset 0
+OpDecorate %data DescriptorSet 0
+OpDecorate %data Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u = OpTypeInt 32 0
+%v3 = OpTypeVector %u 3
+%pin = OpTypePointer Input %v3
+%id = OpVariable %pin Input
+%arr = OpTypeRuntimeArray %u
+%buf = OpTypeStruct %arr
+%pbuf = OpTypePointer StorageBuffer %buf
+%data = OpVariable %pbuf StorageBuffer
+%pu = OpTypePointer StorageBuffer %u
+%zero = OpConstant %u 0
+%seven = OpConstant %u 7
+%main = OpFunction %void None %fn
+%l = OpLabel
+%g = OpLoad %v3 %id
+%x = OpCompositeExtract %u %g 0
+%q = OpIMul %u %x %x
+%r = OpIAdd %u %q %seven
+%p = OpAccessChain %pu %data %zero %x
+OpStore %p %r
+OpReturn
+OpFunctionEnd
