@@ -2,7 +2,7 @@
 //! Microsoft's calling convention is ours as long as the number of arguments is fixed, except
 //! that x18 belongs to the system: drivers and the functions of the Windows kernel find the
 //! processor's block there. Our code is compiled without regard for that, so it is set again
-//! on every way into theirs.
+//! on every way into theirs, and to what the host's libraries may want on every way back.
 use super::super::Part;
 use super::{CONTEXT_FULL, CONTEXT_SIZE, CTX_PC, CTX_SP, CTX_V, CTX_X0, FPSIMD_MAGIC, Frame, Machine, RECORDS, entry::*};
 use crate::vm;
@@ -158,6 +158,12 @@ wk_pcr: .zero {pcr_size}
     add x18, x18, #:tprel_hi12:wk_pcr, lsl #12
     add x18, x18, #:tprel_lo12_nc:wk_pcr
     .endm
+    // What is there in our code.
+    .macro wk_x18_back
+    mrs x18, tpidr_el0
+    add x18, x18, #:tprel_hi12:wk_ours, lsl #12
+    ldr x18, [x18, #:tprel_lo12_nc:wk_ours]
+    .endm
     .macro wk_push
     sub sp, sp, #160
     stp x19, x20, [sp, #0]
@@ -238,6 +244,7 @@ wk_export:
     stp x11, x12, [sp, #16]
     stp x13, x14, [sp, #32]
     stp x15, x17, [sp, #48]
+    wk_x18_back
     blr x16
     ldp x29, x30, [sp, #64]
     add sp, sp, #144
@@ -272,6 +279,7 @@ wk_call:
     ldp x6, x7, [x17, #48]
     wk_x18
     blr x16
+    wk_x18_back
     mov sp, x29
     ldp x29, x30, [sp], #16
     ret
@@ -295,6 +303,7 @@ wk_funclet:
     ldr x1, [x2, #80]
     wk_x18
     blr x16
+    wk_x18_back
     wk_pop
     ret
 
@@ -314,6 +323,7 @@ wk_zw:
     str xzr, [sp, {fp}]
     str x16, [sp, {number}]
     str xzr, [sp, {fast}]
+    wk_x18_back
     mov x0, sp
     bl {zw}
     add x17, sp, {machine}
@@ -360,6 +370,7 @@ wk_capture:
     mrs x10, fpsr
     str w9, [sp, #0x310]
     str w10, [sp, #0x314]
+    wk_x18_back
     mov x0, sp
     blr x15
     ldr x30, [sp, #0xF8]
@@ -395,6 +406,7 @@ wk_callout_return:
     // Where a system call goes on that came as a signal; its Entry is at sp.
     .balign 16
 wk_slow:
+    wk_x18_back
     mov x0, sp
     bl {slow}
 wk_leave:
@@ -451,8 +463,6 @@ unsafe extern "C" {
     fn wk_get_pcr() -> u64;
 }
 
-/// The guest finds its TEB in a register, and drivers do not look for it.
-pub fn set_teb(_: u64) {}
 /// Tells drivers that run in this host thread which of their threads it is.
 pub fn set_current_thread(_teb: u64, thread: u64) {
     unsafe { ((wk_get_pcr() + PCR_THREAD) as *mut u64).write(thread) }
@@ -746,6 +756,7 @@ impl Frame {
             std::ptr::copy_nonoverlapping(record.as_ptr(), r.cast(), record.len());
             self.set_x(0, at as u64);
             self.set_x(1, r as u64);
+            self.set_x(18, ours());
         }
         self.redirect(f as *const () as u64, at as u64);
     }

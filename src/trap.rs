@@ -78,8 +78,8 @@ fn handle(signals: &[c_int], h: Action) {
     unsafe {
         let mut sa: sigaction = zeroed();
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-        sa.sa_sigaction = h as *const () as usize;
         for s in signals {
+            sa.sa_sigaction = arch::handler(*s, h as *const () as usize);
             assert_eq!(sigaction(*s, &sa, null_mut()), 0);
         }
     }

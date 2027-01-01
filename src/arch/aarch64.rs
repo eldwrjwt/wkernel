@@ -63,8 +63,7 @@ const _: () = assert!(RECORDS == 288 && offset_of!(Machine, pstate) == 272);
 
 /// The registers of a guest thread that is in the kernel, by a signal or by a call.
 ///
-/// x18 holds the TEB. The signal frame keeps the guest's value, so the handler may use the
-/// register itself; bionic's shadow call stack will need an assembly entry that swaps it.
+/// x18 holds the TEB. The frame keeps the guest's value, as our code has another one there.
 pub struct Frame {
     m: *mut Machine,
     /// Of a system call that no `svc` made.

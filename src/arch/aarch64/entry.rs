@@ -8,6 +8,7 @@ use super::{Frame, kmode::Entry};
 use std::{
     arch::{asm, global_asm},
     mem::offset_of,
+    sync::atomic::{AtomicUsize, Ordering::Release},
 };
 
 /// Holds the address of `wk_entry`; see the x86-64 one.
@@ -17,19 +18,31 @@ pub const ENTRY_SLOT: u64 = 0x7FFE_0FF8;
 // way of wk_again: it only reads the Entry, which stays intact. Without that, a thread could
 // miss that it is to stop.
 //
+// Android's C library keeps return addresses on a second stack, and its place in x18, where the
+// guest has its TEB. So x18 is set to `wk_ours` on every way from the guest or a driver to our
+// code. Between functions of the library it is always the same for a host thread.
+//
 // The kernel is compiled for the same calling convention as the guest, so x19-x29 and d8-d15
 // are the guest's again when it is done. They are stored for those who look at them. x9-x17 do
 // not survive the call of a stub.
 global_asm!(
     r#"
     .section .tbss.wk,"awT",@nobits
-    .balign 8
-    .globl wk_stack, wk_poked
-    .hidden wk_stack, wk_poked
+    .balign 32                          // All in one page.
+    .globl wk_stack, wk_poked, wk_ours
+    .hidden wk_stack, wk_poked, wk_ours
     .type wk_stack, @object
     .type wk_poked, @object
+    .type wk_ours, @object
 wk_stack: .zero 8
 wk_poked: .zero 8
+wk_ours: .zero 8
+
+    .macro wk_our_x18
+    mrs x18, tpidr_el0
+    add x18, x18, #:tprel_hi12:wk_ours, lsl #12
+    ldr x18, [x18, #:tprel_lo12_nc:wk_ours]
+    .endm
 
     .text
     .globl wk_entry, wk_back, wk_left, wk_again
@@ -40,6 +53,7 @@ wk_entry:                               // x17 is the address of the stub.
     .cfi_undefined x30
     mrs x16, tpidr_el0
     add x16, x16, #:tprel_hi12:wk_stack, lsl #12
+    ldr x13, [x16, #:tprel_lo12_nc:wk_ours]
     ldr x16, [x16, #:tprel_lo12_nc:wk_stack]
     ldr w9, [x17, #8]
     mov x10, sp
@@ -55,6 +69,7 @@ wk_entry:                               // x17 is the address of the stub.
     stp x4, x5, [x16, #40]
     stp x6, x7, [x16, #56]
     stp x18, x19, [x16, #152]
+    mov x18, x13
     stp x20, x21, [x16, #168]
     stp x22, x23, [x16, #184]
     stp x24, x25, [x16, #200]
@@ -101,6 +116,7 @@ wk_left:
     b 2b
 
 wk_again:
+    wk_our_x18
     msr fpcr, xzr
     mrs x16, tpidr_el0
     add x16, x16, #:tprel_hi12:wk_poked, lsl #12
@@ -110,8 +126,36 @@ wk_again:
     b wk_back
     .cfi_endproc
 
-    .globl wk_get_stack, wk_set_stack, wk_set_poked
-    .hidden wk_get_stack, wk_set_stack, wk_set_poked
+    // Where the host lets a signal begin. What it interrupts may be the library, which is then
+    // somewhere further up on its second stack, of 8 KiB.
+    .globl wk_signal
+    .hidden wk_signal
+    .balign 16
+wk_signal:
+    mrs x9, tpidr_el0
+    add x9, x9, #:tprel_hi12:wk_ours, lsl #12
+    ldr x10, [x9, #:tprel_lo12_nc:wk_ours]
+    cbz x10, 1f
+    sub x11, x18, x10
+    cmp x11, #0x2000
+    csel x18, x18, x10, lo
+1:  adrp x9, {handlers}
+    add x9, x9, :lo12:{handlers}
+    ldr x9, [x9, w0, uxtw #3]
+    br x9
+
+    .globl wk_get_stack, wk_set_stack, wk_set_poked, wk_get_ours, wk_keep_ours
+    .hidden wk_get_stack, wk_set_stack, wk_set_poked, wk_get_ours, wk_keep_ours
+wk_get_ours:
+    mrs x9, tpidr_el0
+    add x9, x9, #:tprel_hi12:wk_ours, lsl #12
+    ldr x0, [x9, #:tprel_lo12_nc:wk_ours]
+    ret
+wk_keep_ours:
+    mrs x9, tpidr_el0
+    add x9, x9, #:tprel_hi12:wk_ours, lsl #12
+    str x18, [x9, #:tprel_lo12_nc:wk_ours]
+    ret
 wk_get_stack:
     mrs x9, tpidr_el0
     add x9, x9, #:tprel_hi12:wk_stack, lsl #12
@@ -136,6 +180,7 @@ wk_set_poked:
     v8 = const offset_of!(Entry, fp.v) - offset_of!(Entry, m) + 128,
     call = sym call,
     again = sym again,
+    handlers = sym HANDLERS,
 );
 
 unsafe extern "C" {
@@ -146,6 +191,27 @@ unsafe extern "C" {
     fn wk_get_stack() -> *mut Entry;
     fn wk_set_stack(e: *mut Entry);
     fn wk_set_poked();
+    fn wk_signal();
+    fn wk_get_ours() -> u64;
+    fn wk_keep_ours();
+}
+
+/// The handlers of signals, by number.
+static HANDLERS: [AtomicUsize; 65] = [const { AtomicUsize::new(0) }; 65];
+/// What the host is to call for a signal that `f` handles.
+pub fn handler(signal: i32, f: usize) -> usize {
+    HANDLERS[signal as usize].store(f, Release);
+    wk_signal as *const () as usize
+}
+
+/// The guest finds its TEB in x18, and drivers do not look for it. What the host has there is
+/// noted, before this thread first runs code of either.
+pub fn set_teb(_: u64) {
+    unsafe { wk_keep_ours() }
+}
+/// What x18 is in our code.
+pub(super) fn ours() -> u64 {
+    unsafe { wk_get_ours() }
 }
 
 fn at(f: unsafe extern "C" fn()) -> u64 {
@@ -274,6 +340,35 @@ mod tests {
             f.poked();
             assert_eq!([f.pc(), f.sp()], [to, if pc == to { 1 } else { stack() as u64 }]);
         }
+    }
+
+    /// Keeps x18 in x0's place and returns.
+    #[unsafe(naked)]
+    extern "C" fn look(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        std::arch::naked_asm!("adrp x9, {s}", "str x18, [x9, :lo12:{s}]", "ret", s = sym SEEN)
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[test]
+    fn signals_find_our_x18() {
+        let signal = libc::SIGRTMAX();
+        let send = |x18: u64| unsafe {
+            // The signal comes before the call returns.
+            asm!("mov x18, {x}", "svc #0", "mov {x}, x18", x = inout(reg) x18 => _, in("x8") libc::SYS_tgkill,
+                 inout("x0") u64::from(std::process::id()) => _, in("x1") libc::gettid(), in("x2") signal, out("x18") _);
+            SEEN.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler(signal, look as *const () as usize);
+            assert_eq!(libc::sigaction(signal, &sa, std::ptr::null_mut()), 0);
+            // As long as there is none of ours it stays.
+            assert_eq!([ours(), send(0x7000)], [0, 0x7000]);
+            asm!("mov x18, {}", "bl {}", in(reg) 0x50_0000u64, sym wk_keep_ours, out("x9") _, out("x18") _, out("x30") _);
+        }
+        assert_eq!(ours(), 0x50_0000);
+        // From the guest, from the library, from behind its stack and from before it.
+        assert_eq!([0x7FF0_0000, 0x50_0010, 0x50_2000, 0x4F_FFF8].map(send), [0x50_0000, 0x50_0010, 0x50_0000, 0x50_0000]);
     }
 
     #[test]

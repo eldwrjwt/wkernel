@@ -277,6 +277,11 @@ impl Frame {
     }
 }
 
+/// What the host is to call for a signal that `f` handles.
+pub fn handler(_signal: i32, f: usize) -> usize {
+    f
+}
+
 /// Where guest code and drivers find the TEB.
 pub fn set_teb(teb: u64) {
     const ARCH_SET_GS: c_int = 0x1001;
