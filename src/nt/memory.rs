@@ -61,6 +61,12 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtQueryVirtualMemory", query),
+    ("NtAreMappedFilesTheSame", |cx| {
+        let p = crate::kernel::me();
+        let vm = p.vm.lock();
+        let file = |at| vm.region(at).ok_or(INVALID_ADDRESS)?.1.file.clone().ok_or(CONFLICTING_ADDRESSES);
+        Ok(if file(cx.a(0))?.eq_ignore_ascii_case(&file(cx.a(1))?) { SUCCESS } else { NOT_SAME_DEVICE })
+    }),
     ("NtSetInformationVirtualMemory", |_| Ok(SUCCESS)),
     ("NtFlushInstructionCache", |cx| {
         crate::arch::flush_code(cx.a(1), cx.a(2));

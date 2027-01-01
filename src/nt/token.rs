@@ -269,8 +269,9 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
         // Groups of the device.
         37 | 38 => b.d(0).d(0),
         41 => trust(t.trust).map_or(b.q(0), |s| pointed(&s)),
-        // Security attributes: none. Whether what is denied is only noted: no.
-        39 => b.w(1).w(0).d(0).q(0),
+        // Claims of the user and the device, security attributes: none. Whether what is denied is
+        // only noted: no.
+        33 | 34 | 39 => b.w(1).w(0).d(0).q(0),
         50 => b.d(0),
         // No isolation of BaseNamedObjects.
         44 => b.q(0).q(0),

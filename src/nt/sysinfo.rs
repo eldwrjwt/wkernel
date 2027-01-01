@@ -250,6 +250,8 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         0x67 => b.d(8).d(1),
         // SystemCodeIntegrityPolicyInformation: no policy for user mode.
         0xA4 => b.zero(32),
+        // The policies of code integrity in force: none.
+        0xBD => b,
         // SystemHypervisorSharedPageInformation: no such page.
         0xC5 => b.q(0),
         // Physical memory: bytes, lowest and highest address. Drivers see

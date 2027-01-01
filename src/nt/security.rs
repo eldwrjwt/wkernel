@@ -228,6 +228,12 @@ fn of(h: u64) -> Result<Arc<Descriptor>> {
 }
 
 pub const TABLE: &[(&str, Handler)] = &[
+    // The policy of code integrity: there is none, so that no value of it is set.
+    ("NtQuerySecurityPolicy", |_| Err(NOT_FOUND)),
+    // What was once found out about a signature is not kept with the file, so each who wants to
+    // know verifies it.
+    ("NtGetCachedSigningLevel", |_| Err(NOT_FOUND)),
+    ("NtSetCachedSigningLevel", |_| Err(NOT_SUPPORTED)),
     ("NtQuerySecurityObject", |cx: &mut Cx| {
         let d = of(cx.a(0))?.write(cx.d(1));
         cx.put(4, d.len() as u32);

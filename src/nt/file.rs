@@ -505,6 +505,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
         71 => (b.d(0), false),
         // Is it on another machine?
         51 => (b.b(0), false),
+        // Space that is set aside for the system: none.
+        74 => (b.d(0), false),
         41 => (b.d(f.io.modes.load(std::sync::atomic::Ordering::Relaxed)), false),
         c => {
             gap!("NtQueryInformationFile class {c}");
