@@ -125,37 +125,81 @@ static TABLES: &[&[Export]] = &[apc::TABLE, atom::TABLE, dev::TABLE, ex::TABLE, 
 use seh::CAPTURED;
 pub use seh::{fault, raise};
 
-/// Exports of the Windows kernel that depend on nothing but their arguments and on other
-/// exports, and so are used as they are.
+/// Exports of the Windows kernel that are used as they are, each by its name, in order. They depend
+/// on nothing but their arguments and on other exports. All else is ours or is reported as missing.
+/// Nothing that has to do with licences belongs here.
+#[rustfmt::skip]
+const PURE: &[&str] = &[
+    "AlpcGetHeaderSize", "AlpcGetMessageAttribute", "AlpcInitializeMessageAttribute", "ExpInterlockedFlushSList", "ExpInterlockedPopEntrySList",
+    "ExpInterlockedPushEntrySList", "FsRtlFindExtraCreateParameter", "FsRtlIsNameInExpression", "InitializeSListHead", "IoCsqInitialize",
+    "IoCsqInitializeEx", "IoCsqInsertIrp", "IoCsqInsertIrpEx", "IoCsqRemoveIrp", "IoCsqRemoveNextIrp", "LdrAccessResource",
+    "LdrFindResourceDirectory_U", "LdrFindResourceEx_U", "LdrFindResource_U",
+    "LdrResSearchResource", "RtlAbsoluteToSelfRelativeSD", "RtlAddAccessAllowedAce", "RtlAddAccessAllowedAceEx", "RtlAddAccessAllowedObjectAce",
+    "RtlAddAccessDeniedAceEx", "RtlAddAccessDeniedObjectAce", "RtlAddAccessFilterAce", "RtlAddAce", "RtlAddAuditAccessAceEx",
+    "RtlAddAuditAccessObjectAce", "RtlAddMandatoryAce", "RtlAnsiCharToUnicodeChar", "RtlAnsiStringToUnicodeSize", "RtlAnsiStringToUnicodeString",
+    "RtlAppendAsciizToString", "RtlAppendStringToString", "RtlAppendUnicodeStringToString", "RtlAppendUnicodeToString", "RtlAreAllAccessesGranted",
+    "RtlAreAnyAccessesGranted", "RtlAreBitsClear", "RtlAreBitsClearEx", "RtlAreBitsSet", "RtlAreBitsSetEx", "RtlAvlInsertNodeEx", "RtlAvlRemoveNode",
+    "RtlCaptureContext", "RtlCheckPortableOperatingSystem", "RtlClearAllBits", "RtlClearAllBitsEx", "RtlClearBit", "RtlClearBitEx", "RtlClearBits",
+    "RtlClearBitsEx", "RtlCompareAltitudes", "RtlCompareExchangePointerMapping", "RtlCompareExchangePropertyStore", "RtlCompareMemory",
+    "RtlCompareMemoryUlong", "RtlCompareString", "RtlCompareUnicodeString", "RtlCompareUnicodeStrings", "RtlComputeCrc32", "RtlContractHashTable",
+    "RtlConvertSidToUnicodeString", "RtlCopyBitMap", "RtlCopyBitMapEx", "RtlCopyContext", "RtlCopyExtendedContext", "RtlCopyLuid",
+    "RtlCopyLuidAndAttributesArray", "RtlCopyMemory", "RtlCopyMemoryNonTemporal", "RtlCopyRangeList", "RtlCopySid", "RtlCopySidAndAttributesArray",
+    "RtlCopyString", "RtlCopyUnicodeString", "RtlCrc32", "RtlCrc64", "RtlCreateAcl", "RtlCreateHashTable", "RtlCreateHashTableEx",
+    "RtlCreateSecurityDescriptor", "RtlCreateUnicodeString", "RtlCreateUnicodeStringFromAsciiz", "RtlCustomCPToUnicodeN", "RtlDelete", "RtlDeleteAce",
+    "RtlDeleteElementGenericTable", "RtlDeleteElementGenericTableAvl", "RtlDeleteElementGenericTableAvlEx", "RtlDeleteHashTable", "RtlDeleteNoSplay",
+    "RtlDeleteOwnersRanges", "RtlDeleteRange", "RtlDowncaseUnicodeChar", "RtlDowncaseUnicodeString", "RtlEndEnumerationHashTable",
+    "RtlEnumerateEntryHashTable", "RtlEnumerateGenericTable", "RtlEnumerateGenericTableAvl", "RtlEnumerateGenericTableLikeADirectory",
+    "RtlEnumerateGenericTableWithoutSplaying", "RtlEnumerateGenericTableWithoutSplayingAvl", "RtlEqualLuid", "RtlEqualSid", "RtlEqualString",
+    "RtlEqualUnicodeString", "RtlEqualWnfChangeStamps", "RtlExpandHashTable", "RtlFillMemory", "RtlFillMemoryNonTemporal", "RtlFillMemoryUlong",
+    "RtlFillMemoryUlonglong", "RtlFindAceByType", "RtlFindClearBits", "RtlFindClearBitsAndSet", "RtlFindClearBitsAndSetEx", "RtlFindClearBitsEx",
+    "RtlFindClearRuns", "RtlFindClosestEncodableLength", "RtlFindFirstRunClear", "RtlFindLastBackwardRunClear", "RtlFindLeastSignificantBit",
+    "RtlFindLongestRunClear", "RtlFindMessage", "RtlFindMostSignificantBit", "RtlFindNextForwardRunClear", "RtlFindNextForwardRunClearCapped",
+    "RtlFindNextForwardRunClearEx", "RtlFindNextForwardRunSet", "RtlFindNextForwardRunSetEx", "RtlFindRange", "RtlFindSetBits",
+    "RtlFindSetBitsAndClear", "RtlFindSetBitsAndClearEx", "RtlFindSetBitsEx", "RtlFindUnicodePrefix", "RtlFindUnicodeSubstring", "RtlFreeAnsiString",
+    "RtlFreeOemString", "RtlFreeUTF8String", "RtlFreeUnicodeString", "RtlGUIDFromString", "RtlGetAce", "RtlGetAcesBufferSize",
+    "RtlGetAppContainerSidType", "RtlGetDaclSecurityDescriptor", "RtlGetElementGenericTable", "RtlGetElementGenericTableAvl",
+    "RtlGetEnabledExtendedFeatures", "RtlGetGroupSecurityDescriptor", "RtlGetIntegerAtom", "RtlGetNextEntryHashTable",
+    "RtlGetOwnerSecurityDescriptor", "RtlGetPersistedStateLocation", "RtlGetSaclSecurityDescriptor", "RtlGetSystemGlobalData", "RtlHashUnicodeString",
+    "RtlImageDirectoryEntryToData", "RtlImageNtHeader", "RtlImageNtHeaderEx", "RtlInitAnsiString", "RtlInitAnsiStringEx", "RtlInitCodePageTable",
+    "RtlInitEnumerationHashTable", "RtlInitString", "RtlInitStringEx", "RtlInitUnicodeString", "RtlInitUnicodeStringEx", "RtlInitializeBitMap",
+    "RtlInitializeBitMapEx", "RtlInitializeGenericTable", "RtlInitializeGenericTableAvl", "RtlInitializeSid", "RtlInitializeSidEx",
+    "RtlInsertElementGenericTable", "RtlInsertElementGenericTableAvl", "RtlInsertElementGenericTableFull", "RtlInsertElementGenericTableFullAvl",
+    "RtlInsertEntryHashTable", "RtlInt64ToUnicodeString", "RtlIntegerToChar", "RtlIntegerToUnicode", "RtlIntegerToUnicodeString",
+    "RtlInterlockedClearBitRun", "RtlInterlockedClearBitRunEx", "RtlInterlockedSetBitRun", "RtlInterlockedSetBitRunEx", "RtlInterlockedSetClearRun",
+    "RtlIntersectBitMaps", "RtlIntersectBitMapsEx", "RtlIsGenericTableEmpty", "RtlIsGenericTableEmptyAvl", "RtlIsZeroMemory", "RtlLargeIntegerToChar",
+    "RtlLengthRequiredSid", "RtlLengthSecurityDescriptor", "RtlLengthSid", "RtlLookupElementGenericTable", "RtlLookupElementGenericTableAvl",
+    "RtlLookupElementGenericTableFull", "RtlLookupElementGenericTableFullAvl", "RtlLookupEntryHashTable", "RtlMapGenericMask", "RtlMoveMemory",
+    "RtlMultiByteToUnicodeN", "RtlMultiByteToUnicodeSize", "RtlNtStatusToDosErrorNoTeb", "RtlNumberGenericTableElements",
+    "RtlNumberGenericTableElementsAvl", "RtlNumberOfClearBits", "RtlNumberOfClearBitsEx", "RtlNumberOfClearBitsInRange", "RtlNumberOfSetBits",
+    "RtlNumberOfSetBitsEx", "RtlNumberOfSetBitsInRange", "RtlNumberOfSetBitsInRangeEx", "RtlNumberOfSetBitsUlongPtr",
+    "RtlOemStringToCountedUnicodeString", "RtlOemStringToUnicodeSize", "RtlOemStringToUnicodeString", "RtlOemToUnicodeN", "RtlPrefixString",
+    "RtlPrefixUnicodeString", "RtlQueryInformationAcl", "RtlRbInsertNodeEx", "RtlRbRemoveNode", "RtlRbReplaceNode", "RtlRealPredecessor",
+    "RtlRealSuccessor", "RtlRemoveEntryHashTable", "RtlRunOnceInitialize", "RtlSetAllBits", "RtlSetAllBitsEx", "RtlSetBit", "RtlSetBitEx",
+    "RtlSetBits", "RtlSetBitsEx", "RtlSetDaclSecurityDescriptor", "RtlSetGroupSecurityDescriptor", "RtlSetOwnerSecurityDescriptor",
+    "RtlSetSaclSecurityDescriptor", "RtlSidHashInitialize", "RtlSidHashLookup", "RtlSplay", "RtlStringFromGUID", "RtlStringFromGUIDEx",
+    "RtlSubAuthorityCountSid", "RtlSubAuthoritySid", "RtlSubtreePredecessor", "RtlSubtreeSuccessor", "RtlSuffixUnicodeString", "RtlTestBit",
+    "RtlTestBitEx", "RtlTimeToElapsedTimeFields", "RtlTimeToSecondsSince1970", "RtlTimeToSecondsSince1980", "RtlTimeToTimeFields",
+    "RtlUTF8StringToUnicodeString", "RtlUTF8ToUnicodeN", "RtlUlongByteSwap", "RtlUlonglongByteSwap", "RtlUnicodeStringToAnsiSize",
+    "RtlUnicodeStringToAnsiString", "RtlUnicodeStringToCountedOemString", "RtlUnicodeStringToInt64", "RtlUnicodeStringToInteger",
+    "RtlUnicodeStringToOemSize", "RtlUnicodeStringToOemString", "RtlUnicodeStringToUTF8String", "RtlUnicodeToCustomCPN", "RtlUnicodeToMultiByteN",
+    "RtlUnicodeToMultiByteSize", "RtlUnicodeToOemN", "RtlUnicodeToUTF8N", "RtlUpcaseUnicodeChar", "RtlUpcaseUnicodeString",
+    "RtlUpcaseUnicodeStringToAnsiString", "RtlUpcaseUnicodeStringToCountedOemString", "RtlUpcaseUnicodeStringToOemString",
+    "RtlUpcaseUnicodeToCustomCPN", "RtlUpcaseUnicodeToMultiByteN", "RtlUpcaseUnicodeToOemN", "RtlValidAcl", "RtlValidRelativeSecurityDescriptor",
+    "RtlValidSecurityDescriptor", "RtlValidSid", "RtlValidateCorrelationVector", "RtlValidateUnicodeString", "RtlVerifyVersionInfo",
+    "RtlVirtualUnwind", "RtlVirtualUnwind2", "RtlZeroMemory", "RtlxAnsiStringToUnicodeSize", "SkIsSecureKernel", "VerSetConditionMask", "__chkstk",
+    "_i64toa_s", "_i64tow_s", "_itoa", "_itoa_s", "_itow", "_itow_s", "_local_unwind", "_purecall", "_snprintf", "_snprintf_s", "_snwprintf",
+    "_snwprintf_s", "_stricmp", "_strlwr", "_strnicmp", "_strnset", "_strnset_s", "_strrev", "_strset", "_strset_s", "_strtoui64", "_strupr",
+    "_vsnprintf", "_vsnprintf_s", "_vsnwprintf", "_vsnwprintf_s", "_wcsicmp", "_wcslwr", "_wcslwr_s", "_wcsnicmp", "_wcsnset", "_wcsnset_s",
+    "_wcsrev", "_wcsset_s", "_wcsupr", "_wtoi", "_wtol", "bsearch", "bsearch_s", "isdigit", "islower", "isprint", "isspace", "isupper", "iswalnum",
+    "iswdigit", "iswspace", "isxdigit", "mbstowcs", "mbtowc", "memchr", "memcmp", "memcpy", "memcpy_s", "memmove", "memmove_s", "memset", "qsort",
+    "qsort_s", "rand", "sprintf", "sprintf_s", "sqrt", "sqrtf", "srand", "strcat", "strcat_s", "strchr", "strcmp", "strcpy", "strcpy_s", "strlen",
+    "strncat", "strncat_s", "strncmp", "strncpy", "strncpy_s", "strnlen", "strrchr", "strspn", "strstr", "strtok_s", "swprintf", "swprintf_s",
+    "tolower", "toupper", "towlower", "towupper", "vsprintf", "vsprintf_s", "vswprintf_s", "wcscat", "wcscat_s", "wcschr", "wcscmp", "wcscpy",
+    "wcscpy_s", "wcscspn", "wcslen", "wcsncat", "wcsncat_s", "wcsncmp", "wcsncpy", "wcsncpy_s", "wcsnlen", "wcsrchr", "wcsspn", "wcsstr", "wcstombs",
+    "wcstoul", "wctomb",
+];
 fn is_pure(name: &str) -> bool {
-    const FAMILIES: &[&str] = &[
-        "wcs", "wct", "mb", "_wcs", "str", "_str", "mem", "sprintf", "swprintf", "vsprintf", "vswprintf", "_snprintf", "_snwprintf", "_vsnprintf",
-        "_vsnwprintf", "isw", "is", "tow", "to", "qsort", "bsearch", "sqrt", "_i64to", "_ito", "_wto", "rand", "srand",
-        "_local_unwind", "__chkstk", "_purecall", "ExpInterlocked", "InitializeSListHead",
-        // Of the runtime library:
-        "RtlAppend", "RtlCompare", "RtlCopy", "RtlEqual", "RtlPrefix", "RtlSuffix", "RtlInitUnicode", "RtlInitAnsi", "RtlInitString",
-        "RtlFind", "RtlSetBit", "RtlClear", "RtlTestBit", "RtlNumberOf", "RtlAreBits", "RtlInitializeBitMap", "RtlSetAllBits",
-        "RtlInt", "RtlUnicode", "RtlAnsi", "RtlMultiByte", "RtlUpcase", "RtlDowncase", "RtlOem", "RtlCustomCP", "RtlInitCodePage",
-        "RtlHashUnicode", "RtlGUID", "RtlStringFromGUID", "RtlCreateUnicodeString", "RtlFreeUnicode", "RtlFreeAnsi", "RtlFreeOem",
-        "RtlInitializeGenericTable", "RtlInsertElement", "RtlDeleteElement", "RtlLookupElement", "RtlEnumerateGeneric", "RtlIsGeneric", "RtlGetElement",
-        "RtlCreateHashTable", "RtlInsertEntryHash", "RtlRemoveEntryHash", "RtlLookupEntryHash", "RtlGetNextEntryHash", "RtlInitEnumerationHash",
-        "RtlEnumerateEntryHash", "RtlEndEnumerationHash", "RtlExpandHash", "RtlContractHash",
-        "RtlNumberGeneric", "RtlRb", "RtlSplay", "RtlDelete", "RtlRealSuccessor", "RtlRealPredecessor", "RtlSubtreePredecessor", "RtlSubtreeSuccessor",
-        "RtlSid", "RtlValid", "RtlLength", "RtlInitializeSid", "RtlSubAuthority", "RtlIdentifierAuthority", "RtlConvertSid",
-        "RtlCreateAcl", "RtlAddAc", "RtlAddAu", "RtlAddMandatoryAce", "RtlGetAce", "RtlGetAces", "RtlQueryInformationAcl",
-        "RtlCreateSecurityDescriptor", "RtlSetDacl", "RtlSetSacl", "RtlSetOwner", "RtlSetGroup", "RtlGetDacl", "RtlGetSacl", "RtlGetOwner", "RtlGetGroup",
-        "RtlMapGenericMask", "RtlAreA", "RtlNtStatusToDosErrorNoTeb", "RtlImage", "RtlTimeTo", "RtlVirtualUnwind",
-        "RtlGetIntegerAtom",
-        "RtlAvl", "RtlAbsoluteToSelfRelativeSD", "RtlxAnsi", "RtlIsZeroMemory", "VerSetConditionMask", "RtlVerifyVersionInfo", "RtlCaptureContext", "IoCsq",
-        "RtlRunOnceInit", "RtlLargeInteger", "RtlUTF8", "RtlFreeUTF8", "RtlExtended", "RtlFillMemory", "RtlMoveMemory", "RtlZeroMemory", "RtlUlong", "LdrRes", "LdrFind", "LdrAccess",
-        "RtlCopySid", "RtlGetAppContainerSidType",
-        "RtlIsNameInExpression", "FsRtlIsNameInExpression", "FsRtlFindExtraCreateParameter", "RtlCheckPortableOperatingSystem", "RtlGetPersistedStateLocation", "RtlGetEnabledExtendedFeatures", "RtlGetSystemGlobalData",
-        // That it is not one.
-        "SkIsSecureKernel",
-        // It has to do with licences: theirs, or none.
-        "ExUpdateLicenseData", "RtlCrc", "RtlCompute", "AlpcInitializeMessageAttribute", "AlpcGetMessageAttribute", "AlpcGetHeaderSize",
-    ];
-    FAMILIES.iter().any(|f| name.starts_with(f)) && name != "RtlDeleteCriticalSection"
+    PURE.binary_search(&name).is_ok()
 }
 
 /// What all processes know of the drivers.
@@ -549,3 +593,14 @@ pub use obj::may_close;
 pub use apc::rundown as end_calls;
 pub use ex::Held;
 pub use ps::{adopt, end_callback, fill as fill_body, process_leaves, session_changed, thread_leaves};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_is_used_of_the_windows_kernel_is_in_order_and_not_ours() {
+        assert!(super::PURE.is_sorted_by(|a, b| a < b));
+        let ours = super::TABLES.iter().copied().flatten().map(|e| e.0);
+        assert_eq!(ours.filter(|n| super::is_pure(n)).collect::<Vec<_>>(), [""; 0]);
+        assert!(super::is_pure("RtlCopySid") && !super::is_pure("RtlCopySidAndMore"));
+    }
+}
