@@ -83,6 +83,14 @@ guest's `System32`, and `--vulkan`, guests have a graphics adapter with the name
 Creating a device on it still fails, and programs that ask for "hardware" get this adapter first: do
 not install it to use it. `WKGPU_LOG` in the environment names a file for what the driver is asked.
 
+The script also builds DXVK and the driver's core for Linux. There the core already draws:
+
+    guest/d3d11/test.sh DIR LIBVULKAN
+    guest/d3d11/test.sh DIR LIBVULKAN bench
+
+compares a triangle through the driver's functions with the same through DXVK's Direct3D, and
+measures what the driver's functions cost. `LIBVULKAN` is the path of the host's `libvulkan.so.1`.
+
 `guest/vulkan/test/run.sh` runs the tests of the bridge itself.
 
 ## When something goes wrong

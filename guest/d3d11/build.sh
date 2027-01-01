@@ -20,8 +20,23 @@ ninja -C "$dir/build" src/d3d11/d3d11.dll src/dxgi/dxgi.dll
 mkdir -p "$dir/out/dxvk"
 for f in d3d11 dxgi; do x86_64-w64-mingw32-strip -o "$dir/out/dxvk/$f.dll" "$dir/build/src/$f/$f.dll"; done
 x86_64-w64-mingw32-g++ -O1 -Wall -static -s "$here/triangle.cpp" -o "$dir/out/triangle.exe" -lgdi32 -luser32
-# The driver, and its core on this system.
+# The driver. Its core sees Direct3D as DXVK declares it for systems that are not Windows.
 warn="-std=c++17 -O2 -Wall -Wextra"
-x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$here/core.cpp" "$here/windows.cpp" -o "$dir/out/wkgpu.dll"
-g++ $warn "$here/core.cpp" "$here/core_test.cpp" -o "$dir/out/core_test"
-"$dir/out/core_test"
+api="-isystem $dir/src/include/native/windows -isystem $dir/src/include/native/directx"
+for f in core shader; do x86_64-w64-mingw32-g++ $warn -flto $api -c "$here/$f.cpp" -o "$dir/out/$f.obj"; done
+x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/core.obj" "$dir/out/shader.obj" "$here/windows.cpp" \
+  -o "$dir/out/wkgpu.dll"
+# DXVK and the core on this system. DXVK wants a library for windows; a small one stands in.
+headless="$here/headless"; mkdir -p "$dir/out/native"
+printf 'Name: glfw\nDescription: no windows\nVersion: 3\nCflags: -I%s\nLibs:\n' "$headless" > "$dir/out/native/glfw.pc"
+if [ ! -e "$dir/native/build.ninja" ]; then
+  PKG_CONFIG_PATH="$dir/out/native" meson setup --buildtype release \
+    -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false "$dir/native" "$dir/src"
+fi
+ninja -j "${JOBS:-4}" -C "$dir/native" src/d3d11/libdxvk_d3d11.so.0.20602 src/dxgi/libdxvk_dxgi.so.0.20602
+cp -P "$dir"/native/src/d3d11/libdxvk_d3d11.so* "$dir"/native/src/dxgi/libdxvk_dxgi.so* "$dir/out/native/" 2>/dev/null || true
+gcc -O1 -Wall -Wextra -shared -fPIC -I "$headless" "$headless/glfw.c" -o "$dir/out/native/libglfw.so.3"
+g++ $warn $api "$here/core.cpp" "$here/shader.cpp" "$here/core_test.cpp" -o "$dir/out/native/core_test"
+g++ $warn $api "$here/core.cpp" "$here/shader.cpp" "$here/draw_test.cpp" -o "$dir/out/native/draw_test" \
+  -L"$dir/out/native" -ldxvk_d3d11 -Wl,-rpath,'$ORIGIN'
+"$dir/out/native/core_test"
