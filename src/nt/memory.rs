@@ -216,6 +216,20 @@ fn query(cx: &mut Cx) -> Result<Status> {
         }
         return Ok(SUCCESS);
     }
+    if class == 6 {
+        // MemoryImageInformation. A signature takes its time, so nobody waits for the books meanwhile.
+        let (base, size, image) = {
+            let vm = p.vm.lock();
+            let (b, r) = vm.region(addr).ok_or(INVALID_PARAMETER)?;
+            if r.kind == MEM_IMAGE { (b, r.size, r.held::<super::section::Image>()) } else { (0, 0, None) }
+        };
+        let level = image.map_or(0, |i| i.level());
+        let data = Blob::default().q(base).q(size).d(u32::from(level) << 2).d(0);
+        if cx.a(5) != 0 {
+            cx.put(5, data.0.len() as u64);
+        }
+        return reply(buf, len, 0, &data.0);
+    }
     let data = {
         let vm = p.vm.lock();
         match class {
@@ -248,13 +262,6 @@ fn query(cx: &mut Cx) -> Result<Status> {
                 let path = path.replacen(r"\??\C:", r"\Device\HarddiskVolume1", 1);
                 let n = path.encode_utf16().count() as u16 * 2;
                 Blob::default().w(n).w(n + 2).d(0).q(buf + 16).wide(&path).w(0)
-            }
-            6 => {
-                // MemoryImageInformation
-                let (b, r) = vm.region(addr).ok_or(INVALID_PARAMETER)?;
-                let image = r.kind == MEM_IMAGE;
-                let b = Blob::default().q(if image { b } else { 0 }).q(if image { r.size } else { 0 });
-                b.d(0).d(0)
             }
             // No image extension.
             14 => {

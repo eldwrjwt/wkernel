@@ -233,6 +233,11 @@ pub const TABLE: &[(&str, Handler)] = &[
     // What was once found out about a signature is not kept with the file, so each who wants to
     // know verifies it.
     ("NtGetCachedSigningLevel", |_| Err(NOT_FOUND)),
+    // Whether the first is at least the second.
+    ("NtCompareSigningLevels", |cx: &mut Cx| {
+        let (a, b) = (cx.a(0) as u8, cx.a(1) as u8);
+        if a < 16 && b < 16 && a >= b { Ok(SUCCESS) } else { Err(INVALID_IMAGE_HASH) }
+    }),
     ("NtSetCachedSigningLevel", |_| Err(NOT_SUPPORTED)),
     ("NtQuerySecurityObject", |cx: &mut Cx| {
         let d = of(cx.a(0))?.write(cx.d(1));

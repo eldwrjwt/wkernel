@@ -59,6 +59,13 @@ pub struct Region {
     written: Option<Vec<bool>>,
 }
 
+impl Region {
+    /// What it keeps, if that is of this kind.
+    pub fn held<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.holds.clone()?.downcast().ok()
+    }
+}
+
 pub struct Info {
     pub base: u64,
     pub alloc_base: u64,

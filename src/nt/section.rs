@@ -18,7 +18,10 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::Ordering::{AcqRel, Acquire},
+        atomic::{
+            AtomicU8,
+            Ordering::{AcqRel, Acquire, Release},
+        },
     },
 };
 
@@ -228,6 +231,37 @@ pub struct Image {
     /// All of it in one file, for the few that want that.
     whole: Mutex<Option<OwnedFd>>,
     host: std::path::PathBuf,
+    /// The signing level of its file, once somebody asked for it.
+    level: AtomicU8,
+}
+
+impl Image {
+    const NOT_ASKED: u8 = u8::MAX;
+    /// What the signature in the file is good for, which is verified at the first question. Nobody
+    /// writes to the file while it is in use as an image, and who does later makes a new image of it,
+    /// so this stays true.
+    ///
+    /// What is not verified counts as unsigned, also if that is only because the signature is in a
+    /// catalogue. The level is that of the file and promises no more: a process can change the image in
+    /// its own memory, can have images of any level, and can make other memory executable. Who asks for
+    /// one of these has to be told no.
+    pub fn level(&self) -> u8 {
+        let known = self.level.load(Acquire);
+        if known != Self::NOT_ASKED {
+            return known;
+        }
+        // Somebody was writing to it: what is in the file now may not be what is in memory.
+        let level = if self.copy { None } else { self.verify() }.unwrap_or(wk_signature::level::UNSIGNED);
+        self.level.store(level, Release);
+        level
+    }
+    fn verify(&self) -> Option<u8> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        let view = View::of(&self.file, self.file.metadata().ok()?.len() as usize).ok()?;
+        let r = wk_signature::image(view.bytes(), wk_signature::roots::MICROSOFT, now);
+        note!("signature of {:?}: {r:?}", self.host);
+        r.ok().map(|v| v.level)
+    }
 }
 
 /// A file, by what the host calls it: device and number.
@@ -349,7 +383,7 @@ fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
     };
     let base = movable.then(place).flatten().unwrap_or(pe.base);
     let (own, same) = share(&pe, (!written).then_some(&file), data, base)?;
-    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, whole: Mutex::new(None), host: host.into() });
+    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, whole: Mutex::new(None), host: host.into(), level: Image::NOT_ASKED.into() });
     let mut all = images.lock();
     // Another process may have been faster; then its copy is the one.
     if let Some(i) = all.find(&key, time) {
@@ -649,6 +683,7 @@ mod tests {
         assert!(w.is_for(&m));
         let i = image_of(images, &path).unwrap();
         assert!(i.same.is_empty() && images.lock().making.is_empty());
+        assert_eq!(i.level(), wk_signature::level::UNSIGNED);
         file.write_all_at(b"changed", 0x1100).unwrap();
         file.set_len(0x1800).unwrap();
         let all = std::fs::File::from(i.own.try_clone().unwrap());
@@ -661,6 +696,9 @@ mod tests {
         file.write_all_at(&f, 0).unwrap();
         let i = image_of(images, &path).unwrap();
         assert_eq!(i.same.len(), 2);
+        // Nobody has signed it, which is found out when somebody asks.
+        assert_eq!(i.level.load(Acquire), Image::NOT_ASKED);
+        assert_eq!((i.level(), i.level.load(Acquire)), (wk_signature::level::UNSIGNED, wk_signature::level::UNSIGNED));
         assert!(Arc::ptr_eq(&i, &image_of(images, &path).unwrap()));
         assert_eq!(Writer::new(images, &m).err(), Some(SHARING_VIOLATION));
         drop(i);

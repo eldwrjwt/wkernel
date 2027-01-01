@@ -10,6 +10,7 @@ members = ["crates/*"]
 [dependencies]
 libc = "0.2"
 wk-registry = { path = "crates/wk-registry" }
+wk-signature = { path = "crates/wk-signature" }
 
 [profile.dev]
 opt-level = 1
