@@ -23,7 +23,7 @@ mod win32k;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
+const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
                [--input PATH] [--screen FILE] [--net] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
@@ -32,6 +32,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               as --trace, but only from so long after the start
   --clock     tell when programs start and end, which system calls take long, and at the end how
               often each was made and how long all took
+  --clock-long MS
+              as --clock, where long is MS milliseconds and not 250
   --callers SYSCALL
               with --trace: show who makes this system call
   --follow SYSCALL[#N][@PROGRAM]
@@ -109,7 +111,8 @@ fn main() {
         match a.as_str() {
             "--root" => o.root = it.next().unwrap_or_default().into(),
             "--trace" => log::set_trace(),
-            "--clock" => clock::set(),
+            "--clock" => clock::set(250),
+            "--clock-long" => clock::set(it.next().and_then(|s| s.parse().ok()).unwrap_or(250)),
             "--trace-from" => log::set_trace_from(it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
             "--callers" => log::set_callers(it.next().unwrap_or_default()),
             "--follow" => {

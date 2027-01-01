@@ -1,5 +1,6 @@
-//! `--clock`: where the time of a run goes. It tells when processes start and end and which
-//! system calls took long, and at the end how often each was made and how long all took.
+//! `--clock`, `--clock-long MS`: where the time of a run goes. It tells when processes start
+//! and end, which system calls took long and which thread ended the wait, and at the end how
+//! often each was made and how long all took.
 use crate::{arch::Frame, boot, kernel, nt, ob, win32k::TABLE_BIT};
 use std::{
     sync::{
@@ -9,8 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// What counts as long.
-const LONG: Duration = Duration::from_millis(250);
 /// System calls of ntdll, then those of win32k.
 const CALLS: usize = 0x2000;
 
@@ -22,13 +21,17 @@ struct Sum {
 
 struct Clock {
     start: Instant,
+    /// What counts as long.
+    long: Duration,
     /// On the heap that all processes share.
     calls: Box<[Sum]>,
 }
 static CLOCK: OnceLock<Clock> = OnceLock::new();
 
-pub fn set() {
-    let _ = CLOCK.set(Clock { start: Instant::now(), calls: (0..CALLS).map(|_| Sum::default()).collect() });
+/// `long`: how many milliseconds a system call may take without being told of.
+pub fn set(long: u64) {
+    let long = Duration::from_millis(long);
+    let _ = CLOCK.set(Clock { start: Instant::now(), long, calls: (0..CALLS).map(|_| Sum::default()).collect() });
 }
 
 pub fn on() -> bool {
@@ -52,7 +55,7 @@ pub fn end(begun: Option<Instant>, number: u32, frame: &Frame) {
     let i = (number & 0xFFF) as usize + if number & TABLE_BIT != 0 { CALLS / 2 } else { 0 };
     c.calls[i].count.fetch_add(1, Relaxed);
     c.calls[i].nanoseconds.fetch_add(took.as_nanos() as u64, Relaxed);
-    if took < LONG {
+    if took < c.long {
         return;
     }
     let name = nt::name(number);
@@ -70,16 +73,17 @@ pub fn end(begun: Option<Instant>, number: u32, frame: &Frame) {
     };
     tell(|| {
         format!(
-            "[{:x}:{:x}] {name} took {:.3} = {:#x}{} from {}",
+            "[{:x}:{:x}] {name} took {:.3} = {:#x}{} rung by {:x} from {}",
             kernel::me().pid,
             kernel::tid(),
             took.as_secs_f64(),
             frame.ret(),
             on.unwrap_or_default(),
+            kernel::thread().bell.rung_by(),
             boot::symbol(frame.caller())
         )
     });
-    if took > LONG * 4 {
+    if took > c.long * 4 {
         for a in boot::callers(frame.sp()).take(70) {
             say!("    from {}", boot::symbol(a));
         }

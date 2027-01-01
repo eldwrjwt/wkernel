@@ -6,7 +6,7 @@
 use crate::{
     arch,
     guard::guarded,
-    lock::{Bell, Guard, Mutex, forget_tid},
+    lock::{Bell, Doorbell, Guard, Mutex, forget_tid},
     ob::{ObjId, Object, Tables, tables},
     pe::Pe,
     status::*,
@@ -138,7 +138,7 @@ pub struct Thread {
     pub entry: u64,
     pub host: AtomicU32,
     /// Rung whenever the thread should look again at what it waits for.
-    pub bell: Bell,
+    pub bell: Doorbell,
     pub exit: AtomicU64,
     dying: AtomicU32,
     /// The code to end with when dying.

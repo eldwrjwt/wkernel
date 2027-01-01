@@ -157,3 +157,26 @@ impl Bell {
         futex_wait(&self.0, count, left)
     }
 }
+
+/// A bell that tells who rang it.
+#[derive(Default)]
+pub struct Doorbell {
+    bell: Bell,
+    by: AtomicU32,
+}
+impl Doorbell {
+    pub fn ring(&self) {
+        self.by.store(crate::kernel::tid(), Relaxed);
+        self.bell.ring();
+    }
+    /// The guest thread that did so last; 0 if it was none.
+    pub fn rung_by(&self) -> u32 {
+        self.by.load(Relaxed)
+    }
+}
+impl Deref for Doorbell {
+    type Target = Bell;
+    fn deref(&self) -> &Bell {
+        &self.bell
+    }
+}
