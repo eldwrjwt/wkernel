@@ -110,8 +110,9 @@ All **[M]**.
   the kernel. dxgkrnl has our miniport copy it into memory of dxgkrnl's, which the miniport does with the processor,
   and puts it into the window. dxgkrnl reads the copy before `Present` returns, so that one frame waits for
   the GPU in any case.
-- The miniport makes other orders of colours and 10 bits into the kernel's BGRA. It refuses 16 bit floats there, and that
-  frame is then not shown.
+- The miniport makes other orders of colours and 10 bits into the kernel's BGRA. It refuses 16 bit floats there: that
+  one frame is not shown and its `Present` answers `DXGI_STATUS_OCCLUDED`; the device stays, and `Present` succeeds
+  again from the next frame on. With WARP no frame is lost. **[M]**
 
 1000x700, 7 series each, in turns, other work on the machine (load of 3 on 16 cores) **[M]**:
 
