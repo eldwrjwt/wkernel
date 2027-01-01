@@ -65,10 +65,10 @@ like NT; to Linux it is a handful of ordinary processes.
 | TCP and UDP sockets | ✅ |
 | Windows, fonts, composition (drawn by the processor) | ✅ |
 | Programs with windows on Windows 11, started without a logon | 🟡 |
-| Keyboard and mouse, from a file or pipe | 🟡 |
+| Keyboard and mouse | 🟡 |
 | Logging on as a user | ❌ |
 | Taskbar, Start menu, desktop background | 🚧 |
-| A live window on the host (today: a PNG file) | 📋 |
+| The screen in a window on the host, or for VNC viewers | 🟡 |
 | Graphics hardware | 📋 |
 | x64 programs on ARM64 | 📋 |
 
@@ -109,7 +109,7 @@ scripts/boot.sh DIR STATE --run 'C:\Windows\System32\cmd.exe'
 ## Learn more
 
 - [How it works](docs/design.md): system calls, memory, drivers, and a map of the source
-- [Building, running, testing](docs/running.md): a screen, input, tracing, the tests
+- [Building, running, testing](docs/running.md): a screen in a window, input, tracing, the tests
 
 ## About licences
 

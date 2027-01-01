@@ -29,6 +29,28 @@ A system with a screen:
 
     scripts/boot.sh DIR STATE --screen screen.png --input keys
 
+Its screen in a window on this machine, with keyboard and mouse. The window is a program of its
+own, for which SDL 2 has to be there (`brew install sdl2`, `apt install libsdl2-dev`); with
+`--no-default-features --features bundled` cargo builds SDL too, and needs cmake for it:
+
+    cargo build --release --manifest-path window/Cargo.toml
+    scripts/window.sh DIR STATE
+
+Closing the window ends the system. Ctrl+Alt+F is for the full screen, Ctrl+Alt+G frees the
+keyboard, so that keys like Alt+Tab are for your own desktop again, and Ctrl+Alt+End is
+Ctrl+Alt+Delete for the guest.
+
+The system and the window may be on two machines. `wkernel` shows the screen to any VNC viewer that
+needs no password, and ssh brings it to the other machine, where only the window has to be built:
+
+    scripts/boot.sh DIR STATE --vnc ./vnc.sock                      # with the system
+    ssh -N -L 127.0.0.1:5901:/path/of/STATE/vnc.sock MACHINE        # with the window
+    window/target/release/wkernel-window :1                         # or a viewer, for port 5901
+
+Only the user who started the system can open `vnc.sock`. `--vnc :1` listens on port 5901 instead,
+for this machine only, but then for all its users. Other addresses are refused, as there is neither
+a password nor encryption.
+
 Images of Server Core that are made for containers start no session with a screen by themselves,
 and the picture stays black. They need one more option:
 

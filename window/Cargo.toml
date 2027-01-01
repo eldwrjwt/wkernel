@@ -1,0 +1,18 @@
+[package]
+name = "wkernel-window"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A window with the screen of a system that runs in wkernel"
+
+# Not part of the kernel's workspace: this one runs on the machine with the display, which may be
+# another one and need not be Linux.
+[workspace]
+
+[features]
+default = ["sdl2/use-pkgconfig"]
+# Builds SDL as well, for which cmake and a C compiler are needed: --no-default-features --features bundled
+bundled = ["sdl2/bundled"]
+
+[dependencies]
+sdl2 = { version = "0.38", default-features = false }
