@@ -60,6 +60,25 @@ pub const TABLE: &[(&str, Handler)] = &[
         cx.put(4, old);
         Ok(SUCCESS)
     }),
+    // Flags, a range, where to put addresses of pages, how many fit and are, and their size.
+    ("NtGetWriteWatch", |cx| {
+        const RESET: u32 = 1;
+        let (flags, addr, size, out) = (cx.d(1), cx.a(2), cx.a(3), cx.a(4));
+        let most: u64 = cx.at(5)?;
+        if flags & !RESET != 0 || most == 0 {
+            return Err(INVALID_PARAMETER);
+        }
+        let found = in_process(cx.a(0), move |vm| vm.written(addr, size, most as usize, flags & RESET != 0))?;
+        unsafe { vm::store(out, &found) };
+        cx.put(5, found.len() as u64);
+        cx.put(6, PAGE as u32);
+        Ok(SUCCESS)
+    }),
+    ("NtResetWriteWatch", |cx| {
+        let (addr, size) = (cx.a(1), cx.a(2));
+        in_process(cx.a(0), move |vm| vm.written(addr, size, usize::MAX, true))?;
+        Ok(SUCCESS)
+    }),
     ("NtQueryVirtualMemory", query),
     ("NtAreMappedFilesTheSame", |cx| {
         let p = crate::kernel::me();
@@ -98,15 +117,41 @@ fn copy(h: u64, there: u64, here: u64, len: u64, done: u64, write: bool) -> Resu
     let p: std::sync::Arc<Process> = super::process::target(h)?;
     let l = libc::iovec { iov_base: here as *mut _, iov_len: len as usize };
     let r = libc::iovec { iov_base: there as *mut _, iov_len: len as usize };
+    if write {
+        let n = p.write(&[l], &[r]);
+        super::put(done, n as u64);
+        return if n as u64 == len { Ok(SUCCESS) } else { Err(PARTIAL_COPY) };
+    }
+    let mut own = Landing::new(here, len as usize);
+    let l = libc::iovec { iov_base: own.at() as *mut _, ..l };
     let pid = p.host.load(std::sync::atomic::Ordering::Acquire) as i32;
-    let n = unsafe {
-        match write {
-            true => libc::process_vm_writev(pid, &l, 1, &r, 1, 0),
-            false => libc::process_vm_readv(pid, &l, 1, &r, 1, 0),
-        }
-    };
+    let n = unsafe { libc::process_vm_readv(pid, &l, 1, &r, 1, 0) };
+    own.land(n.max(0) as usize);
     super::put(done, n.max(0) as u64);
-    if n as u64 == len { Ok(SUCCESS) } else { Err(0x8000_000D) }
+    if n as u64 == len { Ok(SUCCESS) } else { Err(PARTIAL_COPY) }
+}
+const PARTIAL_COPY: Status = 0x8000_000D;
+
+/// Where the host is to write something for the guest: right where the guest wants it, except
+/// that it must not where writes are watched.
+pub struct Landing {
+    to: u64,
+    own: Option<Vec<u8>>,
+}
+impl Landing {
+    pub fn new(to: u64, len: usize) -> Landing {
+        let watched = len != 0 && kernel::in_guest() && kernel::me().is_watched(to);
+        Landing { to, own: watched.then(|| vec![0; len]) }
+    }
+    pub fn at(&mut self) -> u64 {
+        self.own.as_mut().map_or(self.to, |o| o.as_mut_ptr() as u64)
+    }
+    /// The first `n` bytes have come.
+    pub fn land(&self, n: usize) {
+        if let Some(o) = &self.own {
+            unsafe { vm::store(self.to, &o[..n]) };
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,6 +167,10 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
     let (start, len) = in_process(h, move |vm| {
         let (start, len) = if kind & MEM_RESERVE != 0 || addr == 0 {
             let b = vm.reserve(addr, size, prot, MEM_PRIVATE, limit, align)?;
+            if kind & MEM_WRITE_WATCH != 0 {
+                vm.watch(b);
+                kernel::me().watches.store(true, std::sync::atomic::Ordering::Release);
+            }
             let at = if addr == 0 { b } else { addr & !(GRAIN - 1) };
             (at, align_up(if addr == 0 { size } else { addr + size - at }, PAGE))
         } else {
@@ -154,7 +203,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
         return Ok(SUCCESS);
     }
     let data = match class {
-        0 => {
+        // With 8 for what the caller needs more rights, which is the same.
+        0 | 8 => {
             let i = vm.query(addr)?;
             let b = Blob::default().q(i.base).q(i.alloc_base).d(i.alloc_protect).d(0);
             b.q(i.size).d(i.state).d(i.protect).d(i.kind).d(0)

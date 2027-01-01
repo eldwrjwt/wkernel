@@ -720,13 +720,14 @@ impl Socket {
         loop {
             let mut piece = vec![];
             let mut parts = vectors(&rest(to, *done));
+            let watched = || to.iter().any(|b| b.1 != 0 && crate::kernel::me().is_watched(b.0));
             let mut flags = *flags;
             let mut one = 0u8;
             if total == 0 && self.stream() {
                 // It waits until there is something to receive.
                 parts = vec![libc::iovec { iov_base: (&raw mut one).cast(), iov_len: 1 }];
                 flags |= libc::MSG_PEEK;
-            } else if away.is_some() {
+            } else if away.is_some() || watched() {
                 piece = vec![0u8; (total - *done).min(PIECE)];
                 parts = vec![libc::iovec { iov_base: piece.as_mut_ptr().cast(), iov_len: piece.len() }];
             }
@@ -757,6 +758,13 @@ impl Socket {
             let mut fits = true;
             if let Some(r) = away {
                 fits = r.scatter(&rest(to, *done), &piece[..n]);
+            } else if !piece.is_empty() {
+                let mut left = &piece[..n.min(piece.len())];
+                for (at, len) in rest(to, *done) {
+                    let (now, later) = left.split_at(len.min(left.len()));
+                    unsafe { vm::store(at, now) };
+                    left = later;
+                }
             }
             if name.0 != 0 && name.1 != 0 {
                 let from = to_guest(from[..(m.msg_namelen as usize).min(from.len())].to_vec());

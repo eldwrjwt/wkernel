@@ -179,8 +179,12 @@ extern "C" fn on_fault(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
     arch::open_kernel();
     let mut f = unsafe { Frame::new(uc) };
     let addr = unsafe { (*info).si_addr() } as u64;
+    let again = crate::nt::exception::watched(&f, sig, addr);
     // Drivers can call what is no function, such as 0.
     if f.pc() >= GUEST_END || crate::stack::is_shared(f.sp()) {
+        if again {
+            return;
+        }
         if sig == SIGTRAP && crate::km::debug::walking() && crate::km::debug::trap(&mut f) {
             return;
         }
@@ -203,7 +207,7 @@ extern "C" fn on_fault(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         say!("  {}", std::backtrace::Backtrace::force_capture());
         unsafe { _exit(134) };
     }
-    if sig != SIGTRAP || !crate::km::debug::trap(&mut f) {
+    if !again && (sig != SIGTRAP || !crate::km::debug::trap(&mut f)) {
         let code = unsafe { (*info).si_code };
         if let Err(s) = crate::guard::guarded(|| crate::nt::exception::fault(&mut f, sig, code, addr)) {
             say!("wkernel: the stack at {:#x} cannot take an exception", f.sp());

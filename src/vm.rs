@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     sync::Arc,
     mem::{ManuallyDrop, MaybeUninit},
+    ops::Range,
 };
 
 /// Guest addresses are below this, host ones above. It fits the 39-bit address spaces of
@@ -31,6 +32,7 @@ pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_PRIVATE: u32 = 0x2_0000;
 pub const MEM_MAPPED: u32 = 0x4_0000;
+pub const MEM_WRITE_WATCH: u32 = 0x20_0000;
 pub const MEM_IMAGE: u32 = 0x100_0000;
 
 pub struct Region {
@@ -44,6 +46,9 @@ pub struct Region {
     /// What has to exist as long as there is a view: an image, whose file stays as it is, or
     /// the one who writes to a file.
     holds: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// For memory whose writes are watched, whether each page was written to. As long as it was
+    /// not, the host lets nobody write there, and the first who does marks it.
+    written: Option<Vec<bool>>,
 }
 
 pub struct Info {
@@ -98,6 +103,21 @@ fn host_map(addr: u64, size: u64) -> Result<()> {
         unsafe { libc::munmap(p, size as usize) };
     }
     Err(CONFLICTING_ADDRESSES)
+}
+
+fn writable(p: u32) -> bool {
+    matches!(p, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)
+}
+/// The numbers of pages that follow one another, as ranges.
+fn runs(all: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = vec![];
+    for i in all {
+        match runs.last_mut() {
+            Some(r) if r.end == i => r.end += 1,
+            _ => runs.push(i..i + 1),
+        }
+    }
+    runs
 }
 
 fn host_protect(addr: u64, size: u64, p: u32) -> Result<()> {
@@ -171,14 +191,31 @@ impl Vm {
             }
         };
         let pages = vec![0; (size / PAGE) as usize];
-        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None });
+        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None });
         Ok(base)
+    }
+    /// Has writes to a new region watched.
+    pub fn watch(&mut self, base: u64) {
+        if let Some(r) = self.regions.get_mut(&base) {
+            r.written = Some(vec![false; r.pages.len()]);
+        }
     }
 
     pub fn alloc(&mut self, addr: u64, size: u64, protect: u32) -> Result<u64> {
         let b = self.reserve(addr, size, protect, MEM_PRIVATE, u64::MAX, 0)?;
         self.commit(b, align_up(size, PAGE), protect)?;
         Ok(b)
+    }
+
+    /// Tells the host the protection of pages of a region at `base`.
+    fn apply(r: &Region, base: u64, pages: &Range<usize>, protect: u32) -> Result<()> {
+        let at = |p: &Range<usize>| (base + p.start as u64 * PAGE, p.len() as u64 * PAGE);
+        let (addr, size) = at(pages);
+        let Some(w) = r.written.as_ref().filter(|_| writable(protect)) else {
+            return host_protect(addr, size, protect);
+        };
+        host_protect(addr, size, if protect == PAGE_READWRITE { PAGE_READONLY } else { PAGE_EXECUTE_READ })?;
+        runs(pages.clone().filter(|i| w[*i])).iter().try_for_each(|p| host_protect(at(p).0, at(p).1, protect))
     }
 
     /// The region that wholly contains the range, and the range as page indexes.
@@ -194,7 +231,7 @@ impl Vm {
     /// Commits whole pages; both ends must be page aligned.
     pub fn commit(&mut self, addr: u64, size: u64, protect: u32) -> Result<()> {
         let (r, pages) = self.span(addr, size)?;
-        host_protect(addr, size, protect)?;
+        Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect)?;
         r.pages[pages].fill(protect);
         Ok(())
     }
@@ -209,7 +246,7 @@ impl Vm {
         if writes && viewed && r.kind == MEM_MAPPED {
             return Err(INVALID_PAGE_PROTECTION);
         }
-        host_protect(addr, size, protect)?;
+        Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect)?;
         let old = r.pages[pages.start];
         r.pages[pages].fill(protect);
         Ok(old)
@@ -223,7 +260,10 @@ impl Vm {
             size
         };
         let (r, pages) = self.span(addr, size)?;
-        r.pages[pages].fill(0);
+        r.pages[pages.clone()].fill(0);
+        if let Some(w) = &mut r.written {
+            w[pages].fill(false);
+        }
         unsafe {
             let p = libc::mmap(
                 addr as *mut _,
@@ -254,22 +294,29 @@ impl Vm {
         }
         let mut r = self.regions.remove(&b).unwrap();
         unsafe { libc::munmap(addr as *mut _, size as usize) };
-        let tail = r.pages.split_off(((addr + size - b) / PAGE) as usize);
-        r.pages.truncate(((addr - b) / PAGE) as usize);
-        let part = |pages: Vec<u32>, file| Region {
+        let (first, end) = (((addr - b) / PAGE) as usize, ((addr + size - b) / PAGE) as usize);
+        let tail = r.pages.split_off(end);
+        r.pages.truncate(first);
+        let after = r.written.as_mut().map(|w| w.split_off(end));
+        let before = r.written.take().map(|mut w| {
+            w.truncate(first);
+            w
+        });
+        let part = |pages: Vec<u32>, file, written| Region {
             size: pages.len() as u64 * PAGE,
             protect: r.protect,
             kind: r.kind,
             pages,
             file,
             holds: r.holds.clone(),
+            written,
         };
         if !tail.is_empty() {
-            self.regions.insert(addr + size, part(tail, r.file.clone()));
+            self.regions.insert(addr + size, part(tail, r.file.clone(), after));
         }
         if !r.pages.is_empty() {
             let pages = std::mem::take(&mut r.pages);
-            self.regions.insert(b, part(pages, r.file.clone()));
+            self.regions.insert(b, part(pages, r.file.clone(), before));
         }
         Ok((addr, size))
     }
@@ -337,6 +384,54 @@ impl Vm {
             protect: p,
             kind: r.kind,
         })
+    }
+
+    /// Notes that a page is written to whose writes are watched, and lets that be done. False if
+    /// this is not why it could not be.
+    pub fn wrote(&mut self, addr: u64) -> bool {
+        let Ok((r, pages)) = self.span(addr & !(PAGE - 1), PAGE) else { return false };
+        let (i, base) = (pages.start, (addr & !(PAGE - 1)) - pages.start as u64 * PAGE);
+        let protect = r.pages[i];
+        let Some(w) = r.written.as_mut().filter(|_| writable(protect)) else { return false };
+        w[i] = true;
+        if Self::apply(r, base, &pages, protect).is_ok() {
+            return true;
+        }
+        // The host has too many pieces. Then all count as written, which is one piece again.
+        r.written.iter_mut().for_each(|w| w.fill(true));
+        let all: Vec<_> = (0..r.pages.len()).collect();
+        all.chunk_by(|a, b| r.pages[*a] == r.pages[*b])
+            .filter(|c| writable(r.pages[c[0]]))
+            .all(|c| Self::apply(r, base, &(c[0]..c[0] + c.len()), r.pages[c[0]]).is_ok())
+    }
+    /// Notes a write that is done without the page's protection. False if the guest could not
+    /// do it either.
+    pub fn mark(&mut self, addr: u64) -> bool {
+        let Ok((r, pages)) = self.span(addr & !(PAGE - 1), PAGE) else { return false };
+        r.written.iter_mut().for_each(|w| w[pages.start] = true);
+        writable(r.pages[pages.start])
+    }
+    /// Whether writes to an address are watched.
+    pub fn is_watched(&self, addr: u64) -> bool {
+        self.find(addr).is_some_and(|(_, r)| r.written.is_some())
+    }
+    /// The pages of a range that were written to, no more than `most`. With `reset` they are
+    /// not any more.
+    pub fn written(&mut self, addr: u64, size: u64, most: usize, reset: bool) -> Result<Vec<u64>> {
+        let (r, pages) = self.span(addr, size)?;
+        let base = (addr & !(PAGE - 1)) - pages.start as u64 * PAGE;
+        let w = r.written.as_mut().ok_or(INVALID_PARAMETER)?;
+        let found: Vec<_> = pages.filter(|i| w[*i]).take(most).collect();
+        if reset {
+            // What is written until the host refuses it is part of what is reported.
+            found.iter().for_each(|i| w[*i] = false);
+            for run in runs(found.iter().copied().filter(|i| writable(r.pages[*i]))) {
+                for p in run.collect::<Vec<_>>().chunk_by(|a, b| r.pages[*a] == r.pages[*b]) {
+                    Self::apply(r, base, &(p[0]..p[0] + p.len()), r.pages[p[0]])?;
+                }
+            }
+        }
+        Ok(found.into_iter().map(|i| base + i as u64 * PAGE).collect())
     }
 
     /// Clears the guard bit of a page that was touched; false if it had none.

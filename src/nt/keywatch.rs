@@ -100,7 +100,7 @@ impl Due {
             } else {
                 let part = |p: u64| libc::iovec { iov_base: p as *mut _, iov_len: 16 };
                 let (from, to) = (part(result.as_ptr() as u64), part(w.iosb));
-                unsafe { libc::process_vm_writev(w.process.host.load(Acquire) as i32, &from, 1, &to, 1, 0) };
+                w.process.write(&[from], &[to]);
             }
             if let Some(e) = w.event {
                 if let Object::Event { signaled, .. } = t.object(e) {

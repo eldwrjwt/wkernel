@@ -212,8 +212,13 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtMakeTemporaryObject", ok),
     ("NtCompareObjects", |cx| {
         let mut t = tables();
+        let mut which = |h: u64| match h as i64 {
+            -1 => me().id.get().copied().ok_or(INVALID_HANDLE),
+            -2 => thread().id.get().copied().ok_or(INVALID_HANDLE),
+            _ => t.find(h),
+        };
         // STATUS_NOT_SAME_OBJECT
-        if t.find(cx.a(0))? == t.find(cx.a(1))? { Ok(SUCCESS) } else { Ok(0xC000_01AC) }
+        if which(cx.a(0))? == which(cx.a(1))? { Ok(SUCCESS) } else { Ok(0xC000_01AC) }
     }),
     ("NtSetUuidSeed", ok),
     ("NtManageHotPatch", unsupported),

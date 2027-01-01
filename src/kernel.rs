@@ -10,7 +10,7 @@ use crate::{
     ob::{ObjId, Object, Tables, tables},
     pe::Pe,
     status::*,
-    vm::Vm,
+    vm::{PAGE, Vm},
 };
 use std::{
     cell::Cell,
@@ -19,7 +19,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
     },
     time::Instant,
 };
@@ -48,6 +48,8 @@ pub struct Kernel {
     pub images: Mutex<crate::nt::section::Images>,
     /// Images are placed from here down, at one address for all processes.
     pub next_image: AtomicU64,
+    /// The same for images with 32-bit addresses.
+    pub next_narrow: AtomicU64,
     /// Uptime at which the next timer is due.
     pub next_timer: AtomicU64,
     next_id: AtomicU32,
@@ -95,6 +97,8 @@ pub struct Process {
     /// The innermost job it is in, which it holds.
     pub job: Mutex<Option<ObjId>>,
     pub vm: Mutex<Vm>,
+    /// It has asked for memory whose writes are watched, which few do.
+    pub watches: AtomicBool,
     pub exe: Arc<Pe>,
     /// `\??\C:\...`
     pub path: String,
@@ -161,7 +165,7 @@ pub struct Thread {
     /// It takes no more of them.
     pub sealed: AtomicU32,
     /// A wait has ended for a user APC, to be run on the way back to the guest.
-    pub apc_due: std::sync::atomic::AtomicBool,
+    pub apc_due: AtomicBool,
     /// Registers of a thread that is stopped, and whether they were changed.
     pub context: Mutex<Option<(Vec<u8>, bool)>>,
     pub token: Mutex<Option<Arc<crate::nt::token::Token>>>,
@@ -350,6 +354,45 @@ impl Process {
     pub fn is_me(&self) -> bool {
         in_guest() && me().pid == self.pid
     }
+    /// Copies from places here to places in its memory, one after the other; how many bytes.
+    pub fn write(&self, from: &[libc::iovec], to: &[libc::iovec]) -> usize {
+        let pid = self.host.load(Acquire) as i32;
+        let size = |v: &[libc::iovec]| v.iter().map(|p| p.iov_len).sum::<usize>();
+        let n = unsafe { libc::process_vm_writev(pid, from.as_ptr(), from.len() as _, to.as_ptr(), to.len() as _, 0) };
+        let (n, all) = (n.max(0) as usize, size(from).min(size(to)));
+        if n == all { n } else { n + self.write_watched(pid, from, to, n, all) }
+    }
+    /// Whether writes to an address of this process, the calling one, are watched. The host refuses
+    /// to write there by itself.
+    pub fn is_watched(&self, addr: u64) -> bool {
+        self.watches.load(Acquire) && self.vm.lock().is_watched(addr)
+    }
+    /// The bytes from `done` to `all`, where the host may refuse to write because writes are
+    /// watched. It does write if a debugger asks, which is what this file is for.
+    fn write_watched(&self, pid: i32, from: &[libc::iovec], to: &[libc::iovec], done: usize, all: usize) -> usize {
+        use std::os::unix::fs::FileExt;
+        let Ok(mem) = std::fs::File::options().write(true).open(format!("/proc/{pid}/mem")) else { return 0 };
+        let place = |v: &[libc::iovec], mut n: usize| {
+            v.iter().find_map(|p| {
+                let here = (n < p.iov_len).then(|| (p.iov_base as u64 + n as u64, p.iov_len - n));
+                n = n.saturating_sub(p.iov_len);
+                here
+            })
+        };
+        let mut at = done;
+        while at < all
+            && let (Some((f, left)), Some((t, room))) = (place(from, at), place(to, at))
+        {
+            let n = left.min(room).min((PAGE - t % PAGE) as usize);
+            // Under the lock, so that nobody asks between the mark and the data.
+            let mut vm = self.vm.lock();
+            if !vm.mark(t) || mem.write_all_at(unsafe { std::slice::from_raw_parts(f as *const u8, n) }, t).is_err() {
+                break;
+            }
+            at += n;
+        }
+        at - done
+    }
     pub fn alive(&self) -> bool {
         self.exit.load(Acquire) == RUNNING
     }
@@ -397,6 +440,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         id: OnceLock::new(),
         job: Mutex::default(),
         vm: Mutex::default(),
+        watches: AtomicBool::new(false),
         exe: plan.exe.clone(),
         path: plan.path.clone(),
         peb: AtomicU64::new(0),
@@ -736,6 +780,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         names: Mutex::default(),
         images: Mutex::default(),
         next_image: AtomicU64::new(0x3E_0000_0000),
+        next_narrow: AtomicU64::new(0x7000_0000),
         next_timer: AtomicU64::new(u64::MAX),
         next_id: AtomicU32::new(0x104),
         next_message: AtomicU32::new(4),

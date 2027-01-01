@@ -181,8 +181,7 @@ impl Request {
                 if n + data.len() == 0 {
                     return true;
                 }
-                let got = unsafe { libc::process_vm_writev(self.host(), l.as_ptr(), 2, r.as_ptr(), 2, 0) };
-                got == (n + data.len()) as isize
+                self.process.write(&l, &r) == n + data.len()
             };
             if !copy(&result, n, data) && !data.is_empty() {
                 ok = false;
@@ -213,8 +212,7 @@ impl Request {
     pub fn scatter(&self, to: &[(u64, usize)], data: &[u8]) -> bool {
         let l = part(data.as_ptr() as u64, data.len());
         let r: Vec<_> = to.iter().map(|b| part(b.0, b.1)).collect();
-        let n = unsafe { libc::process_vm_writev(self.host(), &l, 1, r.as_ptr(), r.len() as _, 0) };
-        data.is_empty() || n == data.len() as isize
+        data.is_empty() || self.process.write(&[l], &r) == data.len()
     }
 
     fn result(&self) -> Option<Result<(Status, u64)>> {

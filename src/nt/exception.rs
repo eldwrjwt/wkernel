@@ -6,6 +6,7 @@ use crate::{
     kernel,
     vm,
 };
+use std::sync::atomic::Ordering::Acquire;
 
 const RECORD_SIZE: usize = 0x98;
 
@@ -22,6 +23,17 @@ pub fn refusal(addr: u64) -> Option<Status> {
         return Some(ACCESS_VIOLATION);
     }
     (!super::thread::grow_stack(addr)).then_some(GUARD_PAGE_VIOLATION)
+}
+
+/// Whether a write was refused only to learn of it; it can be done now.
+pub fn watched(f: &Frame, sig: i32, addr: u64) -> bool {
+    sig == libc::SIGSEGV
+        && f.fault_kind() == 1
+        && addr < vm::GUEST_END
+        && kernel::in_guest()
+        && kernel::me().watches.load(Acquire)
+        && !kernel::me().vm.is_mine()
+        && kernel::vm().wrote(addr)
 }
 
 /// A host signal raised by guest code becomes an NT exception.

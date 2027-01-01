@@ -4,6 +4,7 @@ use super::{
     Attributes, Blob, Cx, Handler, afd, condrv, devquery,
     input,
     io::{self, Call},
+    memory::Landing,
     pipe, put, redirector, reparse, reply, ustr, watch,
 };
 use crate::{
@@ -350,7 +351,12 @@ fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
     let c = io::begin(cx)?;
     let Object::File(f) = c.object.clone() else { return Err(INVALID_PARAMETER) };
     let (list, len) = (cx.a(5), cx.d(6) as usize);
-    let v = pages(len, |i| unsafe { vm::read(list + 8 * i) });
+    let mut v = pages(len, |i| unsafe { vm::read(list + 8 * i) });
+    let mut to = vec![];
+    if !write {
+        to.extend(v.iter().map(|p| Landing::new(p.iov_base as u64, p.iov_len)));
+        v.iter_mut().zip(&mut to).for_each(|(p, l)| p.iov_base = l.at() as *mut _);
+    }
     let fd = f.fd.as_raw_fd();
     let mut pos = f.pos.lock();
     let at = place(cx, &f, *pos, write)?;
@@ -371,6 +377,9 @@ fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
     }
     *pos = at + n as u64;
     drop(pos);
+    for (i, l) in to.iter().enumerate().take(n.div_ceil(4096)) {
+        l.land((n - i * 4096).min(4096));
+    }
     let result = if n == 0 && len != 0 { Err(END_OF_FILE) } else { Ok((SUCCESS, n as u64)) };
     if write {
         watch::report(watch::MODIFIED, false, &f.host);
@@ -384,7 +393,8 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
     let fd = f.fd.as_raw_fd();
     let mut pos = f.pos.lock();
     let at = place(cx, f, *pos, write)?;
-    let (p, off) = (buf as *mut libc::c_void, at as i64);
+    let mut to = Landing::new(buf, if write { 0 } else { len });
+    let (p, off) = (to.at() as *mut libc::c_void, at as i64);
     let mut n = match write {
         true => unsafe { libc::pwrite(fd, p, len, off) },
         false => unsafe { libc::pread(fd, p, len, off) },
@@ -415,6 +425,9 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
         let s = if stream { PIPE_BROKEN } else { END_OF_FILE };
         put(iosb, [u64::from(s), 0]);
         return Err(s);
+    }
+    if !write {
+        to.land(n as usize);
     }
     Ok((SUCCESS, n as u64))
 }

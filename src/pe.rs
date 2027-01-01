@@ -1,4 +1,4 @@
-//! PE32+ headers: just what the kernel side of image loading needs.
+//! PE32+ and PE32 headers: just what the kernel side of image loading needs.
 use crate::status::{INVALID_IMAGE_FORMAT, Result};
 
 const PAGE: usize = crate::vm::PAGE as usize;
@@ -33,6 +33,10 @@ pub struct Pe {
     pub stack_commit: u64,
     pub loader_flags: u32,
     pub base_field: usize,
+    /// PE32, which has a base of 32 bits.
+    pub narrow: bool,
+    /// The flags in the header of a .NET program or library.
+    pub managed: Option<u32>,
     pub dirs: Vec<(u32, u32)>,
     pub sections: Vec<Section>,
 }
@@ -59,15 +63,21 @@ impl Pe {
         }
         let nt = r32(b, 0x3C)? as usize;
         let opt = nt.checked_add(24).ok_or(INVALID_IMAGE_FORMAT)?;
-        if r32(b, nt)? != 0x4550 || r16(b, opt)? != 0x20B {
-            return Err(INVALID_IMAGE_FORMAT);
-        }
-        let ndirs = r32(b, opt + 108)?.min(16) as usize;
-        let dirs = (0..ndirs)
-            .map(|i| Ok((r32(b, opt + 112 + 8 * i)?, r32(b, opt + 116 + 8 * i)?)))
+        let narrow = match r16(b, opt)? {
+            _ if r32(b, nt)? != 0x4550 => return Err(INVALID_IMAGE_FORMAT),
+            0x10B => true,
+            0x20B => false,
+            _ => return Err(INVALID_IMAGE_FORMAT),
+        };
+        // The fields that have the size of a pointer, and with them what comes after.
+        let long = |wide, short| if narrow { r32(b, opt + short).map(Into::into) } else { r64(b, opt + wide) };
+        let tail = opt + if narrow { 88 } else { 104 };
+        let ndirs = r32(b, tail + 4)?.min(16) as usize;
+        let dirs: Vec<_> = (0..ndirs)
+            .map(|i| Ok((r32(b, tail + 8 + 8 * i)?, r32(b, tail + 12 + 8 * i)?)))
             .collect::<Result<_>>()?;
         let table = opt + r16(b, nt + 20)? as usize;
-        let sections = (0..r16(b, nt + 6)? as usize)
+        let sections: Vec<_> = (0..r16(b, nt + 6)? as usize)
             .map(|i| {
                 let s = table + 40 * i;
                 let name = rd::<8>(b, s)?;
@@ -81,14 +91,20 @@ impl Pe {
                 })
             })
             .collect::<Result<_>>()?;
+        let header = dirs.get(14).filter(|d| d.1 != 0).and_then(|&(at, _)| {
+            let s = sections.iter().find(|s: &&Section| at.checked_sub(s.rva).is_some_and(|n| n < s.raw_size))?;
+            r32(b, s.raw as usize + (at - s.rva) as usize + 16).ok()
+        });
         Ok(Pe {
+            narrow,
+            managed: header,
             machine: r16(b, nt + 4)?,
             stamp: r32(b, nt + 8)?,
             characteristics: r16(b, nt + 22)?,
             code_size: r32(b, opt + 4)?,
             entry: r32(b, opt + 16)?,
-            base: r64(b, opt + 24)?,
-            base_field: opt + 24,
+            base: long(24, 28)?,
+            base_field: opt + if narrow { 28 } else { 24 },
             os_version: (r16(b, opt + 40)?, r16(b, opt + 42)?),
             subsystem_version: (r16(b, opt + 48)?, r16(b, opt + 50)?),
             image_size: r32(b, opt + 56)?,
@@ -96,12 +112,25 @@ impl Pe {
             checksum: r32(b, opt + 64)?,
             subsystem: r16(b, opt + 68)?,
             dll_characteristics: r16(b, opt + 70)?,
-            stack_reserve: r64(b, opt + 72)?,
-            stack_commit: r64(b, opt + 80)?,
-            loader_flags: r32(b, opt + 104)?,
+            stack_reserve: long(72, 72)?,
+            stack_commit: long(80, 76)?,
+            loader_flags: r32(b, tail)?,
             dirs,
             sections,
         })
+    }
+
+    /// Whether it is .NET code without a word for a processor, in a file for 32 bits that may run
+    /// with any number of them. The loader and the runtime make the rest of it in the process.
+    pub fn any_cpu(&self) -> bool {
+        const IL_ONLY: u32 = 1;
+        const NEEDS_32_BITS: u32 = 2;
+        self.narrow && self.managed.is_some_and(|f| f & (IL_ONLY | NEEDS_32_BITS) == IL_ONLY)
+    }
+
+    /// Whether there can be a process of this program.
+    pub fn runs(&self) -> bool {
+        self.machine == crate::arch::MACHINE || self.any_cpu()
     }
 
     /// The image as it lies in memory at `base`, relocated.
@@ -135,7 +164,8 @@ impl Pe {
         if delta == 0 {
             return Ok(vec![]);
         }
-        m[self.base_field..self.base_field + 8].copy_from_slice(&base.to_le_bytes());
+        let field = if self.narrow { 4 } else { 8 };
+        m[self.base_field..self.base_field + field].copy_from_slice(&base.to_le_bytes()[..field]);
         let mut changed = vec![self.base_field / PAGE];
         let Some(&(rva, size)) = self.dirs.get(5).filter(|d| d.1 != 0) else {
             // IMAGE_FILE_RELOCS_STRIPPED
@@ -239,6 +269,8 @@ mod tests {
             stack_commit: 0,
             loader_flags: 0,
             base_field: 0,
+            narrow: false,
+            managed: None,
             dirs: vec![(0, 0), (0, 0), (root, size)],
             sections: vec![],
         };
@@ -250,5 +282,36 @@ mod tests {
         assert_eq!(pe(u32::MAX, 8).resource(&m, 24, 1), None);
         m.truncate(0x5A);
         assert_eq!(pe(0, 0x58).resource(&m, 24, 1), None);
+    }
+
+    #[test]
+    fn reads_a_program_for_32_bits() {
+        let mut f = vec![0u8; 0x1000];
+        let mut put = |at: usize, b: &[u8]| f[at..at + b.len()].copy_from_slice(b);
+        put(0, b"MZ");
+        put(0x3C, &[0x40]);
+        put(0x40, b"PE");
+        put(0x44, &[0x4C, 1, 1]);
+        put(0x54, &[0xE0]);
+        put(0x58, &[0x0B, 1]);
+        put(0x58 + 28, &0x40_0000u32.to_le_bytes());
+        put(0x58 + 56, &0x3000u32.to_le_bytes());
+        put(0x58 + 72, &[0x10_0000u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat());
+        put(0x58 + 92, &[16]);
+        put(0x58 + 96 + 5 * 8, &[0x2000u32.to_le_bytes(), 10u32.to_le_bytes()].concat());
+        put(0x58 + 96 + 14 * 8, &[0x2020u32.to_le_bytes(), 72u32.to_le_bytes()].concat());
+        put(0x138 + 8, &[0x1000u32, 0x2000, 0x200, 0x400].map(u32::to_le_bytes).concat());
+        // One relocation, and the flags of the .NET header.
+        put(0x400, &[0, 0x20, 0, 0, 10, 0, 0, 0, 0x40, 0x30]);
+        put(0x420 + 16, &[1]);
+        put(0x440, &[0x40_2000u32, 7].map(u32::to_le_bytes).concat());
+        let pe = Pe::parse(&f).unwrap();
+        assert_eq!((pe.base, pe.stack_reserve, pe.stack_commit, pe.managed), (0x40_0000, 0x10_0000, 0x1000, Some(1)));
+        assert!(pe.any_cpu());
+        let m = pe.layout(&f, 0x7000_0000).unwrap();
+        // What comes after the two addresses is as it was.
+        assert_eq!([0x58 + 28, 0x58 + 32, 0x2040, 0x2044].map(|at| r32(&m, at).unwrap()), [0x7000_0000, 0, 0x7000_2000, 7]);
+        f[0x430] = 3;
+        assert!(!Pe::parse(&f).unwrap().any_cpu());
     }
 }

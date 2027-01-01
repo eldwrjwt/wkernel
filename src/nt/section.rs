@@ -16,7 +16,10 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::Ordering::{AcqRel, Acquire},
+    },
 };
 
 const SEC_IMAGE: u32 = 0x100_0000;
@@ -77,7 +80,8 @@ pub fn information(p: &Pe) -> Blob {
         .w(p.dll_characteristics)
         .w(p.machine)
         .b(u8::from(p.code_size != 0))
-        .b(0)
+        // ComPlusNativeReady, ComPlusILOnly
+        .b(u8::from(p.any_cpu()) | p.managed.map_or(0, |f| f as u8 & 1) << 1)
         .d(p.loader_flags)
         .d(p.image_size)
         .d(p.checksum)
@@ -296,6 +300,9 @@ pub fn writer(m: &std::fs::Metadata) -> Result<Writer> {
     Writer::new(&kernel().images, m)
 }
 
+/// Images are not put below this, where programs have what wants to be at a certain address.
+const FIRST_IMAGE: u64 = 0x1000_0000;
+
 /// The shared copy of an image file, which is made if this is its first use.
 pub fn image(host: &Path) -> Result<Arc<Image>> {
     image_of(&kernel().images, host)
@@ -328,11 +335,12 @@ fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
     let pe = Pe::parse(data)?;
     let size = align_up(pe.image_size.into(), GRAIN);
     let movable = pe.dirs.get(5).is_some_and(|d| d.1 != 0) && pe.dll_characteristics & 0x40 != 0;
-    let base = if movable {
-        kernel().next_image.fetch_sub(size, std::sync::atomic::Ordering::AcqRel) - size
-    } else {
-        pe.base
+    let place = || {
+        let next = if pe.narrow { &kernel().next_narrow } else { &kernel().next_image };
+        let below = |n: u64| n.checked_sub(size).filter(|n| *n >= FIRST_IMAGE);
+        next.try_update(AcqRel, Acquire, below).ok().map(|n| n - size)
     };
+    let base = movable.then(place).flatten().unwrap_or(pe.base);
     let (own, same) = share(&pe, (!written).then_some(&file), data, base)?;
     let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, whole: Mutex::new(None), host: host.into() });
     let mut all = images.lock();
@@ -464,7 +472,8 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64) -> Result<(u64, Status)> {
     let pe = &i.pe;
     let size = align_up(pe.image_size.into(), PAGE);
     let mut vm = kernel::vm();
-    let mut reserve = |at| vm.reserve(at, size, PAGE_EXECUTE_WRITECOPY, MEM_IMAGE, u64::MAX, 0);
+    let limit = if pe.narrow { u32::MAX.into() } else { u64::MAX };
+    let mut reserve = |at| vm.reserve(at, size, PAGE_EXECUTE_WRITECOPY, MEM_IMAGE, limit, 0);
     let base = match want {
         0 => reserve(i.base).or_else(|_| reserve(0))?,
         w => reserve(w)?,

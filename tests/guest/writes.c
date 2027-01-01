@@ -1,0 +1,96 @@
+// Memory whose writes are watched: by the program, by the kernel, and while it is asked.
+typedef void *H;
+typedef unsigned int U32;
+typedef unsigned long long U64;
+typedef unsigned short W;
+#define API __declspec(dllimport)
+API void *VirtualAlloc(void *, U64, U32, U32);
+API int VirtualFree(void *, U64, U32);
+API int VirtualProtect(void *, U64, U32, U32 *);
+API U32 GetWriteWatch(U32, void *, U64, void **, U64 *, U32 *);
+API U32 ResetWriteWatch(void *, U64);
+API H CreateFileW(const W *, U32, U32, void *, U32, U32, H);
+API int ReadFile(H, void *, U32, U32 *, void *);
+API int WriteProcessMemory(H, void *, const void *, U64, U64 *);
+API int ReadProcessMemory(H, const void *, void *, U64, U64 *);
+API H OpenProcess(U32, int, U32);
+API int CompareObjectHandles(H, H);
+API U32 GetCurrentProcessId(void);
+API H CreateThread(void *, U64, U32 (*)(void *), void *, U32, U32 *);
+API U32 WaitForSingleObject(H, U32);
+API void ExitProcess(U32);
+API H GetStdHandle(U32);
+API int WriteFile(H, const void *, U32, U32 *, void *);
+
+static int bad;
+static void text(const char *s) { U32 n = 0, w; while (s[n]) n++; WriteFile(GetStdHandle(-11), s, n, &w, 0); }
+static void hex(U64 v) { char b[19]; int i = 18; b[i] = 0; do b[--i] = "0123456789abcdef"[v & 15]; while (v >>= 4); text(b + i); }
+static void check(int line, U64 got, U64 want) {
+  if (got == want) return;
+  bad++; text("line 0x"); hex(line); text(": "); hex(got); text(", not "); hex(want); text("\r\n");
+}
+#define IS(a, b) check(__LINE__, (U64)(a), (U64)(b))
+#define PAGES 64
+#define P(i) (m + 4096 * (i))
+static volatile char *m;
+static void *at[PAGES];
+// The pages written to, as bits.
+static U64 asked(U32 flags) {
+  U64 n = PAGES, all = 0; U32 size = 0;
+  IS(GetWriteWatch(flags, (void *)m, 4096 * PAGES, at, &n, &size), 0); IS(size, 4096);
+  for (U64 i = 0; i < n; i++) all |= 1ull << (((char *)at[i] - (char *)m) >> 12);
+  return all;
+}
+#define WRITERS 4
+static volatile int over;
+// Each has a number of its own in every page.
+#define OWN(p, i) ((volatile U32 *)P(p))[i]
+static U32 writer(void *x) {
+  for (U32 v = 1; v <= 300000; v++) OWN(v * 7 % PAGES, (U64)x) = v;
+  __atomic_add_fetch(&over, 1, 5); return 0;
+}
+
+void start(void) {
+  U32 old, n; U64 k = 1, done; static char b[9000]; static U32 seen[PAGES][WRITERS];
+  m = VirtualAlloc(0, 4096 * PAGES, 0x203000, 4);
+  IS(asked(0), 0);
+  P(1)[5] = 1; P(3)[0] = 1; IS(P(2)[0], 0);
+  IS(asked(0), 0xA); IS(asked(1), 0xA); IS(asked(0), 0);
+  P(3)[1] = 2; IS(P(3)[0], 1); IS(asked(0), 8);
+  // Only as many as fit are reset.
+  P(4)[0] = 1; IS(GetWriteWatch(1, (void *)m, 4096 * PAGES, at, &k, &n), 0); IS(k, 1); IS(asked(0), 0x10);
+  IS(ResetWriteWatch((void *)m, 4096 * PAGES), 0); IS(asked(0), 0);
+  // A protection that is taken and given back changes nothing.
+  P(5)[0] = 1; IS(VirtualProtect((void *)P(4), 8192, 2, &old), 1); IS(VirtualProtect((void *)P(4), 8192, 4, &old), 1); IS(old, 2);
+  P(4)[0] = 1; IS(asked(1), 0x30);
+  // The kernel writes, here and as another process does.
+  H f = CreateFileW(L"C:\\Windows\\System32\\ntdll.dll", 0x80000000, 1, 0, 3, 0, 0);
+  IS(ReadFile(f, (void *)(P(7) + 4000), 5000, &n, 0), 1); IS(n, 5000); IS(P(7)[4000], 'M'); IS(asked(1), 0x380);
+  H me = OpenProcess(0x1F0FFF, 0, GetCurrentProcessId());
+  IS(CompareObjectHandles((H)-1, me), 1); IS(CompareObjectHandles((H)-2, me), 0);
+  for (int i = 0; i < 9000; i++) b[i] = i * 7;
+  IS(WriteProcessMemory(me, (void *)(P(10) + 100), b, 9000, &done), 1); IS(done, 9000);
+  int same = 0; for (int i = 0; i < 9000; i++) same += P(10)[100 + i] == b[i];
+  IS(same, 9000); IS(asked(1), 0x1C00);
+  IS(ReadProcessMemory(me, b, (void *)P(20), 5000, &done), 1); IS(P(20)[3], 21); IS(asked(1), 0x300000);
+  // Nothing is lost that is written while it is asked, be it reset by the question or after it.
+  for (int apart = 0; apart < 2; apart++) {
+    H t[WRITERS]; over = 0;
+    for (U64 i = 0; i < WRITERS; i++) t[i] = CreateThread(0, 0, writer, (void *)i, 0, 0);
+    for (int last = 0;;) {
+      U64 all = asked(!apart);
+      if (apart) for (int p = 0; p < PAGES; p++) if (all >> p & 1) ResetWriteWatch((void *)P(p), 4096);
+      for (int p = 0; p < PAGES; p++) if (all >> p & 1) for (int i = 0; i < WRITERS; i++) seen[p][i] = OWN(p, i);
+      if (last) break;
+      last = over == WRITERS;
+    }
+    same = 0; for (int p = 0; p < PAGES; p++) for (int i = 0; i < WRITERS; i++) same += seen[p][i] == OWN(p, i);
+    IS(same, PAGES * WRITERS); IS(asked(0), 0);
+    for (int i = 0; i < WRITERS; i++) IS(WaitForSingleObject(t[i], 5000), 0);
+  }
+  // It starts anew where memory was given back, and other memory is not watched.
+  VirtualFree((void *)m, 4096 * 2, 0x4000); VirtualAlloc((void *)m, 4096 * 2, 0x1000, 4); IS(asked(0) & 3, 0);
+  void *other = VirtualAlloc(0, 4096, 0x3000, 4); k = 1; IS(GetWriteWatch(0, other, 4096, at, &k, &n) != 0, 1);
+  text(bad ? "writes: FAILED\r\n" : "writes: all passed\r\n");
+  ExitProcess(bad);
+}

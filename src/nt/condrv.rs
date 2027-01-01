@@ -34,6 +34,9 @@ const SET_SERVER_INFORMATION: u32 = 0x50_001F;
 const GET_SERVER_PID: u32 = 0x50_0023;
 const LAUNCH_SERVER: u32 = 0x50_0037;
 
+/// A kind of object.
+const SCREEN_BUFFER: u32 = 3;
+
 // What the server is asked to do.
 const CONNECT: u32 = 1;
 const DISCONNECT: u32 = 2;
@@ -366,6 +369,9 @@ pub fn open(cx: &mut Cx, options: u32, share: u32, (ea, ea_len): (u64, u32)) -> 
         };
         let read = u32::from(access & 0x9000_0001 != 0) << 31;
         let write = u32::from(access & 0x5000_0006 != 0) << 30;
+        // The share mode of the caller counts for new screen buffers only; what the console has is
+        // open to all its clients.
+        let share = if kind == SCREEN_BUFFER { share } else { 3 };
         let input = Blob::default().d(kind).d(share).d(read | write).0;
         let (object, _) = checked(c.console.ask(Message::new(CREATE_OBJECT, c.process, 0, input, 0))?)?;
         Ok::<_, Status>((c.console.clone(), Role::Buffer(c, object)))
@@ -388,7 +394,7 @@ pub fn open(cx: &mut Cx, options: u32, share: u32, (ea, ea_len): (u64, u32)) -> 
         }
         "input" | "currentin" => buffer(1)?,
         "output" | "currentout" => buffer(2)?,
-        "screenbuffer" => buffer(3)?,
+        "screenbuffer" => buffer(SCREEN_BUFFER)?,
         "console" => buffer(4)?,
         _ => {
             gap!("console driver name {name}");

@@ -445,6 +445,8 @@ pub fn populate(plan: Plan) -> Result<(arch::Start, u64)> {
     let entry = image + u64::from(plan.exe.entry);
     let stack = thread::new_stack(plan.exe.stack_reserve, plan.exe.stack_commit)?;
     let teb = thread::new_teb(peb, stack)?;
+    // InitialThread, for which the loader puts the start of .NET in the place of the entry point.
+    unsafe { vm::write(teb + 0x17EE, 0x400u16) };
     let first = if plan.bare {
         arch::Start { pc: entry, sp: arch::entry_sp(stack.0), args: [peb, 0], teb }
     } else {
@@ -563,7 +565,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
         namespace(!first);
         let (host, path) = locate(&program)?;
         let exe = section::image(&host)?;
-        if exe.pe.machine != arch::MACHINE {
+        if !exe.pe.runs() {
             return Err(INVALID_IMAGE_FORMAT);
         }
         // The session manager starts copies of itself by the name it was given.

@@ -472,7 +472,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
     let job = super::job::inherited(&parent, pflags & BREAKAWAY != 0)?;
     let host = crate::fs::resolve(&image)?;
     let exe = section::image(&host)?;
-    if exe.pe.machine != crate::arch::MACHINE {
+    if !exe.pe.runs() {
         return Err(0xC000_0131);
     }
     if exe.pe.characteristics & 0x2000 != 0 {
@@ -569,11 +569,14 @@ fn create(cx: &mut Cx) -> Result<Status> {
             (read::<u64>(peb + 0x20), found.map(|(at, size)| (base + u64::from(at), size)))
         })?;
         const MANIFEST_DETECTED: u32 = 8;
+        // The program's file is one for another machine, but the process is not.
+        const ADDRESS_SPACE_OVERRIDE: u32 = 2;
+        let flags = if manifest.is_some() { MANIFEST_DETECTED } else { 0 } | if exe.pe.any_cpu() { ADDRESS_SPACE_OVERRIDE } else { 0 };
         let (at, size) = manifest.unwrap_or_default();
         unsafe {
             // PsCreateSuccess
             write(info + 0x08, 6u32);
-            write(info + 0x10, if manifest.is_some() { MANIFEST_DETECTED } else { 0 });
+            write(info + 0x10, flags);
             write(info + 0x18, [file, section, params]);
             write(info + 0x30, [0u32, 1]);
             write(info + 0x38, [peb, 0, at, u64::from(size)]);
