@@ -15,6 +15,7 @@ pub mod file;
 pub mod input;
 pub mod io;
 pub mod memory;
+mod message;
 pub mod licence;
 mod misc;
 pub mod mount;

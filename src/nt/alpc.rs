@@ -11,6 +11,7 @@
 use super::{
     Attributes, Blob, Cx, Handler, put, reply,
     sync::deadline,
+    message::{self, Form, HEADER, Raw},
     token::{Token, effective},
     ustr,
 };
@@ -30,7 +31,6 @@ use std::{
     time::Instant,
 };
 
-const HEADER: usize = 0x28;
 pub const SYSTEM_PROCESS: u32 = 4;
 
 const REQUEST: u16 = 1;
@@ -613,37 +613,6 @@ fn create(oa: u64, max: u64, attrs: u64) -> Result<u64> {
     Ok(h)
 }
 
-/// A message of the guest: number, type and payload.
-struct Raw {
-    id: u32,
-    kind: u16,
-    data: Vec<u8>,
-}
-fn read_message(p: u64) -> Raw {
-    unsafe {
-        let n = vm::read::<u16>(p) as usize;
-        let data = vm::bytes(p + HEADER as u64, n);
-        Raw { id: vm::read(p + 0x18), kind: vm::read(p + 4), data }
-    }
-}
-
-/// Writes a message into a buffer of `room` bytes, or fails and says how much it takes.
-fn write_message(p: u64, room: Option<u64>, id: u32, kind: u16, from: (u32, u32), data: &[u8]) -> Result<u64> {
-    let total = (HEADER + data.len()) as u64;
-    if room.is_some_and(|r| r < total) {
-        return Err(BUFFER_TOO_SMALL);
-    }
-    if p != 0 {
-        let b = Blob::default().w(data.len() as u16).w(total as u16).w(kind).w(0);
-        let b = b.q(from.0.into()).q(from.1.into()).d(id).d(0).q(0).0;
-        unsafe {
-            vm::store(p, &b);
-            vm::store(p + HEADER as u64, data);
-        }
-    }
-    Ok(total)
-}
-
 /// Where an attribute is in ALPC_MESSAGE_ATTRIBUTES, if there is room for it.
 fn attribute(p: u64, which: u32) -> Option<u64> {
     if p == 0 {
@@ -738,7 +707,7 @@ fn query(p: &Arc<Port>, message: u64, class: u32, to: u64, room: usize) -> Resul
             if class == 0 { token.user.clone() } else { token.id.to_le_bytes().to_vec() }
         }
         3 if room >= 20 => {
-            let id: u32 = unsafe { vm::read(message + 0x18) };
+            let id = message::id(message);
             let mut s = p.queue().state.lock();
             let all = s.handles.get(&id).ok_or(INVALID_MESSAGE)?;
             let i: u32 = unsafe { vm::read(to) };
@@ -924,10 +893,10 @@ fn call(p: &Arc<Port>, raw: Raw, c: Cargo, until: Option<Instant>) -> Result<(u3
 }
 
 /// Receives a message into the guest's buffer, from the queue of `q`.
-fn receive(p: &Arc<Port>, q: &Arc<Port>, buf: u64, room: Option<u64>, attrs: u64, until: Option<Instant>, alertable: bool) -> Result<(Arc<Message>, u64)> {
-    let m = q.pop(room, until, alertable)?;
+fn receive(p: &Arc<Port>, q: &Arc<Port>, form: Form, buf: u64, room: Option<u64>, attrs: u64, until: Option<Instant>, alertable: bool) -> Result<(Arc<Message>, u64)> {
+    let m = q.pop(form.room(room), until, alertable)?;
     let kind = m.kind();
-    let size = write_message(buf, room, m.id, kind, m.from, &m.data)?;
+    let size = message::write(buf, form, room, m.id, kind, m.from, &m.data)?;
     if kind == CANCELED {
         m.give_up(&mut tables());
     }
@@ -976,7 +945,7 @@ fn post(p: &Arc<Port>, flags: u32, at: u64, raw: Raw, attrs: u64) -> Result<()> 
     }
     let kind = if flags & RELEASE_MESSAGE != 0 { DATAGRAM } else { REQUEST | CONTINUATION };
     let m = new_message(p, &other_end(p)?, kind, raw.data, c, false);
-    put(at + 0x18, m.id);
+    message::set_id(at, m.id);
     // What the sender needs to cancel it. The RPC library waits for the number to appear.
     if let Some(a) = sent(attrs, ATTR_CONTEXT) {
         put(a + 16, [0, m.id, 0]);
@@ -1008,27 +977,27 @@ fn withdraw(p: &Arc<Port>, id: u32) -> Result<Status> {
 
 /// Sends a message of a driver's without waiting for anything.
 pub fn notify(p: &Arc<Port>, at: u64) -> Result<()> {
-    let raw = read_message(at);
+    let raw = message::read(at);
     note!("driver sends {} bytes", raw.data.len());
     push(&new_message(p, &other_end(p)?, DATAGRAM, raw.data, Cargo::default(), false))
 }
 
 /// Sends a driver's request and writes the answer to `recv`, where `size` says there is room.
 pub fn request(p: &Arc<Port>, at: u64, recv: u64, size: u64, until: Option<Instant>) -> Result<()> {
-    let raw = read_message(at);
+    let raw = message::read(at);
     note!("driver asks with {} bytes {:02x?}", raw.data.len(), &raw.data[..raw.data.len().min(64)]);
     let room = (size != 0).then(|| unsafe { vm::read::<u64>(size) });
     let m = new_message(p, &other_end(p)?, REQUEST | CONTINUATION, raw.data, Cargo::default(), true);
     push(&m)?;
     let a = answer(&m, until)?;
-    let n = write_message(recv, room, m.id, a.kind, a.from, &a.data);
+    let n = message::write(recv, Form::WIDE, room, m.id, a.kind, a.from, &a.data);
     put(size, (HEADER + a.data.len()) as u64);
     n.map(|_| ())
 }
 
 /// What a pool's worker left to be sent when it comes back for more work.
 pub fn send_deferred(h: u64, flags: u32, at: u64) -> Result<()> {
-    post(&port(h)?, flags, at, read_message(at), 0)
+    post(&port(h)?, flags, at, message::read(at), 0)
 }
 
 fn transact(cx: &mut Cx) -> Result<Status> {
@@ -1036,29 +1005,36 @@ fn transact(cx: &mut Cx) -> Result<Status> {
     let (flags, send, sattrs) = (cx.d(1), cx.a(2), cx.a(3));
     let (recv, psize, rattrs, until) = (cx.a(4), cx.a(5), cx.a(6), deadline(cx.a(7)));
     let room = (psize != 0).then(|| unsafe { vm::read::<u64>(psize) });
+    let form = Form::of(flags);
+    let (sattrs, rattrs) = (message::Attributes::new(form, sattrs), message::Attributes::new(form, rattrs));
     if send != 0 {
-        let raw = read_message(send);
+        let raw = message::read(send);
         if flags & SYNC_REQUEST != 0 && !(raw.id != 0 && p.queue().state.lock().pending.contains_key(&raw.id)) {
             fits(&p, &raw)?;
-            let c = cargo(&p, sattrs)?;
+            let c = cargo(&p, sattrs.at())?;
             note!("request of {} bytes", raw.data.len());
             let (id, context, a) = call(&p, raw, c, until)?;
-            let n = write_message(recv, room, id, a.kind, a.from, &a.data);
-            put(psize, (HEADER + a.data.len()) as u64);
+            let n = message::write(recv, form, room, id, a.kind, a.from, &a.data);
+            put(psize, (form.header + a.data.len()) as u64);
             n?;
-            deliver(rattrs, &p, (0, context, id, a.number), a.view.as_ref(), a.handles, None)?;
+            deliver(rattrs.at(), &p, (0, context, id, a.number), a.view.as_ref(), a.handles, None)?;
+            rattrs.give();
             return Ok(SUCCESS);
         }
-        post(&p, flags, send, raw, sattrs)?;
+        post(&p, flags, send, raw, sattrs.at())?;
+        sattrs.give();
     }
     if recv != 0 {
         // Who is called for each message never waits for one.
         let until = if p.state.lock().callback.is_some() { Some(Instant::now()) } else { until };
-        match receive(&p, &p, recv, room, rattrs, until, flags & WAIT_ALERTABLE != 0) {
-            Ok((_, n)) => put(psize, n),
+        match receive(&p, &p, form, recv, room, rattrs.at(), until, flags & WAIT_ALERTABLE != 0) {
+            Ok((_, n)) => {
+                put(psize, n);
+                rattrs.give();
+            }
             Err(s @ (TIMEOUT | USER_APC)) => return Ok(s),
             Err(BUFFER_TOO_SMALL) => {
-                let n = p.state.lock().queue.front().map_or(0, |m| HEADER + m.data.len());
+                let n = p.state.lock().queue.front().map_or(0, |m| form.header + m.data.len());
                 put(psize, n as u64);
                 return Err(BUFFER_TOO_SMALL);
             }
@@ -1094,8 +1070,8 @@ fn connect(p: &Arc<Port>, name: &str, data: Vec<u8>, c: Cargo, wait: bool, until
     Ok((m, a.inspect_err(|_| disconnect(p))?))
 }
 
-fn accept(cx: &mut Cx, server: &Arc<Port>, request: u64, context: Option<u64>, yes: bool) -> Result<Option<Arc<Port>>> {
-    let raw = read_message(request);
+fn accept(cx: &mut Cx, server: &Arc<Port>, form: Form, request: u64, context: Option<u64>, yes: bool) -> Result<Option<Arc<Port>>> {
+    let raw = message::read(request);
     let m = server.queue().state.lock().pending.remove(&raw.id).ok_or(MISMATCH)?;
     let t = thread();
     let end = |port: &Arc<Port>, r: Result<Vec<u8>>| {
@@ -1129,7 +1105,7 @@ fn accept(cx: &mut Cx, server: &Arc<Port>, request: u64, context: Option<u64>, y
     if context.is_none() {
         p.context.store(h, Release);
     }
-    cx.put(0, h);
+    if form.narrow { cx.put(0, h as u32) } else { cx.put(0, h) }
     end(&p, Ok(raw.data));
     Ok(Some(p))
 }
@@ -1137,14 +1113,15 @@ fn accept(cx: &mut Cx, server: &Arc<Port>, request: u64, context: Option<u64>, y
 /// NtAlpcConnectPort and its extended form, which differ in how names are given.
 fn alpc_connect(cx: &mut Cx, name: String, attrs: u64) -> Result<Status> {
     let (flags, msg, psize) = (cx.d(4), cx.a(6), cx.a(7));
-    let (out, back, until) = (cx.a(8), cx.a(9), deadline(cx.a(10)));
+    let (form, until) = (Form::of(flags), deadline(cx.a(10)));
+    let [out, back] = [8, 9].map(|i| message::Attributes::new(form, cx.a(i)));
     let max: u64 = if attrs == 0 { 0x1000 } else { unsafe { vm::read(attrs + 0x10) } };
     let wide = cx.name == "NtAlpcConnectPortEx";
     let room = (psize != 0).then(|| unsafe {
         if wide { vm::read::<u64>(psize) } else { vm::read::<u32>(psize).into() }
     });
-    let data = if msg == 0 { vec![] } else { read_message(msg).data };
-    let c = match sent(out, ATTR_CONTEXT) {
+    let data = if msg == 0 { vec![] } else { message::read(msg).data };
+    let c = match sent(out.at(), ATTR_CONTEXT) {
         Some(a) => Cargo { context: unsafe { vm::read(a + 8) }, ..Default::default() },
         None => Cargo::default(),
     };
@@ -1155,9 +1132,10 @@ fn alpc_connect(cx: &mut Cx, name: String, attrs: u64) -> Result<Status> {
     p.state.lock().client = Client::new(if attrs == 0 { 0 } else { attrs + 4 });
     let (m, a) = connect(&p, &name, data, c, wait, until)?;
     if let Some(a) = a {
-        let n = write_message(msg, room.filter(|_| msg != 0), m.id, a.kind, a.from, &a.data)?;
+        let n = message::write(msg, form, room.filter(|_| msg != 0), m.id, a.kind, a.from, &a.data)?;
         if wide { put(psize, n) } else { put(psize, n as u32) }
-        deliver(back, &p, (0, m.context, m.id, a.number), None, vec![], None)?;
+        deliver(back.at(), &p, (0, m.context, m.id, a.number), None, vec![], None)?;
+        back.give();
     }
     cx.put(0, publish(&p, None, 0x1F_0001, super::Attributes::read(cx.a(2)).handle())?);
     Ok(SUCCESS)
@@ -1224,7 +1202,7 @@ fn lpc_accept(cx: &mut Cx) -> Result<Status> {
         put(theirs + 8, [size, base]);
     }
     // Without a context the handle stands for the client.
-    accept(cx, &server, request, (context != 0).then_some(context), yes)?;
+    accept(cx, &server, Form::WIDE, request, (context != 0).then_some(context), yes)?;
     Ok(SUCCESS)
 }
 
@@ -1232,9 +1210,9 @@ fn lpc_receive(cx: &mut Cx, until: Option<Instant>) -> Result<Status> {
     let p = port(cx.a(0))?;
     let (context, answer, buf) = (cx.a(1), cx.a(2), cx.a(3));
     if answer != 0 {
-        respond(&p, read_message(answer), Cargo::default())?;
+        respond(&p, message::read(answer), Cargo::default())?;
     }
-    match receive(&p, p.queue(), buf, None, 0, until, false) {
+    match receive(&p, p.queue(), Form::WIDE, buf, None, 0, until, false) {
         Ok((m, _)) => {
             // Servers of the old kind, such as dwm, know the plain types only.
             put(buf + 4, m.kind() & !CONTINUATION);
@@ -1248,7 +1226,7 @@ fn lpc_receive(cx: &mut Cx, until: Option<Instant>) -> Result<Status> {
 
 /// The message a server holds, by the id in the guest's copy.
 fn held(p: &Arc<Port>, msg: u64) -> Result<Arc<Message>> {
-    let id: u32 = unsafe { vm::read(msg + 0x18) };
+    let id = message::id(msg);
     p.queue().state.lock().pending.get(&id).cloned().ok_or(MISMATCH)
 }
 
@@ -1266,7 +1244,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtAlpcAcceptConnectPort", |cx| {
         let p = port(cx.a(1))?;
         let (context, request, yes) = (cx.a(5), cx.a(6), cx.d(8) & 0xFF != 0);
-        accept(cx, &p, request, Some(context), yes)?;
+        accept(cx, &p, Form::of(cx.d(2)), request, Some(context), yes)?;
         Ok(SUCCESS)
     }),
     ("NtAlpcSendWaitReceivePort", transact),
@@ -1342,7 +1320,9 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtAlpcCancelMessage", |cx| {
         let p = port(cx.a(0))?;
-        let id: u32 = unsafe { vm::read(cx.a(2) + 0x14) };
+        // The attribute for a context, whose addresses come first.
+        let narrow = cx.d(1) & 4 != 0 && super::narrow::here();
+        let id: u32 = unsafe { vm::read(cx.a(2) + if narrow { 0xC } else { 0x14 }) };
         let Some(m) = p.queue().state.lock().pending.remove(&id) else { return withdraw(&p, id) };
         m.fail(CANCELLED);
         Ok(SUCCESS)
@@ -1430,14 +1410,14 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtAlpcOpenSenderProcess", |cx| {
-        let pid: u64 = unsafe { vm::read(cx.a(2) + 8) };
-        let p = tables().processes.get(&(pid as u32)).cloned().ok_or(NO_SUCH_PROCESS)?;
+        let [pid, _] = message::sender(cx.a(2));
+        let p = tables().processes.get(&pid).cloned().ok_or(NO_SUCH_PROCESS)?;
         cx.put(0, ob::process_handle(&p, cx.d(4), 0)?);
         Ok(SUCCESS)
     }),
     ("NtAlpcOpenSenderThread", |cx| {
-        let tid: u64 = unsafe { vm::read(cx.a(2) + 0x10) };
-        let t = tables().threads.get(&(tid as u32)).cloned().ok_or(NO_SUCH_PROCESS)?;
+        let [_, tid] = message::sender(cx.a(2));
+        let t = tables().threads.get(&tid).cloned().ok_or(NO_SUCH_PROCESS)?;
         cx.put(0, ob::thread_handle(&t, cx.d(4), 0)?);
         Ok(SUCCESS)
     }),
@@ -1453,24 +1433,24 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtSecureConnectPort", |cx| lpc_connect(cx, 5)),
     ("NtListenPort", |cx| {
         let p = port(cx.a(0))?;
-        receive(&p, p.queue(), cx.a(1), None, 0, None, false)?;
+        receive(&p, p.queue(), Form::WIDE, cx.a(1), None, 0, None, false)?;
         Ok(SUCCESS)
     }),
     ("NtAcceptConnectPort", lpc_accept),
     ("NtCompleteConnectPort", |_| Ok(SUCCESS)),
     ("NtRequestWaitReplyPort", |cx| {
         let p = port(cx.a(0))?;
-        let (id, _, a) = call(&p, read_message(cx.a(1)), Cargo::default(), None)?;
-        write_message(cx.a(2), None, id, a.kind, a.from, &a.data)?;
+        let (id, _, a) = call(&p, message::read(cx.a(1)), Cargo::default(), None)?;
+        message::write(cx.a(2), Form::WIDE, None, id, a.kind, a.from, &a.data)?;
         Ok(SUCCESS)
     }),
     ("NtRequestPort", |cx| {
         let p = port(cx.a(0))?;
-        let raw = read_message(cx.a(1));
+        let raw = message::read(cx.a(1));
         push(&new_message(&p, &other_end(&p)?, DATAGRAM, raw.data, Cargo::default(), false)).map(|_| SUCCESS)
     }),
     ("NtReplyPort", |cx| {
-        respond(&port(cx.a(0))?, read_message(cx.a(1)), Cargo::default())?;
+        respond(&port(cx.a(0))?, message::read(cx.a(1)), Cargo::default())?;
         Ok(SUCCESS)
     }),
     ("NtReplyWaitReceivePort", |cx| lpc_receive(cx, None)),
