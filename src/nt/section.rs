@@ -247,6 +247,9 @@ pub struct Images {
 }
 
 impl Images {
+    fn gone(&mut self, host: u32) {
+        self.making.retain(|m| m.1 != host);
+    }
     /// The image of a file that was last changed at this time. One made while somebody wrote to
     /// the file is only good for as long as it is in use: times are too coarse to tell more.
     fn find(&self, key: &Key, time: (i64, i64)) -> Option<Arc<Image>> {
@@ -267,7 +270,7 @@ impl Drop for Making {
 }
 /// To be called for a process that is gone from the host: it may have been killed at it.
 pub fn process_gone(host: u32) {
-    kernel().images.lock().making.retain(|m| m.1 != host);
+    kernel().images.lock().gone(host);
 }
 
 /// Exists while a file is open for writing or has a view that can be written to.
@@ -662,5 +665,33 @@ mod tests {
         drop(i);
         drop(Writer::new(images, &m).unwrap());
         assert!(images.lock().all.is_empty() && images.lock().writers.is_empty());
+    }
+    #[test]
+    fn a_process_killed_at_an_image_leaves_its_file_free() {
+        let images: &'static Mutex<Images> = Box::leak(Box::default());
+        let file = std::fs::File::from(memfd(0).unwrap());
+        let m = file.metadata().unwrap();
+        images.lock().making.reserve(1);
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            crate::lock::forget_tid();
+            let host = std::process::id();
+            images.lock().making.push((key(&m), host));
+            let _making = Making(images, key(&m));
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        while images.lock().making.is_empty() {
+            std::thread::yield_now();
+        }
+        assert_eq!(Writer::new(images, &m).err(), Some(SHARING_VIOLATION));
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(Writer::new(images, &m).err(), Some(SHARING_VIOLATION));
+        images.lock().gone(child as u32);
+        drop(Writer::new(images, &m).unwrap());
     }
 }
