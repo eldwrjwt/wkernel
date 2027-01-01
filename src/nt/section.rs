@@ -579,6 +579,7 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
         dir: false,
         pos: Default::default(),
         append: false,
+        shared: false,
         listing: Default::default(),
         watcher: Default::default(),
         doomed: false,

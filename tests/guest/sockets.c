@@ -265,7 +265,5 @@ void start(void) {
   if (*w == 't') { RUN(outside); } else {
   RUN(streams); RUN(errors); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(speed); }
   if (bad) number(bad), text(" FAILED\n"); else text("all passed\n");
-  // FIXME: the console host ends without showing what was written just before the last program ended.
-  WaitForSingleObject((H)-1, 500);
   ExitProcess(bad);
 }

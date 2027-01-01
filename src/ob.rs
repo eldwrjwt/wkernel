@@ -128,6 +128,8 @@ pub struct File {
     pub dir: bool,
     pub pos: crate::lock::Mutex<u64>,
     pub append: bool,
+    /// What wkernel was started with. Others read and write it too, so the host keeps the position.
+    pub shared: bool,
     /// Entries of a directory enumeration in progress.
     pub listing: crate::lock::Mutex<Option<(Vec<String>, usize)>>,
     /// Whether changes in the directory are of interest to who opened it.

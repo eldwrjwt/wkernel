@@ -121,11 +121,15 @@ fn flush(cx: &mut Cx, iosb: usize) -> Result<Status> {
 
 const REDIRECTOR: &str = r"\device\lanmanredirector";
 
+/// The terminal, or whatever else wkernel was started with.
+fn started_with(path: &str) -> Option<i32> {
+    [(r"\device\hostinput", 0), (r"\device\hostoutput", 1)].iter().find(|(n, _)| path.eq_ignore_ascii_case(n)).map(|x| x.1)
+}
+
 /// Devices that are host devices.
 fn device(path: &str) -> Option<&'static str> {
     match path.to_ascii_lowercase().as_str() {
         r"\??\nul" | r"\device\null" | r"\dosdevices\nul" => Some("/dev/null"),
-        // The terminal, or whatever else wkernel was started with.
         r"\device\hostinput" => Some("/proc/self/fd/0"),
         r"\device\hostoutput" => Some("/proc/self/fd/1"),
         r"\device\cng" | r"\device\ksecdd" => Some("/dev/urandom"),
@@ -255,7 +259,12 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
             Err(_) => flags &= !libc::O_ACCMODE,
         }
     }
-    let sys = |f| unsafe { libc::open(name.as_ptr(), f | libc::O_CLOEXEC, 0o644) };
+    let ours = started_with(&path);
+    let sys = |f| match ours {
+        // Opened by its name a file would have another position, and lose O_APPEND.
+        Some(fd) => unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) },
+        None => unsafe { libc::open(name.as_ptr(), f | libc::O_CLOEXEC, 0o644) },
+    };
     let mut fd = sys(flags);
     if fd < 0 && maximum && !write {
         flags &= !libc::O_ACCMODE;
@@ -280,6 +289,7 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
         dir,
         pos: Mutex::new(0),
         append: write && access & 0x4000_0006 == 4,
+        shared: ours.is_some(),
         listing: Mutex::new(None),
         watcher: Mutex::new(None),
         doomed: options & 0x1000 != 0 && dev.is_none(),
@@ -397,14 +407,13 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
     let mut to = Landing::new(buf, if write { 0 } else { len });
     let (p, off) = (to.at() as *mut libc::c_void, at as i64);
     let mut n = match write {
+        _ if f.shared => -1,
         true => unsafe { libc::pwrite(fd, p, len, off) },
         false => unsafe { libc::pread(fd, p, len, off) },
     };
-    let mut stream = false;
-    if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESPIPE) {
+    if n < 0 && (f.shared || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESPIPE)) {
         // A pipe or terminal; a blocked reader must not hold up writers.
         drop(pos);
-        stream = true;
         loop {
             c.host_ready(fd, write)?;
             n = match write {
@@ -423,7 +432,8 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
         return Err(host_error());
     }
     if n == 0 && len != 0 && !write {
-        let s = if stream { PIPE_BROKEN } else { END_OF_FILE };
+        let file = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } >= 0;
+        let s = if file { END_OF_FILE } else { PIPE_BROKEN };
         put(iosb, [u64::from(s), 0]);
         return Err(s);
     }

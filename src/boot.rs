@@ -125,6 +125,7 @@ fn std_handles() -> Result<()> {
             dir: false,
             pos: Default::default(),
             append: false,
+            shared: true,
             listing: Default::default(),
             watcher: Default::default(),
             doomed: false,
