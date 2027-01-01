@@ -24,6 +24,10 @@ const UNWOUND_TO_CALL: u32 = 0x2000_0000;
 /// What to put in place of code to have it trap: `brk 0xF000`.
 pub const BREAKPOINT: Code = 0xD43E_0000;
 pub type Code = u32;
+/// Fields of a thread and a process that drivers and the Windows kernel look for themselves.
+pub const THREAD_PROCESS: u64 = 0xB0;
+pub const THREAD_MODE: u64 = 0x252;
+pub const PROCESS_PEB: u64 = 0x2D0;
 /// How far the pc is behind a breakpoint that was reached.
 pub const PAST_BREAKPOINT: u64 = 0;
 /// Whether a thread can be made to trap after each instruction.
@@ -511,6 +515,33 @@ pub fn function(base: u64, (rva, size): (u32, u32), at: u32) -> Option<u64> {
     (at - start < 4 * len).then_some(&raw const table[i] as u64)
 }
 
+/// The first function that the code at an address calls.
+pub fn first_call(code: &[u8], at: u64) -> Option<u64> {
+    let (i, c) = instructions(code).enumerate().find(|(_, c)| c >> 26 == 0x25)?;
+    Some((at + 4 * i as u64).wrapping_add_signed(((c << 6) as i32 >> 4).into()))
+}
+/// The first address of a variable that the code at an address takes.
+pub fn first_variable(code: &[u8], at: u64) -> Option<u64> {
+    // adrp xN and add xM, xN, x
+    let mut all = instructions(code).enumerate().skip_while(|(_, c)| c & 0x9F00_0000 != 0x9000_0000);
+    let (i, c) = all.next()?;
+    let add = all.next()?.1;
+    if add & 0xFFC0_0000 != 0x9100_0000 || add >> 5 & 31 != c & 31 {
+        return None;
+    }
+    let pages = ((c >> 5 & 0x7_FFFF) << 2 | c >> 29 & 3) << 11;
+    let page = (at + 4 * i as u64 & !0xFFF).wrapping_add_signed(i64::from(pages as i32 >> 11) << 12);
+    Some(page + u64::from(add >> 10 & 0xFFF))
+}
+/// Whether code loads a register from a field of what a function has returned.
+pub fn loads_field(code: &[u8], field: u32) -> bool {
+    // ldr xN, [x0, x]
+    instructions(code).any(|c| c & !31 == 0xF940_0000 | field / 8 << 10)
+}
+fn instructions(code: &[u8]) -> impl Iterator<Item = u32> {
+    code.as_chunks().0.iter().map(|c| u32::from_le_bytes(*c))
+}
+
 /// For what searches code for constants, which this processor's instructions do not have in one piece.
 pub fn functions(_: &[u8], _: (u32, u32)) -> Vec<Part> {
     vec![]
@@ -785,4 +816,25 @@ pub fn callback_frame(number: u32, input: &[u8]) -> u64 {
         vm::write(sp, words);
     }
     sp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_what_code_refers_to() {
+        let (at, back) = (0x14090_2D70, 0x1402E_C788);
+        // pacibsp; bl back; cmp w9, #0x61; ldr x10, [x0, #0x4b0]
+        let c = code(&[0xD503_237F, 0x97E7_A685, 0x7101_853F, 0xF942_580A]);
+        assert_eq!(first_call(&c, at), Some(back));
+        assert!(loads_field(&c, 0x4B0) && !loads_field(&c, 0x4B8));
+        assert_eq!((first_call(&c[8..], at), first_variable(&c, at)), (None, None));
+        // adrp x8, +0xb26 pages; add x0, x8, #0xf80; and backwards
+        let c = code(&[0xD503_201F, 0xD000_5928, 0x913E_0100]);
+        assert_eq!(first_variable(&c, 0x1402E_C7B4), Some(0x140E1_2F80));
+        let c = code(&[0xF0FF_FFE8, 0x913E_0100]);
+        assert_eq!(first_variable(&c, 0x1402E_C7B8), Some(0x1402E_BF80));
+        assert_eq!(first_variable(&code(&[0xF0FF_FFE8, 0x913E_0120]), 0x1000), None);
+    }
 }

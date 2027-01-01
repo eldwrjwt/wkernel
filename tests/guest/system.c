@@ -148,7 +148,11 @@ static void shared(void) {
   is("pages of memory", SHARED(U64, 0x310), *(U32 *)(info + 12));
   is("processors", SHARED(W, 0x36A), info[56]);
   is("no execution of data", SHARED(B, 0x2D5) & 3, 1);
+#ifdef __x86_64__
   is("RDTSC", RtlIsProcessorFeaturePresent(8), 1);
+#else
+  is("version 8 of ARM", RtlIsProcessorFeaturePresent(29), 1);
+#endif
   say("shared: flags %llx, bias %lld min, zone %llu\n", SHARED(U32, 0x2F0), (I64)SHARED(U64, 0x20) / MINUTE, SHARED(U32, 0x240));
 }
 

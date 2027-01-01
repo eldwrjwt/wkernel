@@ -18,6 +18,10 @@ pub struct Context(pub [u8; CONTEXT_SIZE]);
 /// What to put in place of code to have it trap.
 pub const BREAKPOINT: Code = 0xCC;
 pub type Code = u8;
+/// Fields of a thread and a process that drivers and the Windows kernel look for themselves.
+pub const THREAD_PROCESS: u64 = 0xB8;
+pub const THREAD_MODE: u64 = 0x232;
+pub const PROCESS_PEB: u64 = 0x2E0;
 /// How far the pc is behind a breakpoint that was reached.
 pub const PAST_BREAKPOINT: u64 = 1;
 /// Whether a thread can be made to trap after each instruction.
@@ -349,6 +353,26 @@ pub fn function(base: u64, (rva, size): (u32, u32), at: u32) -> Option<u64> {
     let table = unsafe { std::slice::from_raw_parts((base + u64::from(rva)) as *const [u32; 3], size as usize / 12) };
     let i = table.partition_point(|f| f[0] <= at).checked_sub(1)?;
     (at < table[i][1]).then_some(&raw const table[i] as u64)
+}
+
+/// The first function that the code at an address calls.
+pub fn first_call(code: &[u8], at: u64) -> Option<u64> {
+    relative(code, at, &[0xE8])
+}
+/// The first address of a variable that the code at an address takes.
+pub fn first_variable(code: &[u8], at: u64) -> Option<u64> {
+    // lea rax, [rip+x]
+    relative(code, at, &[0x48, 0x8D, 0x05])
+}
+fn relative(code: &[u8], at: u64, op: &[u8]) -> Option<u64> {
+    let i = code.windows(op.len()).position(|w| w == op)? + op.len();
+    let d = i32::from_le_bytes(*code.get(i..)?.first_chunk()?);
+    Some((at + i as u64 + 4).wrapping_add_signed(d.into()))
+}
+/// Whether code loads a register from a field of what a function has returned.
+pub fn loads_field(code: &[u8], field: u32) -> bool {
+    // mov r9, [rax+x]
+    code.windows(7).any(|w| w[..3] == [0x4C, 0x8B, 0x88] && w[3..] == field.to_le_bytes())
 }
 
 /// All that the table of functions of an image in `m` has.

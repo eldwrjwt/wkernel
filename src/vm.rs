@@ -11,6 +11,14 @@ use std::{
 /// many Android kernels, and seccomp can test it with the high word of the pc alone.
 pub const GUEST_END: u64 = 1 << 38;
 pub const PAGE: u64 = 0x1000;
+/// Whether the host's pages are the guest's. Programs protect and map single pages of 4 KiB, and
+/// bigger ones cannot be divided.
+pub fn check_host(page: u64) -> std::result::Result<(), String> {
+    if page == PAGE {
+        return Ok(());
+    }
+    Err(format!("this host has pages of {} KiB, and Windows needs a kernel with pages of {} KiB", page / 1024, PAGE / 1024))
+}
 /// Allocation granularity.
 pub const GRAIN: u64 = 0x1_0000;
 const LOWEST: u64 = GRAIN;

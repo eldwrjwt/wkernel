@@ -1,6 +1,6 @@
 //! Everything else drivers ask the kernel for: settings, tracing.
 use super::{Out as _, exports, image};
-use crate::{boot, nt::cng::random, status::*, vm};
+use crate::{arch, boot, nt::cng::random, status::*, vm};
 use std::sync::atomic::{AtomicU32, Ordering::*};
 
 /// Which session is at the console, as all see it in KUSER_SHARED_DATA.
@@ -44,17 +44,12 @@ fn languages() -> Option<()> {
     const OEM: u64 = 0x448;
     const UPPER: u32 = 0x4B0;
     let code = |at: u64, n: usize| unsafe { vm::slice(at, n) };
-    // lea rax, [rip+x] or call x, by its first bytes
-    let target = |at: u64, i: usize, op: usize| {
-        let d = i32::from_le_bytes(code(at + (i + op) as u64, 4).try_into().unwrap());
-        (at + (i + op + 4) as u64).wrapping_add_signed(d.into())
-    };
     let f = image::export("ntoskrnl.exe", "RtlUpcaseUnicodeChar")?;
-    let mut load = vec![0x4C, 0x8B, 0x88];
-    load.extend(UPPER.to_le_bytes());
-    code(f, 0x40).windows(7).position(|w| w == load)?;
-    let get = target(f, code(f, 0x20).iter().position(|b| *b == 0xE8)?, 1);
-    let state = target(get, code(get, 0x60).windows(3).position(|w| w == [0x48, 0x8D, 0x05])?, 3);
+    if !arch::loads_field(code(f, 0x40), UPPER) {
+        return None;
+    }
+    let get = arch::first_call(code(f, 0x20), f)?;
+    let state = arch::first_variable(code(get, 0x60), get)?;
     let file = |n: &str| {
         let data = std::fs::read(crate::fs::resolve(&format!(r"\??\C:\Windows\System32\{n}")).ok()?).ok()?;
         let at = super::ex::zeroed(data.len() as u64);

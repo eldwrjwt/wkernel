@@ -115,6 +115,10 @@ fn lend_terminal() {
 }
 
 fn main() {
+    if let Err(why) = vm::check_host(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64) {
+        eprintln!("wkernel: {why}");
+        std::process::exit(1);
+    }
     let mut o = Options { root: "/".into(), bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {

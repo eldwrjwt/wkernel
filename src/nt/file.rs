@@ -126,8 +126,8 @@ fn device(path: &str) -> Option<&'static str> {
     match path.to_ascii_lowercase().as_str() {
         r"\??\nul" | r"\device\null" | r"\dosdevices\nul" => Some("/dev/null"),
         // The terminal, or whatever else wkernel was started with.
-        r"\device\hostinput" => Some("/dev/stdin"),
-        r"\device\hostoutput" => Some("/dev/stdout"),
+        r"\device\hostinput" => Some("/proc/self/fd/0"),
+        r"\device\hostoutput" => Some("/proc/self/fd/1"),
         r"\device\cng" | r"\device\ksecdd" => Some("/dev/urandom"),
         r"\??\nsi" | r"\device\nsi" => Some("/dev/null"),
         r"\device\pcwdrv" | REDIRECTOR => Some("/dev/null"),

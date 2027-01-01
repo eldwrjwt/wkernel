@@ -339,8 +339,22 @@ pub const EXCEPTION_FRAME_SIZE: u64 = 0x450;
 
 /// KUSER_SHARED_DATA.ProcessorFeatures entries that are set.
 pub fn processor_features() -> Vec<usize> {
-    // NX, FASTFAIL, ARM VFP32, NEON, DIVIDE, 64-bit LDREX/STREX, V8, crypto, CRC32
-    vec![12, 18, 19, 23, 24, 25, 29, 30, 31]
+    features(unsafe { libc::getauxval(libc::AT_HWCAP) })
+}
+fn features(caps: u64) -> Vec<usize> {
+    use libc::*;
+    let has = [
+        (30, HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2),
+        (31, HWCAP_CRC32),
+        // Version 8.1: atomics. 8.2: dot products. 8.3: JavaScript's conversion, LDAPR.
+        (34, HWCAP_ATOMICS),
+        (43, HWCAP_ASIMDDP),
+        (44, HWCAP_JSCVT),
+        (45, HWCAP_LRCPC),
+    ];
+    // All have: NX, ARM VFP32, NEON, FASTFAIL, DIVIDE, 64-bit LDREX/STREX, V8.
+    let all = [12, 18, 19, 23, 24, 25, 29];
+    all.into_iter().chain(has.into_iter().filter(|h| caps & h.1 == h.1).map(|h| h.0)).collect()
 }
 
 /// Whether the instruction before `pc` is a call.
@@ -378,5 +392,20 @@ pub unsafe fn sigreturn(uc: *mut c_void) {
         libc::sigaddset(&mut set, crate::kernel::SIG_POKE);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         crate::nt::thread::check(&mut Frame::new(uc));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::features;
+
+    #[test]
+    fn features_by_their_bits() {
+        let least = [12, 18, 19, 23, 24, 25, 29];
+        assert_eq!(features(0), least);
+        // Cryptography is all or nothing.
+        assert_eq!(features(libc::HWCAP_AES | libc::HWCAP_SHA2), least);
+        let new = libc::HWCAP_AES | libc::HWCAP_PMULL | libc::HWCAP_SHA1 | libc::HWCAP_SHA2 | libc::HWCAP_ATOMICS;
+        assert_eq!(features(new)[least.len()..], [30, 34]);
     }
 }

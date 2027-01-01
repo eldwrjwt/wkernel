@@ -24,12 +24,12 @@ mod field {
     pub const TEB: u64 = 0x20;
     pub const SESSION: u64 = 0x28;
     /// Where functions of the Windows kernel find a thread's process.
-    pub const APC_PROCESS: u64 = 0xB8;
+    pub use crate::arch::THREAD_PROCESS as APC_PROCESS;
     pub const DXG: u64 = 0x30;
     /// Where win32k looks for a process's PEB itself.
-    pub const PEB: u64 = 0x2E0;
+    pub use crate::arch::PROCESS_PEB as PEB;
     /// The previous mode of a thread, where drivers look for it themselves too.
-    pub const MODE: u64 = 0x232;
+    pub use crate::arch::THREAD_MODE as MODE;
     /// Slots of a thread for data of drivers, counted from 1, at the end of its memory.
     pub const TLS: u64 = 0x7F8;
     pub const SLOTS: u64 = 0x80;
