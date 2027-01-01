@@ -186,6 +186,8 @@ pub struct Thread {
     pub graphical: AtomicU32,
     /// Locks of drivers that it has.
     pub held: crate::km::Held,
+    /// Whether it runs a library of the host's.
+    pub outside: AtomicU32,
     /// Its stack is in use by a thread of another process.
     pub away: AtomicU32,
 }

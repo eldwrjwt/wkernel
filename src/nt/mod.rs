@@ -261,6 +261,9 @@ pub fn name(number: u32) -> String {
     if let Some(n) = crate::win32k::name(number).filter(|_| number & crate::win32k::TABLE_BIT != 0) {
         return n.into();
     }
+    if let Some(n) = crate::gpu::name(number).filter(|_| number & crate::gpu::TABLE_BIT != 0) {
+        return n.into();
+    }
     match SERVICES.get().and_then(|s| s.get(number as usize)?.as_ref()) {
         Some(s) => s.name.clone(),
         None => format!("system call {number:#x}"),
@@ -301,6 +304,9 @@ fn call(frame: &mut Frame) {
     let n = frame.syscall_number();
     if n & crate::win32k::TABLE_BIT != 0 {
         return crate::win32k::dispatch(&mut Cx { frame, name: "", replaced: false }, n);
+    }
+    if n & crate::gpu::TABLE_BIT != 0 {
+        return crate::gpu::dispatch(frame, n);
     }
     let service = SERVICES.get().and_then(|s| s.get(n as usize)?.as_ref());
     let Some(service) = service else {

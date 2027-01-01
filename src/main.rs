@@ -27,7 +27,7 @@ mod win32k;
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
-               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--bare]
+               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
   --trace     log every system call
@@ -63,6 +63,9 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
   --net       let guests open connections to other machines; without it they only reach each other.
               The host itself and link-local addresses stay out of reach. Datagrams are only
               received from the address last sent to
+  --vulkan LIBRARY
+              let guests use this Vulkan loader of the host's, such as libvulkan.so.1, through the
+              vulkan-1.dll made from guest/vulkan
   --input PATH
               take input from a file, or a named pipe that stays in use, in lines such as:
               key 1e down | key e048 up (scan codes of set 1) | move 640 400 (pixels) |
@@ -153,6 +156,7 @@ fn main() {
             }
             "--kill" => o.kill = it.next(),
             "--net" => o.net = true,
+            "--vulkan" => gpu::want(it.next().unwrap_or_default()),
             "--input" => o.input = it.next(),
             "--vnc" => o.vnc = it.next(),
             "--bare" => o.bare = true,

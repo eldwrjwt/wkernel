@@ -183,6 +183,9 @@ extern "C" fn on_fault(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
     let mut f = unsafe { Frame::new(uc) };
     let addr = unsafe { (*info).si_addr() } as u64;
     let again = crate::nt::exception::watched(&f, sig, addr);
+    if !again && crate::gpu::owned::within() {
+        crate::gpu::faulted(&f, sig, addr);
+    }
     // Drivers can call what is no function, such as 0.
     if f.pc() >= GUEST_END || crate::stack::is_shared(f.sp()) {
         if again {

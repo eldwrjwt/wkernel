@@ -42,6 +42,13 @@ pub fn end(p: &Process, code: u32, all: bool) -> bool {
             return true;
         }
         if round == 20 && !p.is_me() {
+            if crate::gpu::owned::has(p.host.load(Acquire)) {
+                end_soon(p, code);
+            }
+            return false;
+        }
+        // Nobody waits for a library of the host's.
+        if all && round >= 20 && others.iter().all(|t| crate::gpu::leave_behind(t)) {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_micros(if round < 20 { 50 } else { 5000 }));
@@ -50,10 +57,28 @@ pub fn end(p: &Process, code: u32, all: bool) -> bool {
     false
 }
 
+/// Ends a process whose threads may be in a library of the host's, from where they do not return.
+/// Those that are not end by themselves.
+pub fn end_soon(p: &Process, code: u32) {
+    let _ = p.ending.compare_exchange(RUNNING, code.into(), AcqRel, Relaxed);
+    p.later(move || {
+        kernel::host_thread(1 << 20, move || {
+            loop {
+                let all = me().threads();
+                all.iter().for_each(|t| t.kill(code));
+                if all.iter().all(|t| crate::gpu::leave_behind(t)) {
+                    unsafe { libc::syscall(libc::SYS_exit_group, 0) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+    });
+}
+
 /// Waits until a process has no thread but the caller; false if it takes longer than `ms`.
 pub fn alone(p: &Process, ms: u32) -> bool {
     for _ in 0..ms {
-        if p.threads().iter().all(|t| t.tid == kernel::tid()) {
+        if p.threads().iter().all(|t| t.tid == kernel::tid() || t.outside.load(Acquire) == crate::gpu::LEFT) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
