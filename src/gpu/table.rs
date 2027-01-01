@@ -1,3 +1,5 @@
+//! SPDX-License-Identifier: Apache-2.0
+//! Copyright 2015-2024 The Khronos Group Inc.
 //! Made by guest/vulkan/generate.py from the registry of Vulkan. Not to be edited.
 use super::{Function, Kind::*};
 

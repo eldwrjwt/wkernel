@@ -117,10 +117,16 @@ def main(xml, source):
             kind = SPECIAL.get(target, "Plain")
         rows.append((n, len(ps), floats, null, kind))
     check = zlib.crc32("\n".join(map(str, rows)).encode())
-    made = "Made by guest/vulkan/generate.py from the registry of Vulkan. Not to be edited."
+    with open(xml) as f:
+        rights = next(line.strip() for line in f if line.startswith("Copyright") and "Khronos" in line)
+    made = [
+        "SPDX-License-Identifier: Apache-2.0", rights,
+        "Made by guest/vulkan/generate.py from the registry of Vulkan. Not to be edited.",
+    ]
+    above = lambda mark: "".join(f"{mark} {line}\n" for line in made)
 
     with open(f"{source}/src/gpu/table.rs", "w") as f:
-        f.write(f"//! {made}\nuse super::{{Function, Kind::*}};\n\n")
+        f.write(above("//!") + "use super::{Function, Kind::*};\n\n")
         f.write(f"pub const CHECK: u32 = {check:#010x};\n")
         f.write("const fn f(name: &'static std::ffi::CStr, args: u8, floats: u16, null: u16, kind: super::Kind) -> Function {\n")
         f.write("    Function { name, args, floats, null, kind }\n}\n")
@@ -135,22 +141,22 @@ def main(xml, source):
 
     out = f"{source}/guest/vulkan"
     with open(f"{out}/functions.h", "w") as f:
-        f.write(f"// {made}\n#define CHECK {check:#010x}u\n#define FUNCTIONS(F) \\\n")
+        f.write(above("//") + f"#define CHECK {check:#010x}u\n#define FUNCTIONS(F) \\\n")
         f.write(" \\\n".join(f"  F({n})" for n in names) + "\n")
     with open(f"{out}/stubs-x64.S", "w") as f:
-        f.write(f"// {made}\n" + X64)
+        f.write(above("//") + X64)
         f.write("    stub ask, 0\n")
         for i, (n, _, fl, _, _) in enumerate(rows, 1):
             f.write(f"    stub {n}, {i}{''.join(f', {k}' for k in range(4) if fl >> k & 1)}\n")
     with open(f"{out}/stubs-arm64.S", "w") as f:
-        f.write(f"// {made}\n" + ARM64)
+        f.write(above("//") + ARM64)
         f.write("    stub ask, 0\n")
         for i, (n, _, fl, _, _) in enumerate(rows, 1):
             # The registers for numbers that the floats leave free are counted without them.
             order = [k for k in range(4) if fl >> k & 1]
             f.write(f"    stub {n}, {i}{''.join(f', {k}, {j}' for j, k in enumerate(order))}\n")
     with open(f"{out}/vulkan-1.def", "w") as f:
-        f.write("; " + made + "\nLIBRARY vulkan-1.dll\nEXPORTS\n")
+        f.write(above(";") + "LIBRARY vulkan-1.dll\nEXPORTS\n")
         f.write("".join(f"{n}\n" for n in sorted(OWN | {n for n in names if n in core})))
 
 
