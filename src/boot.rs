@@ -184,12 +184,20 @@ fn shared_data() -> Result<()> {
         }
         // The session at the console is that of the user.
         vm::write(page + ACTIVE_CONSOLE, 1u32);
-        vm::write(page + 0x2E8, (libc::sysconf(libc::_SC_PHYS_PAGES)) as u32);
+        // NXSupportPolicy: always on, as pages of data cannot be executed by any process.
+        vm::write(page + 0x2D5, 1u8);
+        // ComPlusPackage: not known here, so that readers look in the registry.
+        vm::write(page + 0x2E0, u32::MAX);
+        let pages = nt::sysinfo::memory_pages();
+        vm::write(page + 0x2E8, pages.min(u32::MAX.into()) as u32);
+        vm::write(page + 0x310, pages);
         // Of the flags only the one of systems that can have several sessions, as all but the
         // smallest editions; programs and drivers choose names of objects by it.
         vm::write(page + 0x2F0, 0x100u32);
         vm::write(page + 0x300, 10_000_000u64);
         vm::write(page + 0x330, 0x7C5A_91E3u32);
+        // UnparkedProcessorCount
+        vm::write(page + 0x36A, nt::sysinfo::processors() as u16);
         vm::write(page + 0x3C0, nt::sysinfo::processors());
         vm::write(page + 0x3C4, 1u8);
         vm::write(page + (arch::ENTRY_SLOT - SHARED_DATA), arch::entry());
