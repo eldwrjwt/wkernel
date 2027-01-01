@@ -22,6 +22,11 @@ NT NtCreateNamedPipeFile(H *, U32, OA *, IOSB *, U32, U32, U32, U32, U32, U32, U
 NT NtOpenFile(H *, U32, OA *, IOSB *, U32, U32);
 NT NtCreateEvent(H *, U32, OA *, U32, U32);
 NT NtAllocateVirtualMemory(H, void **, U32, U32 *, U32, U32);
+typedef struct { U32 a, b; B rest[8]; } GUID;
+typedef struct { U64 at; U32 size, kind; } PART;
+NT EtwEventRegister(const GUID *, void *, void *, U64 *);
+NT EtwEventUnregister(U64);
+NT EtwEventWriteNoRegistration(const GUID *, const void *, U32, PART *);
 NT NtReadVirtualMemory(H, void *, void *, U32, U32 *);
 NT NtQueryInformationProcess(H, U32, void *, U32, U32 *);
 NT NtQueryInformationThread(H, U32, void *, U32, U32 *);
@@ -230,6 +235,19 @@ static void late(void) {
   equal("with the size", two.info, 4);
 }
 
+// Events, which wow64.dll hands through as they are.
+static void events(void) {
+  static const GUID id = {0x12345678, 0x9ABCDEF0, {1, 2, 3, 4, 5, 6, 7, 8}};
+  static const U64 event[2] = {4 << 24, 1};
+  U32 data = 0x11223344;
+  PART part = {(U32)&data, 4, 0};
+  U64 h = 0;
+  equal("a provider of events", EtwEventRegister(&id, 0, 0, &h), 0);
+  equal("has a handle", h != 0, 1);
+  equal("an event", EtwEventWriteNoRegistration(&id, event, 1, &part), 0);
+  equal("the provider goes", EtwEventUnregister(h), 0);
+}
+
 // The other process is this program with an argument, which another thread start gives it.
 static void child(void) {
   static W name[300];
@@ -277,6 +295,7 @@ void __stdcall start(void) {
   faults();
   threads();
   late();
+  events();
   child();
   say("32-bit code: %u checks, %u failed\n", done, bad, 0);
   NtTerminateProcess(ME, bad);

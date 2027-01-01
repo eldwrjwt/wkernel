@@ -986,7 +986,8 @@ fn number(cx: &mut Cx, n: u32) -> Result<Status> {
 
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtTraceEvent", trace_event),
-    ("NtTraceControl", |cx| match cx.d(0) {
+    // wow64.dll marks the calls of 32-bit code, whose structures are the same.
+    ("NtTraceControl", |cx| match cx.d(0) & !(1 << 31) {
         1 | 2 | 3 | 4 | 5 => {
             let (p, out) = (cx.a(1), cx.a(3));
             if (cx.d(2) as usize) < LOGGER || (cx.d(4) as usize) < LOGGER || p == 0 || out == 0 {
