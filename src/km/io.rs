@@ -429,7 +429,7 @@ exports! { TABLE:
         unsafe { out.put(if t == 0 { !0 } else { ps::PsGetThreadSessionId(t) }) };
         if t == 0 { UNSUCCESSFUL } else { SUCCESS }
     }
-    IoIs32bitProcess(_p: u64) -> u8 { 0 }
+    IoIs32bitProcess(_p: u64) -> u8 { crate::nt::narrow::here().into() }
 
     IoRegisterShutdownNotification(_d: u64) -> Status { SUCCESS }
     IoUnregisterShutdownNotification(_d: u64) {}

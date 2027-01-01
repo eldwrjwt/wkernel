@@ -4,6 +4,7 @@ use super::{Out as _, exports, ke, state};
 use crate::{
     arch, boot,
     kernel::{self, Process, Thread, kernel, me, thread},
+    nt::narrow,
     ob::{ObjId, Object, Tables, tables},
     status::*,
     vm,
@@ -26,6 +27,8 @@ mod field {
     /// Where functions of the Windows kernel find a thread's process.
     pub use crate::arch::THREAD_PROCESS as APC_PROCESS;
     pub const DXG: u64 = 0x30;
+    /// The 32-bit PEB of a process, or 0.
+    pub const NARROW: u64 = 0x38;
     /// Where win32k looks for a process's PEB itself.
     pub use crate::arch::PROCESS_PEB as PEB;
     /// The previous mode of a thread, where drivers look for it themselves too.
@@ -95,6 +98,7 @@ fn current() -> (u64, u64) {
     set(this, field::PROCESS, process);
     set(this, field::APC_PROCESS, process);
     set(process, field::PEB, me().peb.load(Relaxed));
+    set(process, field::NARROW, narrow::peb(me()));
     CURRENT.set((this, process));
     (this, process)
 }
@@ -320,6 +324,15 @@ fn start_thread(process: u64, f: u64, arg: u64) -> Result<Arc<Thread>> {
     })?
 }
 
+/// The 32-bit PEB of a process, or 0. Drivers ask for that of their own all the time.
+fn narrow_peb(p: u64) -> u64 {
+    if p == current_process() { get(p, field::NARROW) } else { process(p).map_or(0, |p| narrow::peb(&p)) }
+}
+
+fn machine(p: u64) -> u16 {
+    if narrow_peb(p) != 0 { arch::NARROW_MACHINE.unwrap_or(arch::MACHINE) } else { arch::MACHINE }
+}
+
 exports! { TABLE:
     PsGetCurrentProcess() -> u64 { current_process() }
     IoGetCurrentProcess() -> u64 { current_process() }
@@ -332,7 +345,7 @@ exports! { TABLE:
     PsGetCurrentProcessId() -> u64 { get(current_process(), field::PID) }
     PsGetCurrentProcessSessionId() -> u32 { get(current_process(), field::SESSION) as u32 }
     PsGetCurrentProcessWin32Process() -> u64 { get(current_process(), field::WIN32) }
-    PsGetCurrentProcessWow64Process() -> u64 { 0 }
+    PsGetCurrentProcessWow64Process() -> u64 { get(current_process(), field::NARROW) }
     PsGetCurrentThread() -> u64 { current_thread() }
     PsGetCurrentThreadId() -> u64 { get(current_thread(), field::ID) }
     PsGetCurrentThreadProcess() -> u64 { own_process() }
@@ -356,9 +369,9 @@ exports! { TABLE:
     }
     PsGetProcessWin32WindowStation(p: u64) -> u64 { get(p, field::PROCESS) }
     PsSetProcessWindowStation(p: u64, w: u64) { set(p, field::PROCESS, w) }
-    PsGetProcessWow64Process(_p: u64) -> u64 { 0 }
-    PsWow64GetProcessMachine(_p: u64) -> u16 { arch::MACHINE }
-    PsGetProcessMachine(_p: u64) -> u16 { arch::MACHINE }
+    PsGetProcessWow64Process(p: u64) -> u64 { narrow_peb(p) }
+    PsWow64GetProcessMachine(p: u64) -> u16 { machine(p) }
+    PsGetProcessMachine(p: u64) -> u16 { machine(p) }
     PsGetProcessSessionId(p: u64) -> u32 { get(p, field::SESSION) as u32 }
     PsGetProcessSessionIdEx(p: u64) -> u32 { get(p, field::SESSION) as u32 }
     PsGetProcessPeb(p: u64) -> u64 { process(p).map_or(0, |p| p.peb.load(Relaxed)) }
