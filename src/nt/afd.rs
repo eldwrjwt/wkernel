@@ -77,6 +77,8 @@ const INET6: u16 = 23;
 /// What all sockets of the system share.
 pub struct Net {
     epoll: AtomicI32,
+    /// A descriptor with which nothing can be done, for sockets that have ended.
+    nothing: AtomicI32,
     next: AtomicU64,
     all: Mutex<HashMap<u64, Weak<Socket>>>,
     /// Ports that an app in a container was the last to speak from, by protocol; version 6 has
@@ -92,6 +94,7 @@ impl Default for Net {
     fn default() -> Net {
         Net {
             epoll: AtomicI32::new(-1),
+            nothing: AtomicI32::new(-1),
             next: AtomicU64::new(1),
             all: Mutex::default(),
             apps: Mutex::default(),
@@ -138,6 +141,17 @@ fn unreachable(e: i32) -> Status {
 }
 fn checked(r: i32) -> Result<i32> {
     if r < 0 { Err(failure(errno())) } else { Ok(r) }
+}
+
+/// Opens what takes the place of a socket that has ended: every call refuses it, and it is never
+/// ready for anything.
+fn nothing() -> Result<i32> {
+    checked(unsafe { libc::open(c"/".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) })
+}
+fn end_with(fd: i32, nothing: i32) {
+    if let Err(e) = checked(unsafe { libc::dup3(nothing, fd, libc::O_CLOEXEC) }) {
+        gap!("a socket stays open for a while: {e:#x}");
+    }
 }
 
 fn family(name: &[u8]) -> u16 {
@@ -761,6 +775,17 @@ impl Socket {
         self.watch()
     }
 
+    /// Closes the host's socket, though others may still look at this one: who waits at the other
+    /// end or wants the port must not notice them. What they still try with the number fails.
+    fn shut(&self) {
+        if self.fd.is_some() {
+            let net = &kernel().net;
+            // While the host tells of a socket it holds that itself; this waits until it does not.
+            unsafe { libc::epoll_ctl(net.epoll.load(Acquire), libc::EPOLL_CTL_DEL, self.fd(), std::ptr::null_mut()) };
+            end_with(self.fd(), net.nothing.load(Acquire));
+        }
+    }
+
     /// Before it speaks to `to`: if that is another machine, and allowed, it gets a socket of
     /// the host's namespace, in which it has no other use than to speak to this one.
     fn leave(&self, s: &mut State, to: &[u8]) -> Result<()> {
@@ -769,6 +794,9 @@ impl Socket {
         }
         if barred(to) {
             return Err(NETWORK_UNREACHABLE);
+        }
+        if s.closed {
+            return Err(CANCELLED);
         }
         if let Some(fd) = outside((!s.outside).then_some(self.kind), to)? {
             self.replace(&fd)?;
@@ -1116,6 +1144,9 @@ impl Socket {
         let mut done = vec![];
         let mut guard = self.state.lock();
         let s = &mut *guard;
+        if s.closed {
+            return;
+        }
         let end = |r: &Request, e: End| match e {
             Ok((status, info, data)) => r.settle(status, info, &data),
             Err(e) => r.settle(e, 0, &[]),
@@ -1185,6 +1216,7 @@ pub fn closed(t: &mut Tables, socket: &Socket) {
             p.look(socket, (LOCAL_CLOSE, SUCCESS), &mut done);
         }
         s.callers.clear();
+        socket.shut();
         s.event.take()
     };
     for r in done {
@@ -1274,6 +1306,7 @@ pub fn prepare(reach: bool) {
         r.ifr_name[1] = b'o' as _;
         r.ifr_ifru.ifru_flags = libc::IFF_UP as _;
         checked(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &r) })?;
+        net.nothing.store(nothing()?, Release);
         checked(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })
     };
     match up() {
@@ -1936,6 +1969,30 @@ mod tests {
         assert_eq!(Form::Plain.field(&name, 8), [2, 0, 0, 80, 0, 0, 4, 0]);
         assert_eq!(Form::Listed(4).field(&name, 16), [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 2, 0, 0, 80, 0, 0]);
         assert_eq!((Form::Listed(0).field(&name, 10).len(), Form::Listed(0).more()), (10, 6));
+    }
+
+    #[test]
+    fn what_has_ended_is_good_for_nothing() {
+        let mut pair = [0; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) }, 0);
+        let [one, two] = pair.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let none = unsafe { OwnedFd::from_raw_fd(nothing().unwrap()) };
+        let mut b = [0u8; 4];
+        let (p, one) = (b.as_mut_ptr().cast::<libc::c_void>(), one.as_raw_fd());
+        end_with(one, none.as_raw_fd());
+        // The other end sees it at once, and no call waits, though these sockets are of the kind that do.
+        let refused = |n: isize| assert_eq!((n, errno()), (-1, libc::EBADF));
+        unsafe {
+            assert_eq!(libc::recv(two.as_raw_fd(), p, 4, 0), 0);
+            refused(libc::recv(one, p, 4, 0));
+            refused(libc::send(one, p, 4, 0));
+            refused(libc::read(one, p, 4));
+            refused(libc::write(one, p, 4));
+            refused(libc::listen(one, 1) as isize);
+        }
+        let mut f = libc::pollfd { fd: one, events: libc::POLLIN | libc::POLLOUT, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut f, 1, 1000) }, 1);
+        assert_eq!(f.revents, libc::POLLNVAL);
     }
 
     #[test]

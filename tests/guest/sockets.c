@@ -93,8 +93,8 @@ static void streams(void) {
 }
 
 static void errors(void) {
-  S l, c = tcp(); IN4 a = server(&l, 0); char b[4];
-  FAILS(recv(c, b, 4, 0), 10057);
+  S l, c = tcp(); IN4 a = server(&l, 0), own = at(127, 0); char b[4];
+  FAILS(recv(c, b, 4, 0), 10057); IS(bind(c, &own, sizeof own), 0);
   IS(closesocket(l), 0);
   FAILS(connect(c, &a, sizeof a), 10061);
   closesocket(c); c = tcp();
@@ -103,6 +103,17 @@ static void errors(void) {
   closesocket(c);
   a = server(&l, 7); c = tcp(); FAILS(bind(c, &a, sizeof a), 10048);
   closesocket(c); closesocket(l);
+}
+
+// What closesocket ends is over when it returns, whoever looked at the socket meanwhile.
+static void ends(void) {
+  for (int i = 0; i < 200 && !bad; i++) {
+    // The client has a port first: it may be given the one that gets free, and then connects to itself.
+    S l, c = tcp(); IN4 a = server(&l, 0), own = at(127, 0); IS(bind(c, &own, sizeof own), 0);
+    IS(closesocket(l), 0);
+    FAILS(connect(c, &a, sizeof a), 10061); closesocket(c);
+    l = tcp(); IS(bind(l, &a, sizeof a), 0); closesocket(l);
+  }
 }
 
 static void without_waiting(void) {
@@ -390,7 +401,7 @@ void start(void) {
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
   if (*w == 't') { RUN(outside); } else {
-  RUN(streams); RUN(errors); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(speed);
+  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(speed);
 #ifdef _WIN64
   RUN(filters);
 #endif
