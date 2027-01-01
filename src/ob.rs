@@ -63,6 +63,9 @@ pub enum Object {
     Token(Arc<crate::nt::token::Token>),
     /// A query for performance counters.
     Counters(Arc<crate::nt::pcw::Query>),
+    /// A counter set that a program offers, and who asks for one.
+    Provider(Arc<crate::nt::counterset::Provider>),
+    Notifier(Arc<crate::nt::counterset::Notifier>),
     /// A registration with event tracing, or one who listens to a session.
     Trace(&'static str),
     /// A kind that exists only so that the guest has a handle to it.
@@ -98,7 +101,7 @@ impl Object {
             Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => "Key",
             Object::Transaction(t) => t.kind(),
             Object::Token(_) => "Token",
-            Object::Counters(_) => crate::nt::pcw::KIND,
+            Object::Counters(_) | Object::Provider(_) | Object::Notifier(_) => crate::nt::pcw::KIND,
             Object::Opaque(k) | Object::Driver(k) | Object::Trace(k) | Object::Held(k, _) => k,
         }
     }
@@ -445,6 +448,12 @@ impl Tables {
         }
         if let Object::Trace(_) = s.object {
             crate::nt::etw::closed(id);
+        }
+        if let Object::Provider(p) = &s.object {
+            crate::nt::counterset::closed(self, p);
+        }
+        if let Object::Notifier(n) = &s.object {
+            crate::nt::counterset::forget(self, n);
         }
         if s.body != 0 {
             self.bodies.remove(&s.body);

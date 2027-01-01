@@ -22,6 +22,7 @@ pub mod follow;
 pub mod wnf;
 pub mod wmi;
 pub mod cng;
+pub mod counterset;
 pub mod etw;
 pub mod job;
 mod nsi;

@@ -37,6 +37,8 @@ pub struct Kernel {
     /// Set when one of them may have no user any more.
     pub app_hive_left: Arc<AtomicBool>,
     pub key_watches: Mutex<Vec<crate::nt::keywatch::Watch>>,
+    /// Who offers counter sets.
+    pub providers: Mutex<Vec<Arc<crate::nt::counterset::Provider>>>,
     pub trace: Mutex<crate::nt::etw::State>,
     /// Uptime at which a buffer of a trace session is to be passed on.
     pub trace_due: AtomicU64,
@@ -777,6 +779,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         app_hives: Mutex::default(),
         app_hive_left: Arc::default(),
         key_watches: Mutex::default(),
+        providers: Mutex::default(),
         trace: Mutex::default(),
         trace_due: AtomicU64::new(u64::MAX),
         variables: Mutex::default(),

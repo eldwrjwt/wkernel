@@ -238,7 +238,7 @@ fn read_groups(p: u64) -> Vec<(Sid, u32)> {
     (0..u64::from(n)).map(|i| unsafe { (read_sid(vm::read(p + 8 + 16 * i)), vm::read(p + 16 + 16 * i)) }).collect()
 }
 
-fn new_luid() -> u64 {
+pub fn new_luid() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // The counter is per process; the process id keeps the values apart.
     let pid = if crate::kernel::in_guest() { me().pid } else { 0 };
