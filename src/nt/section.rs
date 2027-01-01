@@ -228,6 +228,8 @@ pub struct Image {
     /// Made while somebody had the file open for writing.
     copy: bool,
     own: OwnedFd,
+    /// Pages with system call stubs that lead into the kernel, if there are any.
+    stubs: Option<Stubs>,
     /// All of it in one file, for the few that want that.
     whole: Mutex<Option<OwnedFd>>,
     host: std::path::PathBuf,
@@ -382,8 +384,8 @@ fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
         next.try_update(AcqRel, Acquire, below).ok().map(|n| n - size)
     };
     let base = movable.then(place).flatten().unwrap_or(pe.base);
-    let (own, same) = share(&pe, (!written).then_some(&file), data, base)?;
-    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, whole: Mutex::new(None), host: host.into(), level: Image::NOT_ASKED.into() });
+    let (own, same, stubs) = share(&pe, (!written).then_some(&file), data, base)?;
+    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, stubs, whole: Mutex::new(None), host: host.into(), level: Image::NOT_ASKED.into() });
     let mut all = images.lock();
     // Another process may have been faster; then its copy is the one.
     if let Some(i) = all.find(&key, time) {
@@ -432,9 +434,16 @@ impl Drop for View {
     }
 }
 
+/// Where pages with stubs are in an image, and a file that has them as they were, at the same
+/// offsets.
+struct Stubs {
+    pages: Vec<u64>,
+    original: OwnedFd,
+}
+
 /// Lays an image out. Sections that need no change stay in its file, if there is one to map
 /// from, and are not even read; the others go into memory of their own.
-fn share(pe: &Pe, file: Option<&std::fs::File>, data: &[u8], base: u64) -> Result<(OwnedFd, Vec<(u64, u64, u64)>)> {
+fn share(pe: &Pe, file: Option<&std::fs::File>, data: &[u8], base: u64) -> Result<(OwnedFd, Vec<(u64, u64, u64)>, Option<Stubs>)> {
     const P: usize = PAGE as usize;
     let size = align_up(pe.image_size.into(), PAGE) as usize;
     let rw = libc::PROT_READ | libc::PROT_WRITE;
@@ -468,7 +477,115 @@ fn share(pe: &Pe, file: Option<&std::fs::File>, data: &[u8], base: u64) -> Resul
     for &(rva, _, len) in parts.iter().filter(|p| !same.iter().any(|s| s.1 == p.0)) {
         write_all(&own, &image[rva..(rva + len).next_multiple_of(P).min(image.len())], rva)?;
     }
-    Ok((own, same.iter().map(|s| (s.1 as u64, align_up(s.3 as u64, PAGE), s.2 as u64)).collect()))
+    let stubs = if code.is_empty() { None } else { Some(originals(pe, &pe.layout(data, base)?, image, &code)?) };
+    Ok((own, same.iter().map(|s| (s.1 as u64, align_up(s.3 as u64, PAGE), s.2 as u64)).collect(), stubs))
+}
+
+/// Pages of a section, as offsets in the image.
+fn pages_of(s: &crate::pe::Section) -> impl Iterator<Item = u64> + use<> {
+    let len = if s.vsize == 0 { s.raw_size } else { s.vsize };
+    (s.rva.into()..u64::from(s.rva) + u64::from(len)).step_by(PAGE as usize)
+}
+
+/// The pages of these sections that differ between an image as it is in its file and as it runs.
+fn originals(pe: &Pe, file: &[u8], runs: &[u8], sections: &[usize]) -> Result<Stubs> {
+    let (mut pages, original) = (vec![], memfd(align_up(file.len() as u64, PAGE))?);
+    for p in sections.iter().flat_map(|i| pages_of(&pe.sections[*i])).filter(|p| *p < file.len() as u64) {
+        let page = p as usize..(p + PAGE).min(file.len() as u64) as usize;
+        if file[page.clone()] != runs[page.clone()] {
+            write_all(&original, &file[page], p as usize)?;
+            pages.push(p);
+        }
+    }
+    Ok(Stubs { pages, original })
+}
+
+/// Pages that follow one another, as ranges.
+fn ranges(pages: &[u64]) -> Vec<std::ops::Range<u64>> {
+    let mut all: Vec<std::ops::Range<u64>> = vec![];
+    for &p in pages {
+        match all.last_mut() {
+            Some(r) if r.end == p => r.end += PAGE,
+            _ => all.push(p..p + PAGE),
+        }
+    }
+    all
+}
+
+impl Stubs {
+    /// Maps the pages from one of the two files that have them.
+    fn map(&self, vm: &mut Vm, base: u64, from: &OwnedFd) -> Result<()> {
+        ranges(&self.pages)
+            .iter()
+            .try_for_each(|r| vm.map_file(base + r.start, r.end - r.start, from.as_raw_fd(), r.start, PAGE_EXECUTE_READ))
+    }
+    /// Whether all of them are as they were, and nobody can write to them.
+    fn untouched(&self, vm: &Vm, base: u64) -> bool {
+        let mut old = [0u8; PAGE as usize];
+        self.pages.iter().all(|p| {
+            let n = unsafe { libc::pread(self.original.as_raw_fd(), old.as_mut_ptr().cast(), old.len(), *p as i64) };
+            let plain = vm.query(base + p).is_ok_and(|i| i.state == MEM_COMMIT && i.protect == PAGE_EXECUTE_READ);
+            n as usize == old.len() && plain && unsafe { vm::slice(base + p, old.len()) } == old
+        })
+    }
+}
+
+/// Maps an image into a process that does not run yet. Until it does, its system call stubs are as
+/// in the file: who makes the process may read them and put others in their place.
+pub fn map_fresh(i: &Arc<Image>, nt: &str) -> Result<(u64, Status)> {
+    let r = map_image(i, nt, 0)?;
+    if let Some(s) = i.stubs.as_ref().filter(|_| r.0 == i.base) {
+        let mut vm = kernel::vm();
+        s.map(&mut vm, r.0, &s.original)?;
+        vm.fresh.push(r.0);
+    }
+    Ok(r)
+}
+
+/// Called by each thread before it first runs code of the guest. What is still as `map_fresh` left
+/// it becomes as in every other process. Where somebody has written, that stays, and of the stubs
+/// only those change that are as they were.
+pub fn before_running() {
+    let mut vm = kernel::vm();
+    for base in std::mem::take(&mut vm.fresh) {
+        // Something else may be there by now.
+        let Some(i) = vm.region(base).filter(|r| r.0 == base).and_then(|r| r.1.held::<Image>()) else { continue };
+        let Some(s) = &i.stubs else { continue };
+        let done = if s.untouched(&vm, base) { s.map(&mut vm, base, &i.own) } else { rewrite_here(&mut vm, base, &i.pe) };
+        // They still work as they are, only slower.
+        if let Err(e) = done {
+            gap!("system call stubs of the image at {base:#x} stay as they are: {e:#x}");
+        }
+    }
+}
+
+/// Makes the stubs of an image in this process lead into the kernel, those that are whole.
+fn rewrite_here(vm: &mut Vm, base: u64, pe: &Pe) -> Result<()> {
+    let size = align_up(pe.image_size.into(), PAGE);
+    let readable = |vm: &Vm, at| vm.query(at).is_ok_and(|i| i.state == MEM_COMMIT && i.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0);
+    let there = |p: u64| unsafe { vm::slice(base + p, PAGE as usize) };
+    let mut image = vec![0u8; size as usize];
+    for s in pe.sections.iter().filter(|s| s.flags & 0x2000_0000 != 0) {
+        for p in pages_of(s).filter(|p| *p < size && readable(vm, base + p)) {
+            image[p as usize..][..PAGE as usize].copy_from_slice(there(p));
+        }
+    }
+    for p in crate::trap::rewrite(pe, &mut image).iter().flat_map(|i| pages_of(&pe.sections[*i])).filter(|p| *p < size) {
+        let new = &image[p as usize..][..PAGE as usize];
+        if !readable(vm, base + p) || new == there(p) {
+            continue;
+        }
+        if vm.may_write(base + p, PAGE) {
+            unsafe { vm::store(base + p, new) };
+            arch::flush_code(base + p, PAGE);
+            continue;
+        }
+        let to = vm.view(base + p, PAGE).ok_or(ACCESS_DENIED)?;
+        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len()) };
+        arch::flush_code(to, PAGE);
+        drop_view(to, PAGE);
+    }
+    Ok(())
 }
 
 impl Image {
@@ -654,10 +771,10 @@ mod tests {
 
         let pe = Pe::parse(&f).unwrap();
         let base = 0x3000_0000;
-        let (own, same) = share(&pe, Some(&file), &f, base).unwrap();
+        let (own, same, _) = share(&pe, Some(&file), &f, base).unwrap();
         assert_eq!(same, [(0x1000, 0x1000, 0x1000)]);
         // Without a file to map from, all of it is a copy.
-        let (all, none) = share(&pe, None, &f, base).unwrap();
+        let (all, none, _) = share(&pe, None, &f, base).unwrap();
         assert!(none.is_empty() && contents(&all.into()).unwrap() == pe.layout(&f, base).unwrap());
         let mut m = contents(&own.into()).unwrap();
         assert!(m[0x1000..0x2000].iter().all(|b| *b == 0));

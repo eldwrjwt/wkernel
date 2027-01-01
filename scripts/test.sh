@@ -10,12 +10,12 @@ scripts/terminal.sh "$out/terminal" x64 "$nano/Windows/System32"
 scripts/pipes.sh $exe "$out/guests" "$nano"
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
-  for t in jobs devmake transact writes conopen counters ports disconnect sockets; do echo "$t $nano"; done
+  for t in jobs devmake transact writes conopen counters ports disconnect stubs sockets; do echo "$t $nano"; done
   [ -z "$core" ] || for t in devices sessions; do echo "$t $core"; done
 }
 all | while read -r t root; do
   # They start a whole system and tell on its console how it went.
-  case $t in devmake|transact|writes|conopen|counters|ports|disconnect) script=jobs;; sessions) script=devices;; *) script=$t;; esac
+  case $t in devmake|transact|writes|conopen|counters|ports|disconnect|stubs) script=jobs;; sessions) script=devices;; *) script=$t;; esac
   TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :
   if grep -a 'FAILED' "$out/$t.txt" || ! grep -aq 'all passed' "$out/$t.txt"; then echo "$t: failed, see $out/$t.txt"; exit 1; fi
   echo "$t: passed"

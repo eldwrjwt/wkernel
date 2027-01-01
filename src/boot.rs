@@ -443,9 +443,9 @@ pub fn populate(plan: Plan) -> Result<(arch::Start, u64)> {
         let teb = thread::new_teb(0, (0, 0, 0))?;
         return Ok((arch::Start { pc: 0, sp: 0, args: [0; 2], teb }, 0));
     }
-    let (image, _) = section::map_image(&section::image(&plan.host)?, &plan.path, 0)?;
+    let (image, _) = section::map_fresh(&section::image(&plan.host)?, &plan.path)?;
     let system = &SYSTEM.get().ok_or(UNSUCCESSFUL)?.0;
-    let (ntdll, _) = section::map_image(system, NTDLL, 0)?;
+    let (ntdll, _) = section::map_fresh(system, NTDLL)?;
     p.image.store(image, Release);
     p.ntdll.store(ntdll, Release);
     let peb = new_peb(image, &plan.exe, (plan.params)()?)?;

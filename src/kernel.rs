@@ -654,6 +654,7 @@ fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
     }
     // Drivers may have been loaded meanwhile.
     crate::km::adopt();
+    crate::nt::section::before_running();
     crate::trap::enter(start)
 }
 

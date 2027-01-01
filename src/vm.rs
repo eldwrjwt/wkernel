@@ -79,6 +79,8 @@ pub struct Info {
 #[derive(Default)]
 pub struct Vm {
     regions: BTreeMap<u64, Region>,
+    /// Where images are that are still as in their files, until the process first runs.
+    pub fresh: Vec<u64>,
 }
 
 pub fn align_up(v: u64, a: u64) -> u64 {
