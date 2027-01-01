@@ -11,6 +11,7 @@ cflags="--target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno
 clang $cflags -c "$here/tests/guest/bare.S" -o "$out/bare.obj"
 lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:"$out/bare.exe" "$out/bare.obj"
 names="hello bench pipes load faults entry system tokens unwind access"; if [ $arch = x64 ]; then names="$names pku"; fi
+names="$names contend"
 for n in $names; do
   clang $cflags -c "$here/tests/guest/$n.c" -o "$out/$n.obj"
   lld-link /nologo /nodefaultlib /entry:start /subsystem:native /out:"$out/$n.exe" "$out/$n.obj" "$out/ntdll.lib"

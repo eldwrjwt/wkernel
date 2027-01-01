@@ -1,11 +1,13 @@
 //! `--clock`, `--clock-long MS`: where the time of a run goes. It tells when processes start
 //! and end, which system calls took long and which thread ended the wait, and at the end how
-//! often each was made and how long all took.
+//! often each was made and how long all took, and how long threads waited for locks.
 use crate::{arch::Frame, boot, kernel, nt, ob, win32k::TABLE_BIT};
 use std::{
+    panic::Location,
+    ptr::{from_ref, null_mut},
     sync::{
         OnceLock,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -19,19 +21,32 @@ struct Sum {
     nanoseconds: AtomicU64,
 }
 
+/// Places in the program that take locks which others have.
+const PLACES: usize = 256;
+
+#[derive(Default)]
+struct Wait {
+    place: AtomicPtr<Location<'static>>,
+    sum: Sum,
+    sleeps: AtomicU64,
+}
+
 struct Clock {
     start: Instant,
     /// What counts as long.
     long: Duration,
     /// On the heap that all processes share.
     calls: Box<[Sum]>,
+    waits: Box<[Wait]>,
 }
 static CLOCK: OnceLock<Clock> = OnceLock::new();
 
 /// `long`: how many milliseconds a system call may take without being told of.
 pub fn set(long: u64) {
     let long = Duration::from_millis(long);
-    let _ = CLOCK.set(Clock { start: Instant::now(), long, calls: (0..CALLS).map(|_| Sum::default()).collect() });
+    let calls = (0..CALLS).map(|_| Sum::default()).collect();
+    let waits = (0..PLACES).map(|_| Wait::default()).collect();
+    let _ = CLOCK.set(Clock { start: Instant::now(), long, calls, waits });
 }
 
 pub fn on() -> bool {
@@ -90,6 +105,20 @@ pub fn end(begun: Option<Instant>, number: u32, frame: &Frame) {
     }
 }
 
+/// Notes that a thread waited for a lock that it took at `from`. Must not take one itself.
+pub fn waited(begun: Option<Instant>, sleeps: u64, from: &'static Location) {
+    let (Some(begun), Some(c)) = (begun, CLOCK.get()) else { return };
+    let p = from_ref(from).cast_mut();
+    for w in &c.waits {
+        if w.place.load(Relaxed) == p || w.place.compare_exchange(null_mut(), p, Relaxed, Relaxed).is_ok() {
+            w.sum.count.fetch_add(1, Relaxed);
+            w.sum.nanoseconds.fetch_add(begun.elapsed().as_nanos() as u64, Relaxed);
+            w.sleeps.fetch_add(sleeps, Relaxed);
+            return;
+        }
+    }
+}
+
 /// Says what there is to say at the end.
 pub fn sums() {
     let Some(c) = CLOCK.get() else { return };
@@ -99,5 +128,14 @@ pub fn sums() {
         let number = if i < CALLS / 2 { i as u32 } else { (i - CALLS / 2) as u32 | TABLE_BIT };
         let (n, ns) = (s.count.load(Relaxed), s.nanoseconds.load(Relaxed));
         tell(|| format!("sum {:.3} s {n} {} ns {}", ns as f64 / 1e9, ns / n, nt::name(number)));
+    }
+    let mut all: Vec<_> = c.waits.iter().filter(|w| w.sum.count.load(Relaxed) != 0).collect();
+    all.sort_by_key(|w| std::cmp::Reverse(w.sum.nanoseconds.load(Relaxed)));
+    for w in all {
+        // The program is at the same address in all processes.
+        let Some(place) = (unsafe { w.place.load(Relaxed).as_ref() }) else { continue };
+        let (n, ns) = (w.sum.count.load(Relaxed), w.sum.nanoseconds.load(Relaxed));
+        let sleeps = w.sleeps.load(Relaxed);
+        tell(|| format!("lock {:.3} s {n} {} ns, slept {sleeps}: {place}", ns as f64 / 1e9, ns / n));
     }
 }

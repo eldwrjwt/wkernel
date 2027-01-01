@@ -54,6 +54,7 @@ impl Drop for Open {
         }
     }
 }
+#[track_caller]
 pub fn registry() -> Open {
     let mut g = kernel().registry.lock();
     let n = g.get_or_insert_with(mount).generation();

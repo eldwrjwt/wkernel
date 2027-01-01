@@ -1,8 +1,10 @@
 //! Locks and wake-ups that work between processes. The standard library's do not: they use
 //! process-private futexes.
+use crate::clock;
 use std::{
     cell::{Cell, UnsafeCell},
     ops::{Deref, DerefMut},
+    panic::Location,
     ptr::null,
     sync::atomic::{AtomicU32, Ordering::*},
     time::{Duration, Instant},
@@ -65,10 +67,11 @@ impl RawLock {
         RawLock(AtomicU32::new(0))
     }
     #[inline]
+    #[track_caller]
     pub fn lock(&self) {
         let me = host_tid();
         if self.0.compare_exchange(0, me, Acquire, Relaxed).is_err() {
-            self.contend(me);
+            self.contend(me, Location::caller());
         }
     }
     /// Takes it only if it is free.
@@ -77,10 +80,17 @@ impl RawLock {
         self.0.load(Relaxed) == 0 && self.0.compare_exchange(0, host_tid(), Acquire, Relaxed).is_ok()
     }
     #[cold]
-    fn contend(&self, me: u32) {
+    fn contend(&self, me: u32, from: &'static Location) {
+        let begun = clock::begin();
+        let sleeps = self.queue(me);
+        clock::waited(begun, sleeps, from);
+    }
+    /// Waits until it is free and takes it; how often the thread slept for that.
+    fn queue(&self, me: u32) -> u64 {
+        let mut sleeps = 0;
         for _ in 0..100 {
             if self.0.load(Relaxed) == 0 && self.0.compare_exchange(0, me, Acquire, Relaxed).is_ok() {
-                return;
+                return sleeps;
             }
             std::hint::spin_loop();
         }
@@ -89,7 +99,7 @@ impl RawLock {
             let take = |from| self.0.compare_exchange(from, me | WAITERS, Acquire, Relaxed).is_ok();
             if v == 0 {
                 if take(0) {
-                    return;
+                    return sleeps;
                 }
                 continue;
             }
@@ -97,11 +107,12 @@ impl RawLock {
             if v != waited && self.0.compare_exchange(v, waited, Relaxed, Relaxed).is_err() {
                 continue;
             }
+            sleeps += 1;
             if !futex_wait(&self.0, waited, Some(Duration::from_millis(200))) {
                 let owner = v & !WAITERS;
                 let gone = unsafe { libc::syscall(libc::SYS_tkill, owner, 0) } != 0;
                 if gone && take(waited) {
-                    return;
+                    return sleeps;
                 }
             }
         }
@@ -134,6 +145,7 @@ impl<T> Mutex<T> {
     pub fn is_mine(&self) -> bool {
         self.raw.is_mine()
     }
+    #[track_caller]
     pub fn lock(&self) -> Guard<'_, T> {
         self.raw.lock();
         Guard(self)

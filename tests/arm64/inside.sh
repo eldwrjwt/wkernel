@@ -26,6 +26,8 @@ for t in $(cat /files/tests); do
     hello) run 'C:\hello.exe'; wrote 'hello through ntdll, peb ok' 7; verdict $t $?;;
     # They only say what went wrong.
     system|faults|entry) run "C:\\$t.exe"; wrote .; verdict $t $?;;
+    # Not among those that run if none is named: it measures, for some minutes.
+    contend) run 'C:\contend.exe'; wrote 'all of these'; verdict $t $?; grep -a ' ns with others' text | sed 's/^/  | /';;
     pipes) run 'C:\pipes.exe'; wrote 'all passed'; verdict $t $?;;
     driver) LIMIT=100 sh /files/driver.sh /wkernel /files /win > log 2>&1; verdict driver $?;;
     # What a program writes right before it ends has to be seen.

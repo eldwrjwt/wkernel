@@ -323,6 +323,7 @@ pub struct Tables {
     pub processes: BTreeMap<u32, Arc<Process>>,
 }
 
+#[track_caller]
 pub fn tables() -> Guard<'static, Tables> {
     kernel().ob.lock()
 }

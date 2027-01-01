@@ -33,7 +33,7 @@ for t in $systems; do
   lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:"$files/$t.exe" "$out/tests/$t.obj" $libs
 done
 cp "$out/terminal/terminal.exe" "$files/"
-for t in hello system faults entry pipes; do cp "$out/guests/$t.exe" "$files/"; done
+for t in hello system faults entry pipes contend; do cp "$out/guests/$t.exe" "$files/"; done
 cp "$out/guests/load.exe" "$out/guests/driver.sys" scripts/driver.sh "$files/"
 
 [ -e "$out/windows.size" ] || "$here/windows.sh" "$nano" "$out/windows"
