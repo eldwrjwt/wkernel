@@ -29,6 +29,11 @@ A system with a screen:
 
     scripts/boot.sh DIR STATE --screen screen.png --input keys
 
+Images of Server Core that are made for containers start no session with a screen by themselves,
+and the picture stays black. They need one more option:
+
+    --set 'SYSTEM\ControlSet001\Control\Session Manager\NumberOfInitialSessions=2'
+
 `boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`; it needs user namespaces. Paths
 in the options count from `STATE`. Guests reach no other machine unless `--net` is given.
 `wkernel` without arguments lists all options.
