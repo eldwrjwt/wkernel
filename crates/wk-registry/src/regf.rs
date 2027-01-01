@@ -11,16 +11,16 @@ use std::borrow::Cow;
 pub type CellOffset = u32;
 
 pub const KEY_FLAG_SYMLINK: u16 = 0x10;
-const KEY_FLAG_COMPRESSED_NAME: u16 = 0x20;
+pub(crate) const KEY_FLAG_COMPRESSED_NAME: u16 = 0x20;
 const KEY_FLAG_PREDEFINED_HANDLE: u16 = 0x40;
-const VALUE_FLAG_COMPRESSED_NAME: u16 = 1;
+pub(crate) const VALUE_FLAG_COMPRESSED_NAME: u16 = 1;
 
-const BASE_BLOCK: usize = 4096;
-const NO_CELL: u32 = u32::MAX;
-const DATA_INLINE: u32 = 0x8000_0000;
-const BIG_DATA_SEGMENT: usize = 16344;
-const NK_FIXED: usize = 76;
-const VK_FIXED: usize = 20;
+pub(crate) const BASE_BLOCK: usize = 4096;
+pub(crate) const NO_CELL: u32 = u32::MAX;
+pub(crate) const DATA_INLINE: u32 = 0x8000_0000;
+pub(crate) const BIG_DATA_SEGMENT: usize = 16344;
+pub(crate) const NK_FIXED: usize = 76;
+pub(crate) const VK_FIXED: usize = 20;
 
 /// Backing bytes of a hive. A mapped file is passed as `Static`; the mapping
 /// must then outlive the registry and must not change underneath it.

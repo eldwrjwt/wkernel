@@ -16,6 +16,7 @@ use crate::{
 };
 use std::{
     ops::{Deref, DerefMut},
+    os::unix::fs::FileExt as _,
     sync::{Arc, OnceLock},
 };
 use wk_registry::{CreateOptions, Disposition, Error, Hive, KeyId, KeyInfo, Registry, Value, utf16};
@@ -448,8 +449,28 @@ pub(super) fn begin(file: &std::path::Path) -> Result<()> {
     if file.exists() {
         return Ok(());
     }
+    // Changes of one that was deleted are not its.
+    let _ = std::fs::remove_file(changes(file));
     let now = fs::nt_time(std::time::SystemTime::now());
     wk_registry::write_file_atomic(file, &wk_registry::empty_hive(now)).map_err(|_| OBJECT_PATH_NOT_FOUND)
+}
+
+/// NtSaveKeyEx(key, file, format): writes a key with all below it as a hive to an open file.
+fn save(cx: &mut Cx, format: u32) -> Result<Status> {
+    // Standard, latest, and no compression.
+    if !matches!(format, 1 | 2 | 4) {
+        return Err(INVALID_PARAMETER);
+    }
+    let Object::File(f) = ob::get(cx.a(1))? else { return Err(OBJECT_TYPE_MISMATCH) };
+    let k = key(cx.a(0))?;
+    let now = fs::nt_time(std::time::SystemTime::now());
+    let hive = registry().save_hive(k, format != 1, now).map_err(status)?;
+    note!("{} bytes to {}", hive.len(), f.path);
+    let to = f.fd.try_clone().map(std::fs::File::from);
+    let wrote = to.and_then(|to| to.set_len(0).and_then(|_| to.write_all_at(&hive, 0)));
+    wrote.map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
+    let _ = std::fs::remove_file(changes(&f.host));
+    Ok(SUCCESS)
 }
 
 /// Mounts the hive in a file. A file that is not there yet stands for an empty hive.
@@ -635,6 +656,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     // NtLoadKey3(key, file, flags, parameters, count, access, root, _): the trust class key, the
     // event and the token for the file are in the parameters.
     ("NtLoadKey3", load_and_open),
+    ("NtSaveKey", |cx| save(cx, 1)),
+    ("NtSaveKeyEx", |cx| save(cx, cx.d(2))),
     ("NtUnloadKey", unload),
     ("NtUnloadKey2", unload),
     ("NtUnloadKeyEx", unload),
