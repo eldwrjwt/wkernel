@@ -140,11 +140,16 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtCreateUserProcess", create),
     ("NtSuspendProcess", |cx| {
-        for t in target(cx.a(0))?.threads() {
-            t.suspended.fetch_add(1, AcqRel);
-            t.poke();
-        }
+        target(cx.a(0))?.threads().iter().for_each(|t| _ = thread::suspend(t));
         Ok(SUCCESS)
+    }),
+    ("NtCreateProcessStateChange", |cx| {
+        let p = target(cx.a(3))?;
+        super::sync::create(cx, Object::Held("ProcessStateChange", Arc::new(thread::Held::new(p.pid))))
+    }),
+    ("NtChangeProcessState", |cx| {
+        let p = target(cx.a(1))?;
+        thread::change(cx, p.pid, || p.threads())
     }),
     ("NtResumeProcess", |cx| {
         target(cx.a(0))?.threads().iter().for_each(|t| _ = thread::resume(t));

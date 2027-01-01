@@ -1,7 +1,8 @@
-use super::{Attributes, Blob, Cx, Handler, put, reply, usage};
+use super::{Attributes, Blob, Cx, Handler, put, reply, sync, usage};
 use crate::{
     arch, boot,
     kernel::{self, RUNNING, Thread, guest_thread, me, new_id, thread},
+    lock::Mutex,
     ob::{self, Object, tables},
     status::*,
     vm::{self, *},
@@ -9,6 +10,7 @@ use crate::{
 use std::{
     cell::Cell,
     sync::{Arc, atomic::Ordering::*},
+    time::{Duration, Instant},
 };
 
 pub const TEB_SIZE: u64 = 0x2000;
@@ -51,13 +53,17 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtSuspendThread", |cx| {
-        let t = target(cx.a(0))?;
-        let old = t.suspended.fetch_add(1, AcqRel);
+        let old = suspend(&*target(cx.a(0))?);
         cx.put(1, old);
-        if old == 0 && t.tid != kernel::tid() {
-            t.poke();
-        }
         Ok(SUCCESS)
+    }),
+    ("NtCreateThreadStateChange", |cx| {
+        let t = target(cx.a(3))?;
+        sync::create(cx, Object::Held("ThreadStateChange", Arc::new(Held::new(t.tid))))
+    }),
+    ("NtChangeThreadState", |cx| {
+        let t = target(cx.a(1))?;
+        change(cx, t.tid, || vec![t.clone()])
     }),
     ("NtGetContextThread", |cx| {
         let t = target(cx.a(0))?;
@@ -67,7 +73,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             unsafe { cx.frame.save_context(c.as_mut_ptr()) };
             c
         } else {
-            t.context.lock().as_ref().map(|c| c.0.clone()).ok_or(UNSUCCESSFUL)?
+            context(&t)?
         };
         unsafe { vm::store(cx.a(1), &saved) };
         unsafe { vm::write(cx.a(1) + arch::CONTEXT_FLAGS as u64, flags) };
@@ -191,8 +197,97 @@ pub fn resume(t: &Thread) -> u32 {
         .suspended
         .try_update(AcqRel, Acquire, |v| Some(v.saturating_sub(1)))
         .unwrap_or_default();
+    if old == 1 {
+        let mut c = t.context.lock();
+        // What a thread has shown is not true any more, what it was given still counts.
+        if t.suspended.load(Acquire) == 0 {
+            c.take_if(|c| !c.1);
+        }
+    }
     t.bell.ring();
     old
+}
+pub fn suspend(t: &Thread) -> u32 {
+    let old = t.suspended.fetch_add(1, AcqRel);
+    if old == 0 && t.tid != kernel::tid() {
+        t.poke();
+    }
+    old
+}
+
+/// Holds threads for as long as there is a handle to it: a program that ends while it looks at
+/// another one leaves that running.
+pub struct Held {
+    /// The thread or process that it is for.
+    of: u32,
+    /// What each suspension holds.
+    by: Mutex<Vec<Vec<Arc<Thread>>>>,
+}
+impl Held {
+    pub fn new(of: u32) -> Self {
+        Held { of, by: Mutex::default() }
+    }
+    fn hold(&self, all: Vec<Arc<Thread>>) {
+        all.iter().for_each(|t| _ = suspend(t));
+        self.by.lock().push(all);
+    }
+    fn release(&self) -> bool {
+        let last = self.by.lock().pop();
+        last.iter().flatten().for_each(|t| _ = resume(t));
+        last.is_some()
+    }
+    pub fn end(&self) {
+        while self.release() {}
+    }
+}
+
+/// Suspends or resumes by way of such an object.
+pub fn change(cx: &Cx, of: u32, threads: impl Fn() -> Vec<Arc<Thread>>) -> Result<Status> {
+    let Object::Held(_, held) = ob::get(cx.a(0))? else { return Err(OBJECT_TYPE_MISMATCH) };
+    match cx.d(2) {
+        _ if held.of != of => Err(INVALID_PARAMETER),
+        0 => {
+            held.hold(threads());
+            Ok(SUCCESS)
+        }
+        1 if held.release() => Ok(SUCCESS),
+        1 => Err(UNSUCCESSFUL),
+        _ => Err(INVALID_PARAMETER),
+    }
+}
+
+/// The registers of another thread, which stands still for it.
+fn context(t: &Thread) -> Result<Vec<u8>> {
+    suspend(t);
+    let end = Instant::now() + Duration::from_secs(1);
+    let found = loop {
+        let n = thread().bell.count();
+        if let Some((c, _)) = &*t.context.lock() {
+            break Ok(c.clone());
+        }
+        if t.exit.load(Acquire) != RUNNING || Instant::now() > end {
+            break Err(UNSUCCESSFUL);
+        }
+        thread().sleep(n, Some(Instant::now() + Duration::from_micros(20)));
+    };
+    resume(t);
+    found
+}
+
+/// Shows others the registers of the calling thread, which is suspended while it waits in the kernel.
+pub fn show() {
+    let e = arch::stack();
+    if e.is_null() {
+        return;
+    }
+    save(&unsafe { arch::Frame::entered(e) }, &mut thread().context.lock());
+}
+fn save(f: &arch::Frame, c: &mut Option<(Vec<u8>, bool)>) {
+    if !matches!(c, Some((_, true))) {
+        let mut b = vec![0; arch::CONTEXT_SIZE];
+        unsafe { f.save_context(b.as_mut_ptr()) };
+        *c = Some((b, false));
+    }
 }
 
 /// Clears a slot of thread-local storage in all threads of the process, for its next user.
@@ -255,13 +350,9 @@ pub fn stop(f: &mut arch::Frame) {
                 }
                 break;
             }
-            if c.is_none() {
-                let mut b = vec![0; arch::CONTEXT_SIZE];
-                unsafe { f.save_context(b.as_mut_ptr()) };
-                *c = Some((b, false));
-            }
+            save(f, &mut c);
         }
-        t.sleep(n, None);
+        t.bell.sleep(n, None);
     }
     if t.dying() {
         exit(t.exit_code.load(Acquire));

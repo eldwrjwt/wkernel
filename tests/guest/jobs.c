@@ -69,6 +69,10 @@ void start(void) {
   l.flags = 8; l.active = 2;
   IS(SetInformationJobObject(job, 9, &l, sizeof l), 1);
   IS(QueryInformationJobObject(job, 9, &back, sizeof back, 0), 1); IS(back.active, 2);
+  unsigned char low = 9;
+  IS(QueryInformationJobObject(job, 21, &low, 1, 0), 1); IS(low, 0); low = 1;
+  IS(SetInformationJobObject(job, 21, &low, 1), 1); low = 9;
+  IS(QueryInformationJobObject(job, 21, &low, 1, 0), 1); IS(low, 1);
   IS(child(&a, 4), 1); IS(AssignProcessToJobObject(job, a.process), 1); TOLD(6, a.pid);
   IS(child(&b, 4), 1); IS(AssignProcessToJobObject(job, b.process), 1); TOLD(6, b.pid);
   IS(child(&d, 4), 1); IS(AssignProcessToJobObject(job, d.process), 0); IS(GetLastError(), 1816); TOLD(3, d.pid);

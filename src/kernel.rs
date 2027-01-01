@@ -246,8 +246,13 @@ impl Thread {
         }
         has
     }
+    /// A wait in a system call.
     pub fn sleep(&self, count: u32, until: Option<Instant>) -> bool {
-        self.bell.sleep(count, until)
+        let rung = self.bell.sleep(count, until);
+        if self.suspended.load(Relaxed) != 0 {
+            crate::nt::thread::show();
+        }
+        rung
     }
     /// Makes the thread notice a changed flag, wherever it is.
     pub fn poke(&self) {
@@ -565,7 +570,7 @@ fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
     while t.suspended.load(Acquire) != 0 && !t.dying() {
         let n = t.bell.count();
         if t.suspended.load(Acquire) != 0 {
-            t.sleep(n, None);
+            t.bell.sleep(n, None);
         }
     }
     if t.dying() {

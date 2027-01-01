@@ -44,6 +44,8 @@ pub struct Job(crate::lock::Mutex<State>);
 struct State {
     limits: [u8; EXTENDED],
     ui: u32,
+    /// Whether its processes are to give way to others.
+    background: bool,
     /// Processes in it and in jobs within it.
     members: BTreeMap<u32, Arc<Process>>,
     total: u32,
@@ -59,6 +61,7 @@ impl Default for State {
         State {
             limits: [0; EXTENDED],
             ui: 0,
+            background: false,
             members: BTreeMap::new(),
             total: 0,
             terminated: 0,
@@ -289,6 +292,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
             return Ok(if n < all.len() { BUFFER_OVERFLOW } else { SUCCESS });
         }
         4 => b.d(j.0.lock().ui),
+        21 => b.b(j.0.lock().background.into()),
         c => {
             gap!("NtQueryInformationJobObject class {c} length {len:#x}");
             return Err(INVALID_INFO_CLASS);
@@ -304,6 +308,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
         9 => EXTENDED,
         4 => 4,
         7 => 16,
+        21 => 1,
         c => {
             gap!("NtSetInformationJobObject class {c} length {len:#x}");
             return Err(INVALID_INFO_CLASS);
@@ -316,6 +321,11 @@ fn set(cx: &mut Cx) -> Result<Status> {
         4 => {
             let ui = cx.at(2)?;
             j.0.lock().ui = ui;
+        }
+        21 => {
+            let on = cx.at::<u8>(2)? != 0;
+            j.0.lock().background = on;
+            note!("a job in the background: {on}");
         }
         // The port and the key for it.
         7 => {

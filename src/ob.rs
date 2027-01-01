@@ -48,6 +48,8 @@ pub enum Object {
     Link { target: String },
     Thread(Arc<Thread>),
     Process(Arc<Process>),
+    /// Keeps threads suspended.
+    Held(&'static str, Arc<crate::nt::thread::Held>),
     Job(Arc<crate::nt::job::Job>),
     Port(Arc<crate::nt::alpc::Port>),
     /// A registry key, by its id in the registry.
@@ -89,7 +91,7 @@ impl Object {
             Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => "Key",
             Object::Transaction(_) => "RegistryTransaction",
             Object::Token(_) => "Token",
-            Object::Opaque(k) | Object::Driver(k) | Object::Trace(k) => k,
+            Object::Opaque(k) | Object::Driver(k) | Object::Trace(k) | Object::Held(k, _) => k,
         }
     }
     /// What file objects have for input and output.
@@ -495,6 +497,7 @@ impl Tables {
                 Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => crate::nt::keywatch::closed(self, id),
                 Object::Transaction(t) => crate::nt::keywatch::abandoned(&t),
                 Object::Job(j) => crate::nt::job::closed(&j),
+                Object::Held(_, h) => h.end(),
                 _ => {}
             }
         }

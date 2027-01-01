@@ -17,6 +17,10 @@ NT NtSetContextThread(H, void *);
 NT NtContinue(void *, int);
 NT NtCreateThreadEx(H *, U32, void *, H, void *, void *, U32, U64, U64, U64, void *);
 NT NtSuspendThread(H, U32 *);
+NT NtCreateThreadStateChange(H *, U32, void *, H, U64);
+NT NtChangeThreadState(H, H, U32, void *, U64, U64);
+NT NtDelayExecution(unsigned char, long long *);
+NT NtClose(H);
 NT NtResumeThread(H, U32 *);
 NT NtTerminateThread(H, long);
 NT NtWaitForSingleObject(H, int, long long *);
@@ -360,6 +364,14 @@ static long rare(SLOT *s) {
 
 static long quick(void *p) { return (long)(U64)p; }
 
+static long sleeper(SLOT *s) {
+  long long d = -100000;
+  for (;;) {
+    NtDelayExecution(0, &d);
+    s->count++;
+  }
+}
+
 static H thread(void *f, void *arg) {
   H h;
   check(NtCreateThreadEx(&h, 0x1FFFFF, 0, (H)-1, f, arg, 0, 0, 0, 0, 0) == 0, "thread creation");
@@ -484,6 +496,34 @@ void start(PEB *p) {
   }
   NtTerminateThread(h[0], 0);
   check(NtWaitForSingleObject(h[0], 0, &soon) == 0, "ending the thread");
+  // A thread that waits in the kernel has a context too: the one of its call. What holds a thread
+  // lets it go with the last handle.
+  H hold, waiter = thread(sleeper, &slots[2]);
+  int inside = 0;
+  slots[2].count = 0;
+  while (!slots[2].count) NtYieldExecution();
+  for (int n = 0; n < 50; n++) {
+    check(NtCreateThreadStateChange(&hold, 0x1F0001, 0, waiter, 0) == 0, "a thread state change");
+    check(NtChangeThreadState(hold, h[1], 0, 0, 0, 0) < 0, "a state change for another thread");
+    check(NtChangeThreadState(hold, waiter, 0, 0, 0, 0) == 0, "holding a thread");
+    c.flags = FULL;
+    check(NtGetContextThread(waiter, &c) == 0, "the context of a waiting thread");
+#ifdef __aarch64__
+    inside |= c.pc - (U64)NtDelayExecution < 32;
+#else
+    inside |= c.rip - (U64)NtDelayExecution < 32;
+#endif
+    U64 seen = slots[2].count;
+    long long d = -300000;
+    NtDelayExecution(0, &d);
+    check(slots[2].count == seen, "a held thread is running");
+    if (n & 1) check(NtChangeThreadState(hold, waiter, 1, 0, 0, 0) == 0, "letting a thread go");
+    NtClose(hold);
+    while (slots[2].count == seen) NtYieldExecution();
+  }
+  check(inside, "pc of a waiting thread");
+  NtTerminateThread(waiter, 0);
+  check(NtWaitForSingleObject(waiter, 0, &soon) == 0, "ending the waiting thread");
   // Threads that are killed at all stages of their life.
   for (int i = 0; i < 200; i++) {
     H t = thread(i & 1 ? (void *)quick : (void *)worker, &slots[0]);
