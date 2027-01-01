@@ -78,6 +78,26 @@ pub struct SubkeyInfo {
     pub last_write: u64,
 }
 
+/// With 0 for all that a [`SubkeyInfo`] does not say.
+impl From<SubkeyInfo> for KeyInfo {
+    fn from(s: SubkeyInfo) -> KeyInfo {
+        KeyInfo {
+            name: s.name,
+            class: s.class,
+            last_write: s.last_write,
+            subkeys: 0,
+            max_subkey_name_len: 0,
+            max_subkey_class_len: 0,
+            values: 0,
+            max_value_name_len: 0,
+            max_value_data_len: 0,
+            volatile: false,
+            link: false,
+            hive_root: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value<'a> {
     pub name: Vec<u16>,
@@ -150,6 +170,8 @@ pub struct Registry {
 enum Walk {
     Found(u32),
     Missing { parent: u32, name: Vec<u16> },
+    /// The child at `index` has to be taken from the hive first.
+    Load { parent: u32, index: usize },
 }
 
 fn filetime_now() -> u64 {
@@ -473,9 +495,20 @@ impl Registry {
     // ---- path resolution ----------------------------------------------
 
     fn walk(&mut self, base: Option<KeyId>, path: &[u16], open_link: bool) -> Result<Walk> {
+        loop {
+            match self.look(base, path, open_link)? {
+                Walk::Load { parent, index } => self.materialise(parent, index)?,
+                end => return Ok(end),
+            };
+        }
+    }
+
+    /// Walks as far as the table of keys goes.
+    fn look(&self, base: Option<KeyId>, path: &[u16], open_link: bool) -> Result<Walk> {
         let absolute = path.first() == Some(&(b'\\' as u16));
-        // Remaining components, next one last.
-        let mut todo: Vec<Vec<u16>> = split_path(path).rev().map(<[u16]>::to_vec).collect();
+        // What is left of the path, from the last link on.
+        let mut target: Vec<u16>;
+        let mut todo = split_path(path).peekable();
         let mut cur = match base {
             Some(id) => {
                 self.live(id)?;
@@ -492,36 +525,44 @@ impl Registry {
             }
         };
         let mut hops = 0;
-        while let Some(name) = todo.pop() {
+        while let Some(name) = todo.next() {
             if name.len() > MAX_KEY_NAME {
                 return Err(Error::NameTooLong);
             }
-            let Ok(index) = self.find_child(self.key(cur), &name) else {
-                if todo.is_empty() {
-                    return Ok(Walk::Missing { parent: cur, name });
+            let Ok(index) = self.find_child(self.key(cur), name) else {
+                if todo.peek().is_none() {
+                    return Ok(Walk::Missing { parent: cur, name: name.to_vec() });
                 }
                 return Err(Error::NotFound);
             };
-            cur = self.materialise(cur, index)?;
-            if self.key(cur).link && !(open_link && todo.is_empty()) {
+            cur = match self.key(cur).children[index] {
+                Child::Key(i) => i,
+                Child::Cell(_) => return Ok(Walk::Load { parent: cur, index }),
+            };
+            if self.key(cur).link && !(open_link && todo.peek().is_none()) {
                 hops += 1;
                 if hops > MAX_LINK_HOPS {
                     return Err(Error::TooManyLinks);
                 }
-                let target = self.link_target_of(cur)?;
-                if target.first() != Some(&(b'\\' as u16)) {
+                let mut to = self.link_target_of(cur)?;
+                if to.first() != Some(&(b'\\' as u16)) {
                     return Err(Error::NotFound);
                 }
-                todo.extend(split_path(&target).rev().map(<[u16]>::to_vec));
+                for name in todo {
+                    to.push(b'\\' as u16);
+                    to.extend_from_slice(name);
+                }
+                target = to;
+                todo = split_path(&target).peekable();
                 cur = self.enter_root(&mut todo)?;
             }
         }
         Ok(Walk::Found(cur))
     }
 
-    fn enter_root(&self, todo: &mut Vec<Vec<u16>>) -> Result<u32> {
-        let first = todo.pop().ok_or(Error::InvalidName)?;
-        if Name::Units(&first).eq_ci(&Name::Units(&self.key(0).name)) {
+    fn enter_root<'a>(&self, todo: &mut impl Iterator<Item = &'a [u16]>) -> Result<u32> {
+        let first = todo.next().ok_or(Error::InvalidName)?;
+        if Name::Units(first).eq_ci(&Name::Units(&self.key(0).name)) {
             Ok(0)
         } else {
             Err(Error::NotFound)
@@ -555,7 +596,7 @@ impl Registry {
     ) -> Result<KeyId> {
         match self.walk(base, path, open_link)? {
             Walk::Found(i) => Ok(KeyId(i)),
-            Walk::Missing { .. } => Err(Error::NotFound),
+            _ => Err(Error::NotFound),
         }
     }
 
@@ -571,6 +612,7 @@ impl Registry {
             Walk::Found(_) if options.link => return Err(Error::AlreadyExists),
             Walk::Found(i) => return Ok((KeyId(i), Disposition::OpenedExisting)),
             Walk::Missing { parent, name } => (parent, name),
+            Walk::Load { .. } => return Err(Error::Corrupt),
         };
         let p = self.key(parent);
         if p.link {
@@ -714,8 +756,21 @@ impl Registry {
         Ok(info)
     }
 
-    fn info_of(&self, k: &Key) -> Result<KeyInfo> {
-        let mut info = KeyInfo {
+    /// Like [`Registry::key_info`], but with 0 for the largest lengths, for which all subkeys and
+    /// values have to be looked at.
+    pub fn key_summary(&self, key: KeyId) -> Result<KeyInfo> {
+        let mut info = Self::summary_of(self.live(key)?);
+        info.hive_root = self.is_hive_root(key.0);
+        Ok(info)
+    }
+
+    /// Fails for a key that was deleted.
+    pub fn check(&self, key: KeyId) -> Result<()> {
+        self.live(key).map(drop)
+    }
+
+    fn summary_of(k: &Key) -> KeyInfo {
+        KeyInfo {
             name: k.name.clone(),
             class: k.class.clone(),
             last_write: k.last_write,
@@ -728,7 +783,11 @@ impl Registry {
             volatile: k.volatile,
             link: k.link,
             hive_root: false,
-        };
+        }
+    }
+
+    fn info_of(&self, k: &Key) -> Result<KeyInfo> {
+        let mut info = Self::summary_of(k);
         for &c in &k.children {
             let (name, class) = match c {
                 Child::Key(i) => (self.key(i).name.len() * 2, self.key(i).class.len() * 2),
@@ -905,6 +964,7 @@ impl Registry {
         let (parent, name) = match self.walk(None, path, true)? {
             Walk::Found(_) => return Err(Error::AlreadyExists),
             Walk::Missing { parent, name } => (parent, name),
+            Walk::Load { .. } => return Err(Error::Corrupt),
         };
         if self.key(parent).link {
             return Err(Error::AccessDenied);

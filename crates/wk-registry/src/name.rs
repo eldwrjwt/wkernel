@@ -89,6 +89,19 @@ pub enum Name<'a> {
     Units(&'a [u16]),
 }
 
+fn order(mut a: impl Iterator<Item = u16>, mut b: impl Iterator<Item = u16>) -> Ordering {
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(x), Some(y)) => match upcase(x).cmp(&upcase(y)) {
+                Ordering::Equal => {}
+                o => return o,
+            },
+            (x, y) => return x.is_some().cmp(&y.is_some()),
+        }
+    }
+}
+
 impl Name<'_> {
     /// Length in UTF-16 units.
     pub fn len(&self) -> usize {
@@ -118,7 +131,12 @@ impl Name<'_> {
 
     /// Case-insensitive ordering, as used to sort subkey lists.
     pub fn cmp_ci(&self, other: &Name<'_>) -> Ordering {
-        self.units().map(upcase).cmp(other.units().map(upcase))
+        // Names in hives are mostly of the first kind, and what is looked for is of the last.
+        match (self, other) {
+            (Name::Latin1(a), Name::Units(b)) => order(a.iter().map(|&c| c.into()), b.iter().copied()),
+            (Name::Units(a), Name::Units(b)) => order(a.iter().copied(), b.iter().copied()),
+            _ => order(self.units(), other.units()),
+        }
     }
 
     pub fn eq_ci(&self, other: &Name<'_>) -> bool {

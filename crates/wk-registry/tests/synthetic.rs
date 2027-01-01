@@ -582,6 +582,47 @@ fn control_set_link() {
 }
 
 #[test]
+fn paths_go_on_behind_links() {
+    let (mut r, sys) = mounted();
+    let link = |r: &mut Registry, name: &str, to: &str| {
+        let o = CreateOptions { link: true, ..VOLATILE };
+        let k = r.create_key(Some(sys), &utf16(name), &o).unwrap().0;
+        r.set_link_target(k, &utf16(to)).unwrap();
+        k
+    };
+    link(&mut r, "First", r"\REGISTRY\MACHINE\SYSTEM\Second\");
+    let second = link(&mut r, "Second", r"\REGISTRY\MACHINE\SYSTEM\ControlSet001");
+    let control = open(&mut r, sys, r"ControlSet001\Control").unwrap();
+    assert_eq!(open(&mut r, sys, r"first\\control\"), Ok(control));
+    assert_eq!(open(&mut r, sys, r"First\Control\None"), Err(Error::NotFound));
+    // Only a link at the end is opened itself.
+    assert_eq!(r.open_key(Some(sys), &utf16("Second"), true), Ok(second));
+    assert_eq!(r.open_key(Some(sys), &utf16(r"Second\Control"), true), Ok(control));
+    let made = create(&mut r, sys, r"First\Made");
+    assert_eq!(String::from_utf16_lossy(&r.key_path(made).unwrap()), format!(r"{SYSTEM}\ControlSet001\Made"));
+}
+
+#[test]
+fn a_summary_has_all_but_the_largest_lengths() {
+    let (mut r, sys) = mounted();
+    for k in [sys, open(&mut r, sys, "Setup").unwrap(), open(&mut r, sys, r"ControlSet001\Control").unwrap()] {
+        let full = r.key_info(k).unwrap();
+        let none = KeyInfo {
+            max_subkey_name_len: 0,
+            max_subkey_class_len: 0,
+            max_value_name_len: 0,
+            max_value_data_len: 0,
+            ..full
+        };
+        assert_eq!(r.key_summary(k).unwrap(), none);
+    }
+    let gone = create(&mut r, sys, "Gone");
+    assert_eq!(r.check(gone), Ok(()));
+    r.delete_key(gone).unwrap();
+    assert_eq!(r.check(gone), Err(Error::KeyDeleted));
+}
+
+#[test]
 fn link_loops_end() {
     let (mut r, sys) = mounted();
     let link = CreateOptions {

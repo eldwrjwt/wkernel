@@ -475,6 +475,14 @@ fn key_info(i: &KeyInfo, path: impl Fn() -> Result<Vec<u16>>, class: u32) -> Res
         }
         // Flags: volatile, symbolic link.
         5 => (12, b.d(0).d(u32::from(i.volatile) | u32::from(i.link) << 1).d(0)),
+        _ => return key_constant(class),
+    })
+}
+
+/// The classes that say the same of every key.
+fn key_constant(class: u32) -> Result<(usize, Blob)> {
+    let b = Blob::default();
+    Ok(match class {
         // Trusted: only the system writes to these hives.
         8 => (4, b.d(1)),
         // Virtualisation, handle tags, layer.
@@ -640,29 +648,38 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtQueryValueKey", |cx| {
         let (k, name) = (key(cx.a(0), right::QUERY_VALUE)?, ustr(cx.a(1)));
         note!("value {name}");
-        let r = registry();
-        let v = r.value(k, &utf16(&name)).map_err(status)?;
-        let (fixed, b) = value_info(&v, cx.d(2))?;
+        let name = utf16(&name);
+        // The guest's memory is written to once the registry is free.
+        let (fixed, b) = value_info(&registry().value(k, &name).map_err(status)?, cx.d(2))?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
     }),
     ("NtEnumerateValueKey", |cx| {
-        let r = registry();
-        let v = r.enum_value(key(cx.a(0), right::QUERY_VALUE)?, cx.d(1)).map_err(status)?;
-        let (fixed, b) = value_info(&v, cx.d(2))?;
+        let k = key(cx.a(0), right::QUERY_VALUE)?;
+        let (fixed, b) = value_info(&registry().enum_value(k, cx.d(1)).map_err(status)?, cx.d(2))?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
     }),
     ("NtEnumerateKey", |cx| {
-        let r = registry();
-        let i = r.enum_subkey_info(key(cx.a(0), right::ENUMERATE)?, cx.d(1)).map_err(status)?;
-        let (fixed, b) = key_info(&i, || Err(INVALID_PARAMETER), cx.d(2))?;
+        let (k, class) = (key(cx.a(0), right::ENUMERATE)?, cx.d(2));
+        let i = match class {
+            0 | 1 => registry().enum_subkey(k, cx.d(1)).map(KeyInfo::from),
+            _ => registry().enum_subkey_info(k, cx.d(1)),
+        };
+        let (fixed, b) = key_info(&i.map_err(status)?, || Err(INVALID_PARAMETER), class)?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
     }),
     ("NtQueryKey", |cx| {
         // The name, and how the handle came to be, need no right.
         let need = if matches!(cx.d(1), 3 | 7) { rights::NONE } else { right::QUERY_VALUE };
-        let (k, r) = (key(cx.a(0), need)?, registry());
-        let i = r.key_info(k).map_err(status)?;
-        let (fixed, b) = key_info(&i, || r.key_path(k).map_err(status), cx.d(1))?;
+        let (k, class) = (key(cx.a(0), need)?, cx.d(1));
+        let (fixed, b) = {
+            let r = registry();
+            match class {
+                // Of a hundred queries ninety are for the tags of a handle.
+                6.. => r.check(k).map_err(status).and_then(|_| key_constant(class))?,
+                2 | 4 => key_info(&r.key_info(k).map_err(status)?, || Err(INVALID_PARAMETER), class)?,
+                _ => key_info(&r.key_summary(k).map_err(status)?, || r.key_path(k).map_err(status), class)?,
+            }
+        };
         fill(cx.a(2), cx.d(3), cx.a(4), fixed, &b)
     }),
     ("NtSetValueKey", |cx| {
