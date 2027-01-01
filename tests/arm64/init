@@ -1,0 +1,9 @@
+#!/bin/busybox sh
+# The first program of the emulated machine: runs /inside.sh and turns the machine off.
+/bin/busybox --install -s /bin
+export PATH=/bin HOME=/root
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/shm; mount -t tmpfs shm /dev/shm; mount -t tmpfs -o size=90% tmp /tmp
+ulimit -n 65536
+sh /inside.sh
+poweroff -f
