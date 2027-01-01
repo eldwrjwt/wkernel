@@ -69,7 +69,11 @@ fn foreign(pc: u64) -> bool {
     image::at(pc).is_some() || (PAGE..crate::vm::GUEST_END).contains(&pc)
 }
 fn callers(f: &Frame, c: Context) {
-    if image::at(f.pc()).is_some() { super::trace_from(c) } else { boot::trace_callers(f.sp()) }
+    if image::at(f.pc()).is_some() {
+        super::trace_from(c)
+    } else {
+        boot::callers(f.sp()).take(40).for_each(|a| say!("  from {}", boot::symbol(a)));
+    }
 }
 
 /// An image was mapped into this process.
@@ -208,6 +212,9 @@ fn show(registers: &str, look: &str) {
     for off in parts {
         if let Some(off) = off.strip_prefix('s') {
             let p = p + u64::from_str_radix(off, 16).unwrap_or(0);
+            if p < 0x10000 {
+                return;
+            }
             let text = (0..300).map(|i| unsafe { crate::vm::read::<u16>(p + i * 2) }).take_while(|c| *c != 0);
             say!("  {look}: {}", char::decode_utf16(text).map(|c| c.unwrap_or('?')).collect::<String>());
             return;
