@@ -591,7 +591,7 @@ fn forget_label(p: u64) {
 }
 pub use apc::{later as call_later, run as run_calls};
 pub use ke::open_to_calls;
-pub use obj::may_close;
+pub use obj::{may_close, opens};
 pub use apc::rundown as end_calls;
 pub use ex::Held;
 pub use ps::{adopt, end_callback, fill as fill_body, process_leaves, session_changed, thread_leaves};

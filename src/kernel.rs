@@ -499,9 +499,9 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         t.hold(id);
         let _ = p.id.set(id);
         t.processes.insert(p.pid, p.clone());
-        if plan.inherit && let Some(from) = &plan.parent {
-            t.inherit(from.pid, p.pid);
-        }
+    }
+    if plan.inherit && let Some(from) = &plan.parent {
+        crate::ob::inherit(from.pid, p.pid);
     }
     let ready = Arc::new(Reply { value: Mutex::new(None), bell: Bell::default() });
     let (child, tell) = (p.clone(), ready.clone());

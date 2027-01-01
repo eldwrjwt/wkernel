@@ -788,9 +788,13 @@ fn deliver(
         valid |= ATTR_VIEW;
     }
     if !handles.is_empty() {
-        let mut t = tables();
         if let Some(a) = attribute(attrs, ATTR_HANDLE) {
-            let new: Vec<_> = handles.iter().map(|h| [t.give(crate::ob::holder(), *h) as u32, kind_code(t.object(h.id)), h.access]).collect();
+            // 0 for one that a driver refuses.
+            let new = handles.iter().map(|h| {
+                let made = ob::hand(tables(), ob::holder(), *h, ob::Why::Duplicate).unwrap_or(0);
+                [made as u32, kind_code(tables().object(h.id)), h.access]
+            });
+            let new: Vec<_> = new.collect();
             let [h, kind, access] = new[0];
             put(a, 0u64);
             if p.fetches.load(Acquire) {
@@ -801,6 +805,7 @@ fn deliver(
             }
             valid |= ATTR_HANDLE;
         }
+        let mut t = tables();
         handles.iter().for_each(|h| t.unref(h.id));
     }
     if let (Some(a), Some(k)) = (attribute(attrs, ATTR_TOKEN), token) {

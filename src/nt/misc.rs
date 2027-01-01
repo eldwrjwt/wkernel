@@ -49,13 +49,15 @@ pub const TABLE: &[(&str, Handler)] = &[
         if options & 4 == 0 {
             new.flags = cx.d(5) & 2;
         }
-        if let Some(to) = to {
-            let made = t.give(to.pid, new);
-            cx.put(3, made);
-        }
+        let made = match to {
+            Some(to) => ob::hand(t, to.pid, new, ob::Why::Duplicate).map(|made| cx.put(3, made)),
+            None => Ok(drop(t)),
+        };
+        // DUPLICATE_CLOSE_SOURCE, even if there is no new one.
         if options & 1 != 0 && own.is_none() {
-            let _ = t.take(from.pid, h);
+            let _ = ob::close_of(from.pid, h);
         }
+        made?;
         Ok(SUCCESS)
     }),
     ("NtQueryObject", |cx| {

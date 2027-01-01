@@ -286,10 +286,8 @@ pub fn set_holder(pid: u32) {
 /// What happens to an object of a driver's.
 #[derive(Clone, Copy)]
 pub enum News {
-    /// A process has a new handle to it, or is about to lose one. Object and process are held
-    /// until this is told; the number says how many handles the process has then, and how many
-    /// there are.
-    Opened(ObjId, ObjId, [u32; 2]),
+    /// A process is about to lose a handle to it. Object and process are held until this is told;
+    /// the numbers say how many handles the process has then, and how many there are.
     Closed(ObjId, ObjId, [u32; 2]),
     /// The object is gone; its type and its memory.
     Gone(&'static str, u64),
@@ -483,17 +481,20 @@ impl Tables {
         let i = self.news.iter().position(|n| n.0 == tid || others && n.0 == 0)?;
         self.news.remove(i).map(|n| (n.1, n.2))
     }
-    /// Notes that a process gets or loses a handle to an object, if that is a driver's.
-    fn handle_news(&mut self, pid: u32, id: ObjId, what: fn(ObjId, ObjId, [u32; 2]) -> News) {
+    /// Notes that a process loses a handle to an object, if that is a driver's.
+    fn loses(&mut self, pid: u32, id: ObjId) {
         if !matches!(self.slot(id).object, Object::Driver(_)) {
             return;
         }
         let Some(process) = self.processes.get(&pid).and_then(|p| p.id.get()).copied() else { return };
-        let own = self.table(pid).iter().flatten().filter(|h| h.id == id).count() as u32;
+        let own = self.handles_to(pid, id);
         let all = self.slot(id).handles;
         self.hold(id);
         self.hold(process);
-        self.announce(what(id, process, [own, all]));
+        self.announce(News::Closed(id, process, [own, all]));
+    }
+    fn handles_to(&mut self, pid: u32, id: ObjId) -> u32 {
+        self.table(pid).iter().flatten().filter(|h| h.id == id).count() as u32
     }
 
     fn hold_handle(&mut self, id: ObjId) {
@@ -529,8 +530,15 @@ impl Tables {
     fn table(&mut self, pid: u32) -> &mut Vec<Option<Handle>> {
         self.handles.entry(pid).or_default()
     }
-    /// A new handle of a process. The table takes its own reference.
-    pub fn give(&mut self, pid: u32, mut h: Handle) -> u64 {
+    /// A new handle of a process, to an object of the kernel's own: see `hand` for others. The
+    /// table takes its own reference.
+    pub fn give(&mut self, pid: u32, h: Handle) -> u64 {
+        if let Object::Driver(kind) = self.slot(h.id).object {
+            gap!("a new handle to a {kind} that its driver is not asked about");
+        }
+        self.enter(pid, h)
+    }
+    fn enter(&mut self, pid: u32, mut h: Handle) -> u64 {
         self.hold_handle(h.id);
         let kernel = h.flags & KERNEL != 0 && !crate::km::is_guest();
         h.flags &= INHERIT | PROTECT;
@@ -541,7 +549,6 @@ impl Tables {
             t.len() - 1
         });
         t[i] = Some(h);
-        self.handle_news(pid, h.id, News::Opened);
         (i as u64 + 1) * 4 + if kernel { KERNEL_BASE } else { 0 }
     }
     pub fn handle(&mut self, pid: u32, h: u64) -> Result<Handle> {
@@ -562,7 +569,7 @@ impl Tables {
     pub fn take(&mut self, pid: u32, h: u64) -> Result<()> {
         let (pid, h) = owner(pid, h);
         let old = self.handle(pid, h)?;
-        self.handle_news(pid, old.id, News::Closed);
+        self.loses(pid, old.id);
         self.table(pid)[(h / 4) as usize - 1] = None;
         self.drop_handle(old.id);
         Ok(())
@@ -583,19 +590,12 @@ impl Tables {
     pub fn close_all(&mut self, pid: u32) {
         for i in 0..self.table(pid).len() {
             if let Some(h) = self.table(pid)[i] {
-                self.handle_news(pid, h.id, News::Closed);
+                self.loses(pid, h.id);
                 self.table(pid)[i] = None;
                 self.drop_handle(h.id);
             }
         }
         self.handles.remove(&pid);
-    }
-    /// Gives a new process the inheritable handles of its parent, with the same values.
-    pub fn inherit(&mut self, from: u32, to: u32) {
-        let keep = |h: &Option<Handle>| h.filter(|h| h.flags & INHERIT != 0);
-        let t: Vec<_> = self.table(from).iter().map(keep).collect();
-        t.iter().flatten().for_each(|h| self.hold_handle(h.id));
-        self.handles.insert(to, t);
     }
     /// Closes the handles of a new process that are not in the list it was given.
     pub fn keep_only(&mut self, pid: u32, keep: &[u64]) {
@@ -917,7 +917,67 @@ pub fn open(name: &str, access: u32, flags: u32, kind: Option<&str>) -> Result<u
     if kind.is_some_and(|k| k != t.object(id).kind()) {
         return Err(OBJECT_TYPE_MISMATCH);
     }
-    Ok(t.give(holder(), Handle { id, access, flags }))
+    hand(t, holder(), Handle { id, access, flags }, Why::Open)
+}
+
+/// Why a process gets a handle, as OB_OPEN_REASON numbers it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Why {
+    Create,
+    Open,
+    Duplicate,
+    Inherit,
+}
+
+/// A new handle of a process to an object that may be a driver's, who can refuse it. That one
+/// runs without the lock.
+pub fn hand(mut t: Guard<Tables>, pid: u32, h: Handle, why: Why) -> Result<u64> {
+    let made = t.enter(pid, h);
+    let (pid, at) = owner(pid, made);
+    ask(t, pid, at, why)?;
+    Ok(made)
+}
+/// Asks the driver whose object it is about a handle that is in the table already, so that others
+/// count it. What is refused is gone as if it had never been there.
+fn ask(mut t: Guard<Tables>, pid: u32, at: u64, why: Why) -> Result<()> {
+    let h = t.handle(pid, at)?;
+    let Object::Driver(kind) = *t.object(h.id) else { return Ok(()) };
+    let Some(process) = t.processes.get(&pid).and_then(|p| p.id.get()).copied() else { return Ok(()) };
+    let own = t.handles_to(pid, h.id);
+    t.hold(h.id);
+    t.hold(process);
+    let (body, of) = (t.body(h.id), t.body(process));
+    drop(t);
+    let r = crate::km::opens(kind, body, of, h.access, own, why);
+    let mut t = tables();
+    // Somebody who guessed it may have closed it.
+    if t.handle(pid, at).is_ok_and(|now| now.id == h.id) {
+        match r {
+            Ok(access) => t.handle_mut(pid, at)?.access = access,
+            Err(_) => {
+                t.table(pid)[(at / 4) as usize - 1] = None;
+                t.drop_handle(h.id);
+            }
+        }
+    }
+    t.unref(h.id);
+    t.unref(process);
+    r.map(drop)
+}
+/// Gives a new process the inheritable handles of its parent, with the same values, but for those
+/// that a driver refuses.
+pub fn inherit(from: u32, to: u32) {
+    let keep = |h: &Option<Handle>| h.filter(|h| h.flags & INHERIT != 0);
+    let mut t = tables();
+    let new: Vec<_> = t.table(from).iter().map(keep).collect();
+    new.iter().flatten().for_each(|h| t.hold_handle(h.id));
+    let mut driven = |h: &Option<Handle>| h.is_some_and(|h| matches!(t.object(h.id), Object::Driver(_)));
+    let asked: Vec<_> = (1..).zip(&new).filter(|(_, h)| driven(h)).map(|(i, _)| i * 4).collect();
+    t.handles.insert(to, new);
+    drop(t);
+    for at in asked {
+        let _ = ask(tables(), to, at, Why::Inherit);
+    }
 }
 
 /// The status for a name that no device answers to.
@@ -1060,20 +1120,25 @@ pub fn wait_for(mut t: Guard<'static, Tables>, ids: &[ObjId], until: Option<Inst
 
 
 pub fn close(handle: u64) -> Result<()> {
+    close_of(holder(), handle)
+}
+/// Closes a handle of a process, if nothing protects it.
+pub fn close_of(pid: u32, handle: u64) -> Result<()> {
     let mut t = tables();
-    let h = t.handle(holder(), handle)?;
+    let h = t.handle(pid, handle)?;
     if h.flags & PROTECT != 0 {
         return Err(HANDLE_NOT_CLOSABLE);
     }
     if let Object::Driver(kind) = *t.object(h.id) {
-        let body = t.body(h.id);
+        let process = t.processes.get(&owner(pid, handle).0).and_then(|p| p.id.get()).copied();
+        let (body, process) = (t.body(h.id), process.map_or(0, |p| t.body(p)));
         drop(t);
-        if !crate::km::may_close(kind, body, handle) {
+        if !crate::km::may_close(kind, body, process, handle) {
             return Err(HANDLE_NOT_CLOSABLE);
         }
         t = tables();
     }
-    t.take(holder(), handle)
+    t.take(pid, handle)
 }
 
 #[cfg(test)]

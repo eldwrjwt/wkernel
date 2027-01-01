@@ -4,7 +4,7 @@ use super::{Out as _, exports, image, ps::callout, state};
 use crate::{
     kernel::me,
     nt::{Attributes, put},
-    ob::{self, Handle, News, ObjId, Object, tables},
+    ob::{self, Handle, News, ObjId, Object, Why, tables},
     status::*,
     vm,
 };
@@ -40,8 +40,10 @@ pub fn init() {
     }
 }
 
-/// Where the OBJECT_TYPE_INITIALIZER is in a type, and the routine for deletion in there.
+/// Where the OBJECT_TYPE_INITIALIZER is in a type, and the routines in there.
 const INFO: u64 = 0x40;
+const OPEN: u64 = 0x38;
+const OKAY_TO_CLOSE: u64 = 0x68;
 const DELETE: u64 = 0x48;
 const CLOSE: u64 = 0x40;
 
@@ -121,14 +123,23 @@ fn insert(p: u64, access: u32, handle: *mut u64) -> Status {
     let access = granted(kind, access);
     let mut t = tables();
     let flags = t.inserting(id);
-    if !handle.is_null() {
-        let h = t.give(crate::ob::holder(), Handle { id, access, flags });
-        unsafe { handle.put(h) };
-        t.unref(id);
+    if handle.is_null() {
+        return SUCCESS;
     }
-    drop(t);
+    let made = ob::hand(t, ob::holder(), Handle { id, access, flags }, Why::Create);
+    tables().unref(id);
     super::tidy(false);
-    SUCCESS
+    handed(made, handle)
+}
+
+fn handed(made: Result<u64>, out: *mut u64) -> Status {
+    match made {
+        Ok(h) => {
+            unsafe { out.put(h) };
+            SUCCESS
+        }
+        Err(e) => e,
+    }
 }
 
 /// OBJECT_HEADER_NAME_INFO of an object: the directory, and the last part of its name. 0 if it
@@ -198,17 +209,17 @@ exports! { TABLE:
         // References for the caller besides the handle's, and the object they are to.
         for _ in 0..refs { hold(p); }
         if refs != 0 { put(new as u64, p); }
-        insert(p, access, handle)
+        let r = insert(p, access, handle);
+        if r != SUCCESS { for _ in 0..refs { release(p); } }
+        r
     }
     ObOpenObjectByPointer(p: u64, flags: u32, _state: u64, access: u32, ty: u64, _mode: u8, out: *mut u64) -> Status {
         let access = granted(kind(ty).unwrap_or_default(), access);
-        let mut t = tables();
+        let t = tables();
         let Some(id) = t.by_body(p) else { return INVALID_PARAMETER };
-        let h = t.give(crate::ob::holder(), Handle { id, access, flags: flags & (ob::INHERIT | ob::KERNEL) });
-        drop(t);
-        unsafe { out.put(h) };
+        let made = ob::hand(t, ob::holder(), Handle { id, access, flags: flags & (ob::INHERIT | ob::KERNEL) }, Why::Open);
         super::tidy(false);
-        SUCCESS
+        handed(made, out)
     }
     ObCreateObjectType(name: u64, init: u64, _sd: u64, out: *mut u64) -> Status {
         let n = crate::nt::ustr(name);
@@ -300,14 +311,14 @@ exports! { TABLE:
         // DUPLICATE_SAME_ACCESS, DUPLICATE_SAME_ATTRIBUTES, DUPLICATE_CLOSE_SOURCE
         if options & 2 == 0 { new.access = access }
         if options & 4 == 0 { new.flags = flags & (ob::INHERIT | ob::KERNEL) }
-        if to != 0 {
-            let h = t.give(pid(to), new);
-            if !out.is_null() { unsafe { out.put(h) } }
-        }
-        if options & 1 != 0 { let _ = t.take(pid(from), h); }
-        drop(t);
+        let made = if to != 0 { ob::hand(t, pid(to), new, Why::Duplicate).map(Some) } else { drop(t); Ok(None) };
+        // Even if there is no new one.
+        if options & 1 != 0 { let _ = ob::close_of(pid(from), h); }
         super::tidy(false);
-        SUCCESS
+        match made {
+            Ok(h) => { if let Some(h) = h && !out.is_null() { unsafe { out.put(h) } } SUCCESS }
+            Err(e) => e,
+        }
     }
     ObIsKernelHandle(h: u64, _mode: u8) -> u8 { (h as i64 >> 31 == -1 && (h as i64) < -2).into() }
     ObQueryNameInfo(p: u64) -> u64 { label(p) }
@@ -345,7 +356,7 @@ fn routine(kind: &str, at: u64) -> Option<u64> {
 pub fn tell(n: News, behalf: Option<ObjId>) {
     let (kind, body, process) = match n {
         News::Gone(kind, body) => (kind, body, behalf.map_or(0, |p| tables().body(p))),
-        News::Opened(id, p, _) | News::Closed(id, p, _) => {
+        News::Closed(id, p, _) => {
             let mut t = tables();
             (t.object(id).kind(), t.body(id), t.body(p))
         }
@@ -353,13 +364,6 @@ pub fn tell(n: News, behalf: Option<ObjId>) {
     let _for = super::ke::Behalf::of(process);
     let known = numbers(kind);
     match n {
-        News::Opened(_, _, [own, _]) => {
-            // ObOpenHandle, and all the access there is.
-            if let Some(k) = known {
-                let r = callout(k[0], &mut [0, 0, 1, process, body, (own as u64) << 32 | 0x1F_FFFF, 0, 0]);
-                note!("{kind} {body:#x} has a handle more: {r:#x}");
-            }
-        }
         News::Closed(_, _, [own, all]) => match known {
             Some(k) => {
                 let r = callout(k[2], &mut [0, 0, process, body, (all as u64) << 32 | own as u64, 0, 0, 0]);
@@ -386,7 +390,7 @@ pub fn tell(n: News, behalf: Option<ObjId>) {
             super::free_body(body);
         }
     }
-    if let News::Opened(id, p, _) | News::Closed(id, p, _) = n {
+    if let News::Closed(id, p, _) = n {
         let mut t = tables();
         t.unref(id);
         t.unref(p);
@@ -394,10 +398,31 @@ pub fn tell(n: News, behalf: Option<ObjId>) {
     behalf.into_iter().for_each(|p| tables().unref(p));
 }
 
-/// Whether win32k lets go of a handle.
-pub fn may_close(kind: &str, body: u64, h: u64) -> bool {
-    let Some(k) = numbers(kind) else { return true };
-    (callout(k[1], &mut [0, 0, super::ps::own_process(), body, h, 0, 0, 0]) as i32) >= 0
+/// Tells the driver whose object it is that a process has a new handle to it, the `own`th. The
+/// driver may refuse that, or give other access than was asked for.
+pub fn opens(kind: &str, body: u64, process: u64, mut access: u32, own: u32, why: Why) -> Result<u32> {
+    // A new process inherits in the context of its maker.
+    let _for = super::ke::Behalf::of(if why == Why::Inherit { 0 } else { process });
+    let r = if let Some(k) = numbers(kind) {
+        // All the access there is.
+        callout(k[0], &mut [0, 0, why as u64, process, body, (own as u64) << 32 | 0x1F_FFFF, 0, 0])
+    } else if let Some(f) = routine(kind, OPEN) {
+        let a = [why as u64, super::ps::mode().into(), process, body, &raw mut access as u64, own.into()];
+        super::outside(|| unsafe { crate::arch::call(f, a) }) as Status
+    } else {
+        return Ok(access);
+    };
+    note!("{kind} {body:#x} has a handle more, {own} in the process: {r:#x}");
+    if (r as i32) < 0 { Err(r) } else { Ok(access) }
+}
+
+/// Whether the driver whose object it is lets go of a handle.
+pub fn may_close(kind: &str, body: u64, process: u64, h: u64) -> bool {
+    let _for = super::ke::Behalf::of(process);
+    if let Some(k) = numbers(kind) {
+        return (callout(k[1], &mut [0, 0, process, body, h, 0, 0, 0]) as i32) >= 0;
+    }
+    routine(kind, OKAY_TO_CLOSE).is_none_or(|f| super::enter(f, [process, body, h, super::ps::mode().into()]) as u8 != 0)
 }
 
 /// Opens what lies in a window station, or that itself, for which win32k has to be asked.
@@ -424,12 +449,12 @@ fn parse(name: &str, a: &Attributes, ty: u64, access: u32, mode: u8, context: u6
     note!("{rest:?} in the window station: {r:#x} {found:#x}");
     if r as i32 >= 0 && found != 0 {
         let access = granted(kind(ty).unwrap_or_default(), access);
-        let mut t = tables();
+        let t = tables();
         let Some(id) = t.by_body(found) else { return Some(Err(OBJECT_TYPE_MISMATCH)) };
-        let h = t.give(crate::ob::holder(), Handle { id, access, flags: a.handle() });
-        t.unref(id);
+        let h = ob::hand(t, ob::holder(), Handle { id, access, flags: a.handle() }, Why::Open);
+        tables().unref(id);
         // OBJECT_NAME_EXISTS goes on to the caller, who else prepares the desktop once more.
-        return Some(Ok((h, r)));
+        return Some(h.map(|h| (h, r)));
     }
     Some(Err(if r as i32 >= 0 { OBJECT_NAME_NOT_FOUND } else { r }))
 }
