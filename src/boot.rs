@@ -625,9 +625,10 @@ mod tests {
         let fits = move |v: u64| v == time((v >> 32) as u32);
         let at = Box::leak(Box::new([0u64; 8])).as_ptr() as u64 + 0x14;
         let done = &*Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        let seen = &*Box::leak(Box::new(std::sync::atomic::AtomicU32::new(0)));
         unsafe { put_time(at, time(0)) };
         let reader = std::thread::spawn(move || {
-            let (mut n, mut wrong) = (0, [0; 2]);
+            let mut wrong = [0; 2];
             while !done.load(Relaxed) {
                 // At once, and in parts.
                 wrong[0] += i32::from(!fits(unsafe { vm::read(at) }));
@@ -637,14 +638,19 @@ mod tests {
                 std::sync::atomic::fence(Acquire);
                 if high == unsafe { vm::read(at + 8) } {
                     wrong[1] += i32::from(!fits(u64::from(high) << 32 | u64::from(low)));
-                    n += 1;
+                    seen.fetch_add(1, Relaxed);
                 }
             }
-            (n, wrong)
+            wrong
         });
-        (0..2_000_000).for_each(|i| unsafe { put_time(at, time(i)) });
+        // On a busy host the reader may begin late.
+        for i in 0.. {
+            unsafe { put_time(at, time(i)) };
+            if i > 2_000_000 && (seen.load(Relaxed) > 1000 || reader.is_finished()) {
+                break;
+            }
+        }
         done.store(true, Relaxed);
-        let (n, wrong) = reader.join().unwrap();
-        assert!(n > 100 && wrong == [0, 0], "{wrong:?} of {n}");
+        assert_eq!(reader.join().unwrap(), [0, 0]);
     }
 }
