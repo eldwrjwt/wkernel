@@ -72,6 +72,8 @@ pub struct Kernel {
     bell: Bell,
     /// The page of KUSER_SHARED_DATA: descriptor and the kernel's mapping.
     pub shared: OnceLock<(std::os::fd::OwnedFd, u64)>,
+    /// The memory of the screen, or -1 if there is none yet.
+    pub screen: AtomicI32,
 }
 
 static KERNEL: AtomicPtr<Kernel> = AtomicPtr::new(null_mut());
@@ -800,6 +802,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         calls: Mutex::default(),
         bell: Bell::default(),
         shared: OnceLock::new(),
+        screen: AtomicI32::new(-1),
     };
     KERNEL.store(Box::into_raw(Box::new(k)), Release);
     crate::stack::prepare();

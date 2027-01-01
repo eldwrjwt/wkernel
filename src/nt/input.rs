@@ -449,6 +449,16 @@ fn follow(path: &str) -> std::io::Result<()> {
     }
 }
 
+/// Does what one line of a script says, if it is something a person could do.
+pub fn line(text: &str) -> std::result::Result<(), &'static str> {
+    match parse(text, (crate::km::pnp::WIDTH, crate::km::pnp::HEIGHT))? {
+        Some(Step::Do(e)) => push(e),
+        Some(_) => return Err("only for scripts"),
+        None => {}
+    }
+    Ok(())
+}
+
 /// Starts to take events from a file, or from a named pipe for as long as the system runs.
 pub fn start(path: String) {
     host_thread(1 << 20, move || {

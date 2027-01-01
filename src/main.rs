@@ -19,12 +19,13 @@ mod stack;
 mod status;
 mod trap;
 mod vm;
+mod vnc;
 mod win32k;
 
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
-               [--input PATH] [--screen FILE] [--net] [--bare]
+               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
   --trace     log every system call
@@ -54,6 +55,9 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               a signal of the host's; to see what becomes of the others
   --screen FILE
               keep a picture of the screen in this PNG file
+  --vnc PLACE let VNC viewers show the screen and give keyboard and mouse. PLACE is a path with a
+              slash, for a Unix socket that only you can open, or :N or ADDRESS:PORT for a port of
+              the loopback interface, which everybody on this machine can use
   --net       let guests open connections to other machines; without it they only reach each other.
               The host itself and link-local addresses stay out of reach. Datagrams are only
               received from the address last sent to
@@ -71,6 +75,7 @@ pub struct Options {
     pub kill: Option<String>,
     pub net: bool,
     pub input: Option<String>,
+    pub vnc: Option<String>,
     pub program: String,
     pub args: Vec<String>,
 }
@@ -105,7 +110,7 @@ fn lend_terminal() {
 }
 
 fn main() {
-    let mut o = Options { root: "/".into(), bare: false, kill: None, net: false, input: None, program: String::new(), args: vec![] };
+    let mut o = Options { root: "/".into(), bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -147,6 +152,7 @@ fn main() {
             "--kill" => o.kill = it.next(),
             "--net" => o.net = true,
             "--input" => o.input = it.next(),
+            "--vnc" => o.vnc = it.next(),
             "--bare" => o.bare = true,
             _ => {
                 o.program = a;

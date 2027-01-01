@@ -297,6 +297,7 @@ fn screen() -> u64 {
         if at.load(Acquire) == 0 {
             if let Some(fd) = &s.memfd {
                 crate::screen::watch(fd.as_raw_fd());
+                kernel().screen.store(fd.as_raw_fd(), Release);
             }
             let id = t.add(Object::Section(s.into()), None);
             at.store(t.body(id), Release);

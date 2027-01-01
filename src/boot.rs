@@ -558,6 +558,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
     fs::set_root(&o.root.canonicalize().map_err(|_| OBJECT_PATH_NOT_FOUND)?);
     let (bare, args) = (o.bare, o.args.clone());
     let (victim, input) = (o.kill.clone(), o.input.clone());
+    let vnc = o.vnc.clone();
     let program = o.program.clone();
     kernel::run(move || {
         crate::nt::afd::prepare(net);
@@ -596,6 +597,9 @@ pub fn start(o: &Options) -> Result<Infallible> {
         }
         if let Some(path) = input {
             nt::input::start(path);
+        }
+        if let Some(at) = vnc {
+            crate::vnc::start(&at);
         }
         let (p, t) = kernel::spawn(plan)?;
         thread::resume(&t);
