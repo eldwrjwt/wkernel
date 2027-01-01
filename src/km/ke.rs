@@ -229,9 +229,9 @@ exports! { TABLE:
     KeClearEvent(p: u64) { event(p, Some(false)); }
     KeReadStateEvent(p: u64) -> u32 { event(p, None) }
     KePulseEvent(p: u64, _increment: i32, _wait: u8) -> u32 {
-        let old = event(p, Some(true));
-        event(p, Some(false));
-        old
+        let mut t = tables();
+        let id = waitable(&mut t, p);
+        t.pulse(id).unwrap_or(false).into()
     }
     KeInitializeMutex(p: u64, _level: u32) { init(p, 2, 1, Object::Mutant { owner: 0, count: 0, abandoned: false }) }
     KeReleaseMutex(p: u64, _wait: u8) -> i32 {
