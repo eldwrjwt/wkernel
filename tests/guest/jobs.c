@@ -20,6 +20,8 @@ API H CreateIoCompletionPort(H, H, U64, U32);
 API int GetQueuedCompletionStatus(H, U32 *, U64 *, U64 *, U32);
 API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, START *, MADE *);
 API U32 WaitForSingleObject(H, U32);
+API H OpenProcess(U32, int, U32);
+API int QueryFullProcessImageNameW(H, U32, W *, U32 *);
 API int GetExitCodeProcess(H, U32 *);
 API int CloseHandle(H);
 API U32 GetLastError(void);
@@ -105,6 +107,10 @@ void start(void) {
   l.flags = 0x800; IS(SetInformationJobObject(other, 9, &l, sizeof l), 1);
   IS(child(&b, 4 | 0x1000000), 1); IS(IsProcessInJob(b.process, 0, &in), 1); IS(in, 0);
   CloseHandle(other); IS(WaitForSingleObject(a.process, 100), 258);
+  // The system process is no program from a file, which the caller has to learn from an error.
+  static W path[300]; n = 300; H h = OpenProcess(0x1000, 0, 4);
+  IS(h != 0, 1); IS(QueryFullProcessImageNameW(h, 0, path, &n), 0); IS(GetLastError(), 31);
+  n = 300; IS(QueryFullProcessImageNameW(SELF, 0, path, &n), 1); IS(n, 11); IS(path[2], '\\');
   text(bad ? "jobs: FAILED\r\n" : "jobs: all passed\r\n");
   ExitProcess(bad);
 }

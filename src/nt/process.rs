@@ -237,6 +237,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
         24 => b.d(p.session.load(Acquire)),
         // Drives: C: only, a fixed disk.
         23 => b.d(1 << 2).zero(2).b(3).zero(29),
+        // The system process has a name, but no file that it was started from.
+        43 if !p.path.contains('\\') => return Err(UNSUCCESSFUL),
         27 | 43 => {
             let p = if class == 27 {
                 p.path.replacen(r"\??\C:", r"\Device\HarddiskVolume1", 1)
