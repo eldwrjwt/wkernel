@@ -21,6 +21,7 @@ mkdir -p "$dir/out/dxvk"
 for f in d3d11 dxgi; do x86_64-w64-mingw32-strip -o "$dir/out/dxvk/$f.dll" "$dir/build/src/$f/$f.dll"; done
 x86_64-w64-mingw32-g++ -O1 -Wall -static -s "$here/triangle.cpp" -o "$dir/out/triangle.exe" -lgdi32 -luser32
 x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -static -s "$here/guest_test.cpp" -o "$dir/out/guest_test.exe"
+x86_64-w64-mingw32-g++ -std=c++20 -O1 -Wall -Wextra -static -s "$here/window_test.cpp" -o "$dir/out/window_test.exe" -ld3d11 -ldxgi -ldxguid -lgdi32 -luser32
 # The driver. Its core sees Direct3D as DXVK declares it for systems that are not Windows.
 warn="-std=c++20 -O2 -Wall -Wextra"
 api="-isystem $dir/src/include/native/windows -isystem $dir/src/include/native/directx"
