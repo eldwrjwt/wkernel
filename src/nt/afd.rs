@@ -11,11 +11,17 @@
 //! A call first goes straight to the host, with the buffers of the caller. What has to wait is
 //! queued with the socket and carried on by one thread that watches all sockets of the system.
 //!
-//! Lock order: the object tables, a socket, the list of sockets.
+//! The filters of the firewall are asked where a socket takes an address, waits for connections,
+//! makes or gets one, and about each new peer of a socket for datagrams. What was allowed is
+//! asked again once the filters have changed.
+//!
+//! Lock order: the object tables, a socket, the list of sockets or the filters.
 use super::{
     Attributes, Cx,
+    filters::{FROM_APP, FROM_NO_APP, LOOPBACK, Place, RAW, WILDCARD},
     io::{self, Call, Device, Io, Request},
     put,
+    wfp::{End as Name, Owner, Question},
 };
 use crate::{
     kernel::{host_thread, kernel},
@@ -26,7 +32,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, OnceLock, Weak,
@@ -72,6 +78,10 @@ pub struct Net {
     epoll: AtomicI32,
     next: AtomicU64,
     all: Mutex<HashMap<u64, Weak<Socket>>>,
+    /// Ports that an app in a container was the last to speak from, by protocol; version 6 has
+    /// others. And whether there were any.
+    apps: Mutex<HashSet<(bool, u8, u16)>>,
+    has_apps: AtomicBool,
     /// Whether there is a thread that makes sockets in the host's namespace, and its work.
     outside: AtomicBool,
     asks: Mutex<Vec<Arc<Ask>>>,
@@ -83,6 +93,8 @@ impl Default for Net {
             epoll: AtomicI32::new(-1),
             next: AtomicU64::new(1),
             all: Mutex::default(),
+            apps: Mutex::default(),
+            has_apps: AtomicBool::new(false),
             outside: AtomicBool::new(false),
             asks: Mutex::default(),
             bell: Bell::default(),
@@ -118,6 +130,10 @@ fn failure(e: i32) -> Status {
         libc::ENOTCONN | libc::EDESTADDRREQ => INVALID_CONNECTION,
         e => from_errno(e),
     }
+}
+/// The same for a socket for datagrams, where nobody has refused anything.
+fn unreachable(e: i32) -> Status {
+    if e == libc::ECONNREFUSED { PORT_UNREACHABLE } else { failure(e) }
 }
 fn checked(r: i32) -> Result<i32> {
     if r < 0 { Err(failure(errno())) } else { Ok(r) }
@@ -159,6 +175,22 @@ fn near(name: &[u8]) -> bool {
         a @ [_, _, _, _] => a[0] == 127 || a[0] == 0,
         a => a[..15] == [0; 15] && a[15] <= 1,
     }
+}
+/// Whether a host address stands for all of the machine.
+fn unspecified(name: &[u8]) -> bool {
+    address(name).iter().all(|b| *b == 0)
+}
+/// An address of the host as filters are asked about it. Port 0 is one that is not known.
+fn end(name: &[u8]) -> Option<Name> {
+    let (at, n, v6) = match i32::from(family(name)) {
+        libc::AF_INET => (4, 4, false),
+        libc::AF_INET6 => (8, 16, true),
+        _ => return None,
+    };
+    let mut a = [0; 16];
+    a[..n].copy_from_slice(name.get(at..at + n)?);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    Some(Name { address: a, v6, port: (port != 0).then_some(port) })
 }
 /// Whether guests may not speak to a host address outside: this machine, groups, and what only
 /// the machine itself is to reach, such as the metadata service of its cloud.
@@ -365,6 +397,12 @@ struct State {
     context: Vec<u8>,
     information: HashMap<u32, u64>,
     options: Vec<(i32, i32, Vec<u8>)>,
+    /// With whom it is connected, and who of the two asked for it.
+    flow: Option<(Place, Vec<u8>)>,
+    /// Others that it may exchange datagrams with.
+    allowed: Vec<Vec<u8>>,
+    /// The state of the filters for which those were allowed.
+    seen: u64,
 }
 
 /// A file of the device.
@@ -373,6 +411,7 @@ pub struct Socket {
     fd: Option<OwnedFd>,
     id: u64,
     kind: [i32; 3],
+    owner: Owner,
     pub io: Io,
     /// It is to get a connection, and cannot listen or connect. So of two sockets, the one that
     /// listens is always locked first.
@@ -479,6 +518,7 @@ impl Socket {
             fd,
             id,
             kind: kind.unwrap_or_default(),
+            owner: Owner::caller(),
             io: Io::new(options),
             promised: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -503,6 +543,9 @@ impl Socket {
                 context: vec![],
                 information: HashMap::new(),
                 options: vec![],
+                flow: None,
+                allowed: vec![],
+                seen: 0,
             }),
         });
         if socket.fd.is_some() {
@@ -521,6 +564,133 @@ impl Socket {
     }
     fn stream(&self) -> bool {
         self.kind[1] == libc::SOCK_STREAM
+    }
+
+    /// Asks the filters.
+    fn may(&self, place: Place, near: Option<Name>, far: Option<Name>, flags: u64) -> bool {
+        let protocol = match self.kind {
+            [_, libc::SOCK_STREAM, 0] => libc::IPPROTO_TCP,
+            [_, libc::SOCK_DGRAM, 0] => libc::IPPROTO_UDP,
+            [_, _, p] => p,
+        } as u8;
+        let flags = flags | if self.kind[1] == libc::SOCK_RAW { RAW } else { 0 };
+        kernel().filters.allow(&Question { place, owner: &self.owner, protocol, near, far, flags })
+    }
+    /// Whether it may take an address of the host, or have any free port if that is 0.
+    fn may_bind(&self, name: &[u8]) -> Result<()> {
+        if !kernel().filters.any(Place::Bind) {
+            return Ok(());
+        }
+        let flags = if unspecified(name) { WILDCARD } else if near(name) { LOOPBACK } else { 0 };
+        if self.may(Place::Bind, end(name), None, flags) { Ok(()) } else { Err(ACCESS_DENIED) }
+    }
+    /// Its own address on the host. If it has none and has to say from which port it speaks, it
+    /// gets one now.
+    fn own(&self, needed: bool) -> Result<Vec<u8>> {
+        let name = to_host(&self.name(false)?)?;
+        if !needed || name[2..4] != [0, 0] || self.kind[1] == libc::SOCK_RAW {
+            return Ok(name);
+        }
+        self.may_bind(&name)?;
+        checked(unsafe { libc::bind(self.fd(), name.as_ptr().cast(), name.len() as u32) })?;
+        to_host(&self.name(false)?)
+    }
+    /// Whether it may begin to exchange data with `peer`: on its own account, or because the
+    /// other has begun. `own` is its address if that is known already.
+    fn meet(&self, s: &mut State, place: Place, peer: &[u8], own: Option<Vec<u8>>) -> Result<()> {
+        let (net, filters) = (&kernel().net, &kernel().filters);
+        let changes = filters.changes();
+        if s.seen != changes {
+            s.allowed.clear();
+            s.seen = changes;
+        }
+        if s.allowed.iter().any(|p| p == peer) {
+            return Ok(());
+        }
+        let within = !s.outside && near(peer);
+        let filtered = filters.any(place);
+        let apps = within && (net.has_apps.load(Acquire) || self.owner.is_app());
+        if !filtered && !apps && (within || place == Place::Connect) {
+            return Ok(());
+        }
+        let own = match own {
+            Some(own) => own,
+            None => self.own(within)?,
+        };
+        let (mut me, other) = (end(&own), end(peer));
+        // It has no address yet: within the machine that will be the one of the other.
+        if within && unspecified(&own) {
+            me = other.zip(me).map(|(o, m)| Name { port: m.port, ..o });
+        }
+        let port = |e: Option<Name>| e.and_then(|e| Some((e.v6, self.kind[1] as u8, e.port?)));
+        let mut flags = if within { LOOPBACK } else { 0 };
+        if within && place == Place::Accept {
+            let from_app = port(other).is_some_and(|p| net.apps.lock().contains(&p));
+            flags |= if from_app { FROM_APP } else { FROM_NO_APP };
+        }
+        if !self.may(place, me, other, flags) {
+            return Err(ACCESS_DENIED);
+        }
+        if let (true, Place::Connect, Some(p)) = (apps, place, port(me)) {
+            let mut all = net.apps.lock();
+            if self.owner.is_app() {
+                all.insert(p);
+                net.has_apps.store(true, Release);
+            } else {
+                all.remove(&p);
+            }
+        }
+        if !self.stream() {
+            if s.allowed.len() == 64 {
+                s.allowed.remove(0);
+            }
+            s.allowed.push(peer.to_vec());
+        }
+        Ok(())
+    }
+    /// Whether what it is connected with is still allowed. If not, a connection ends.
+    fn still(&self, s: &mut State) -> Result<()> {
+        if s.seen == kernel().filters.changes() {
+            return Ok(());
+        }
+        let Some((place, peer)) = s.flow.clone() else { return Ok(()) };
+        self.meet(s, place, &peer, None).map_err(|e| {
+            if !self.stream() {
+                // It is asked again with the next datagram.
+                s.seen = u64::MAX;
+                return e;
+            }
+            unsafe { libc::shutdown(self.fd(), libc::SHUT_RDWR) };
+            s.flow = None;
+            s.phase = Phase::Idle;
+            CONNECTION_RESET
+        })
+    }
+    /// Takes datagrams away that are from somebody who may not send any, up to one that is to be
+    /// received.
+    fn sift(&self, s: &mut State) -> Result<()> {
+        if self.stream() || s.outside || !kernel().filters.any(Place::Accept) {
+            return Ok(());
+        }
+        loop {
+            let (mut from, mut n) = (vec![0u8; 128], 128);
+            let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+            let (none, name) = (std::ptr::null_mut(), from.as_mut_ptr().cast());
+            if unsafe { libc::recvfrom(self.fd(), none, 0, flags, name, &mut n) } < 0 {
+                return Err(unreachable(errno()));
+            }
+            from.truncate(n as usize);
+            let known = s.flow.as_ref().is_some_and(|f| same(&f.1, &from));
+            if known || from.len() >= 8 && self.meet(s, Place::Accept, &from, None).is_ok() {
+                return Ok(());
+            }
+            unsafe { libc::recv(self.fd(), none, 0, libc::MSG_DONTWAIT) };
+        }
+    }
+    /// Whether it must not learn that what it sent to another machine did not arrive.
+    fn deaf(&self, s: &State) -> bool {
+        let far = s.peers.last().filter(|_| s.outside && !self.stream());
+        far.is_some_and(|p| kernel().filters.any(Place::Error) && !self.may(Place::Error, None, end(p), 0))
     }
 
     /// Has the thread look at it whenever something changes.
@@ -582,6 +752,7 @@ impl Socket {
         if s.phase == Phase::Listening || s.phase == Phase::Connecting || self.promised.load(Acquire) {
             return Err(INVALID_PARAMETER);
         }
+        self.meet(s, Place::Connect, to, None).inspect_err(|e| s.failed = *e)?;
         self.leave(s, to)?;
         if s.outside {
             s.peers.retain(|p| !same(p, to));
@@ -590,6 +761,7 @@ impl Socket {
             }
             s.peers.push(to.to_vec());
         }
+        s.flow = Some((Place::Connect, to.to_vec()));
         s.failed = SUCCESS;
         s.told &= !(CONNECT | CONNECT_FAIL | SEND);
         match checked(unsafe { libc::connect(self.fd(), to.as_ptr().cast(), to.len() as u32) }) {
@@ -715,9 +887,11 @@ impl Socket {
         if self.stream() && s.phase != Phase::Connected {
             return Err(INVALID_CONNECTION);
         }
+        self.still(s)?;
         let away = r.filter(|r| !r.mine());
         let total: usize = to.iter().map(|b| b.1).sum();
         loop {
+            self.sift(s)?;
             let mut piece = vec![];
             let mut parts = vectors(&rest(to, *done));
             let watched = || to.iter().any(|b| b.1 != 0 && crate::kernel::me().is_watched(b.0));
@@ -739,10 +913,11 @@ impl Socket {
             m.msg_iovlen = parts.len();
             let n = unsafe { libc::recvmsg(self.fd(), &mut m, flags | libc::MSG_DONTWAIT) };
             if n < 0 {
-                return Err(match errno() {
-                    libc::ECONNREFUSED if !self.stream() => PORT_UNREACHABLE,
-                    e => failure(e),
-                });
+                let e = errno();
+                if e == libc::ECONNREFUSED && self.deaf(s) {
+                    continue;
+                }
+                return Err(if self.stream() { failure(e) } else { unreachable(e) });
             }
             if total == 0 && self.stream() {
                 return Ok((SUCCESS, 0, vec![]));
@@ -796,24 +971,38 @@ impl Socket {
         if let Some(i) = s.callers.iter().position(|c| !c.told) {
             return Ok(&mut s.callers[i]);
         }
-        let (mut name, mut n) = (vec![0u8; 128], 128);
-        let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
-        let fd = checked(unsafe { libc::accept4(self.fd(), name.as_mut_ptr().cast(), &mut n, flags) })?;
-        name.truncate(n as usize);
+        let (fd, name) = loop {
+            let (mut name, mut n) = (vec![0u8; 128], 128);
+            let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+            let fd = checked(unsafe { libc::accept4(self.fd(), name.as_mut_ptr().cast(), &mut n, flags) })?;
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            name.truncate(n as usize);
+            let (mut own, mut n) = (vec![0u8; 128], 128);
+            checked(unsafe { libc::getsockname(fd.as_raw_fd(), own.as_mut_ptr().cast(), &mut n) })?;
+            own.truncate(n as usize);
+            if self.meet(s, Place::Accept, &name, Some(own)).is_ok() {
+                break (fd, name);
+            }
+            // Ends it at once, as if nobody had been there.
+            let now = [1i32, 0];
+            unsafe { libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, now.as_ptr().cast(), 8) };
+        };
         let number = s.number;
         s.number = s.number.wrapping_add(1);
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         s.callers.push_back(Caller { number, fd, name: to_guest(name), told: false });
         s.callers.back_mut().ok_or(INVALID_PARAMETER)
     }
 
     /// Becomes the end of a connection that has come in.
-    fn adopt(&self, fd: &OwnedFd) -> Result<()> {
+    fn adopt(&self, c: &Caller) -> Result<()> {
         let mut s = self.state.lock();
         if s.phase != Phase::Idle || s.closed || self.fd.is_none() {
             return Err(INVALID_PARAMETER);
         }
-        self.replace(fd)?;
+        self.replace(&c.fd)?;
+        // The filters are asked again, now about its own program.
+        s.flow = Some((Place::Accept, to_host(&c.name)?));
+        s.seen = u64::MAX;
         s.phase = Phase::Connected;
         s.since = Some(Instant::now());
         Ok(())
@@ -823,7 +1012,7 @@ impl Socket {
     fn pass(&self, s: &mut State, p: &Pass, r: &Arc<Request>) -> Result<Option<(Status, u64)>> {
         let number = self.caller(s)?.number;
         let i = s.callers.iter().position(|c| c.number == number).ok_or(INVALID_PARAMETER)?;
-        p.to.adopt(&s.callers[i].fd)?;
+        p.to.adopt(&s.callers[i])?;
         let other = s.callers.remove(i).ok_or(INVALID_PARAMETER)?.name;
         let names = [field(&p.to.name(false)?, p.names[0]), field(&other, p.names[1])].concat();
         let at = p.at + p.first as u64;
@@ -851,12 +1040,15 @@ impl Socket {
         if self.stream() && s.phase != Phase::Connected {
             return Err(INVALID_CONNECTION);
         }
+        self.still(s)?;
         if !g.to.is_empty() && (s.outside || !near(&g.to)) && kernel().net.outside.load(Acquire) {
             // The peer is fixed, so that nobody else can answer.
             let to = std::mem::take(&mut g.to);
             if s.phase != Phase::Connected || !s.peers.last().is_some_and(|p| same(p, &to)) {
                 self.connect(s, &to)?;
             }
+        } else if !g.to.is_empty() {
+            self.meet(s, Place::Connect, &g.to, None)?;
         }
         let total: usize = g.from.iter().map(|b| b.1).sum();
         loop {
@@ -875,7 +1067,10 @@ impl Socket {
             m.msg_iov = parts.as_mut_ptr();
             m.msg_iovlen = parts.len();
             let flags = g.flags | libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
-            g.done += checked(unsafe { libc::sendmsg(self.fd(), &m, flags) } as i32)? as usize;
+            g.done += match checked(unsafe { libc::sendmsg(self.fd(), &m, flags) } as i32) {
+                Err(CONNECTION_REFUSED) if self.deaf(s) => continue,
+                n => n? as usize,
+            };
             if g.done >= total || !self.stream() {
                 return Ok((SUCCESS, g.done as u64, vec![]));
             }
@@ -1503,6 +1698,7 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
             if state.outside {
                 return Err(INVALID_PARAMETER);
             }
+            s.may_bind(&name)?;
             checked(unsafe { libc::bind(s.fd(), name.as_ptr().cast(), name.len() as u32) })?;
             note!("bound to {:?}", s.name(false));
             answer(out, &s.name(false)?)
@@ -1512,6 +1708,13 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
             let mut state = s.state.lock();
             if state.outside || !s.stream() || s.promised.load(Acquire) || matches!(state.phase, Phase::Connected | Phase::Connecting) {
                 return Err(INVALID_PARAMETER);
+            }
+            if kernel().filters.any(Place::Listen) {
+                let own = s.own(true)?;
+                let flags = if unspecified(&own) { WILDCARD } else if near(&own) { LOOPBACK } else { 0 };
+                if !s.may(Place::Listen, end(&own), None, flags) {
+                    return Err(ACCESS_DENIED);
+                }
             }
             let backlog: i32 = unsafe { read(input.0 + 4) };
             checked(unsafe { libc::listen(s.fd(), backlog.clamp(1, 4096)) })?;
@@ -1533,7 +1736,7 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
             };
             if code == 0x12010 {
                 need(0x10)?;
-                socket(unsafe { read(input.0 + 8) })?.adopt(&caller.fd)?;
+                socket(unsafe { read(input.0 + 8) })?.adopt(&caller)?;
             }
             done
         }

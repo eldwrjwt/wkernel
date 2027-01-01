@@ -35,6 +35,8 @@ pub enum Object {
     /// A search for devices.
     Query(Arc<crate::nt::devquery::Query>),
     Software(Arc<crate::nt::swdevice::Maker>),
+    /// A file of the filtering platform.
+    Filters(Arc<crate::nt::wfp::Handle>),
     Section(Arc<Section>),
     Event { manual: bool, signaled: bool },
     Mutant { owner: u32, count: u32, abandoned: bool },
@@ -83,7 +85,8 @@ impl Object {
             | Object::Socket(_)
             | Object::Input(_)
             | Object::Query(_)
-            | Object::Software(_) => "File",
+            | Object::Software(_)
+            | Object::Filters(_) => "File",
             Object::Section(_) => "Section",
             Object::Event { .. } => "Event",
             Object::Mutant { .. } => "Mutant",
@@ -115,6 +118,7 @@ impl Object {
             Object::Input(e) => Some(&e.io),
             Object::Query(q) => Some(&q.io),
             Object::Software(m) => Some(&m.io),
+            Object::Filters(h) => Some(&h.io),
             _ => None,
         }
     }
@@ -392,6 +396,7 @@ impl Tables {
             Object::Input(e) => e.kind.device().into(),
             Object::Query(_) => crate::nt::devquery::PATH.into(),
             Object::Software(_) => crate::nt::swdevice::PATH.into(),
+            Object::Filters(h) => h.path().into(),
             Object::Directory { path } => path.clone(),
             _ => String::new(),
         }
@@ -518,6 +523,7 @@ impl Tables {
                 }
                 Object::Query(q) => crate::nt::devquery::closed(self, &q),
                 Object::Software(m) => crate::nt::swdevice::closed(&m),
+                Object::Filters(h) => crate::nt::wfp::closed(&h),
                 Object::File(f) => crate::nt::file::closed(self, &f),
                 Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => crate::nt::keywatch::closed(self, id),
                 Object::Transaction(t) => crate::nt::keywatch::abandoned(&t),
@@ -682,7 +688,8 @@ impl Tables {
             | Object::Socket(_)
             | Object::Input(_)
             | Object::Query(_)
-            | Object::Software(_) => {
+            | Object::Software(_)
+            | Object::Filters(_) => {
                 self.slot(id).object.io().is_some_and(|io| io.signaled.load(Acquire))
             }
             Object::Console(e) => e.signaled(),

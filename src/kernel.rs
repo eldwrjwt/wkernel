@@ -72,6 +72,7 @@ pub struct Kernel {
     /// Processes that are connected to a console.
     pub consoles: Mutex<HashMap<u32, Arc<crate::nt::condrv::Client>>>,
     pub net: crate::nt::afd::Net,
+    pub filters: crate::nt::wfp::Filters,
     pub input: crate::nt::input::Input,
     pub km: crate::km::State,
     pub atoms: crate::nt::atom::Table,
@@ -843,6 +844,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         watchers: Default::default(),
         consoles: Mutex::default(),
         net: Default::default(),
+        filters: Default::default(),
         input: Default::default(),
         km: Default::default(),
         atoms: Default::default(),

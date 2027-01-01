@@ -86,6 +86,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             Object::Input(_) => io::at_once(cx, input::control),
             Object::Query(q) => devquery::control(cx, &q),
             Object::Software(m) => super::swdevice::control(cx, &m),
+            Object::Filters(h) => super::wfp::control(cx, &h),
             _ => io::at_once(cx, control),
         }
     }),
@@ -304,6 +305,9 @@ fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Resul
         return Ok(s);
     }
     if let Some(s) = super::swdevice::open(cx, &path, options)? {
+        return Ok(s);
+    }
+    if let Some(s) = super::wfp::open(cx, &path, options)? {
         return Ok(s);
     }
     // Stands in for the directories of the mailslot file system.

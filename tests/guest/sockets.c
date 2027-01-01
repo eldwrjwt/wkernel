@@ -189,6 +189,111 @@ static void datagrams(void) {
   closesocket(x); closesocket(y);
 }
 
+// As the filtering engine, with a token for its service, gives the kernel filters.
+typedef struct { void *sid; U64 attributes; } WHO;
+typedef struct { W len, max; const W *s; } NAME;
+typedef struct { U32 len; H root; NAME *name; U32 flags; void *sd, *qos; } ATTRIBUTES;
+API long NtCreateToken(H *, U32, void *, int, U64 *, U64 *, WHO *, void *, void *, void *, void *, void *, void *);
+API long NtSetInformationThread(H, int, void *, U32);
+API long NtCreateFile(H *, U32, ATTRIBUTES *, U64 *, void *, U32, U32, U32, U32, void *, U32);
+API long NtDeviceIoControlFile(H, H, void *, void *, U64 *, U32, void *, U32, void *, U32);
+API long NtClose(H);
+static unsigned char request[256]; static U32 used;
+static void align(U32 to) { while (used % to) request[used++] = 0; }
+static void d(U32 v) { align(4); *(U32 *)(request + used) = v; used += 4; }
+static void w(W v) { align(2); *(W *)(request + used) = v; used += 2; }
+static void q(U64 v) { align(8); *(U64 *)(request + used) = v; used += 8; }
+static long engine(H h, U32 code) {
+  U64 io[2]; static unsigned char out[0x63];
+  *(U32 *)(request + 8) = used - 16;
+  long r = NtDeviceIoControlFile(h, 0, 0, 0, io, code, used ? request : 0, used, out, code == 0x128030 ? sizeof out : 0);
+  used = 0; return r;
+}
+static void begin(U32 adds, U32 removes) {
+  used = 16; *(U64 *)request = 0xCCCCCCCC00081001; *(U64 *)(request + 8) = 0;
+  d(1); d(-1); d(adds); w(0); d(adds); d(adds); d(removes); d(removes);
+}
+// One that blocks whatever has a 16-bit value in a field at a layer, in force at once or not.
+static long block(H h, U32 layer, W field, W value, int now) {
+  begin(1, 0);
+  d(1); for (int i = 0; i < 4; i++) d(0); d(layer); d(0); d(1); d(1);
+  q(7); d(4); d(4); d(1); w(1); w(0); d(1); d(1); d(0x1001); d(0); q(0); d(0); q(5);
+  d(1); w(field); w(0); d(0); d(2); d(2); w(value); align(8);
+  long r = engine(h, 0x128018);
+  return r || !now ? r : engine(h, 0x128030);
+}
+static long unblock(H h, U32 layer) {
+  begin(0, 1); d(1); align(8); d(layer); d(0); q(7);
+  long r = engine(h, 0x128018);
+  return r ? r : engine(h, 0x128030);
+}
+static long state(H h, U32 v) { U64 io[2]; return NtDeviceIoControlFile(h, 0, 0, 0, io, 0x128040, &v, 4, 0, 0); }
+static long open_engine(H *h) {
+  static const W path[] = L"\\Device\\WFP"; NAME n = {sizeof path - 2, sizeof path, path};
+  ATTRIBUTES a = {sizeof a, 0, &n, 0x40, 0, 0}; U64 io[2];
+  return NtCreateFile(h, 0xC0100000, &a, io, 0, 0, 3, 1, 0x20, 0, 0);
+}
+static void filters(void) {
+  static U32 system[] = {0x101, 0x05000000, 18}, service[] = {0x601, 0x05000000, 80, 1383147646, 27650227, 2710666058, 1662982300, 1023958487};
+  static struct { U64 n; WHO who; } groups = {1, {service, 7}}; static U32 none[4];
+  WHO me = {system, 0}; void *owner = system, *acl = 0; U64 logon = 999, never = ~0ull >> 1; static char source[16] = "test";
+  struct { U32 len, level; char tracking, effective; } qos = {12, 2, 0, 0}; ATTRIBUTES a = {sizeof a, 0, 0, 0, 0, &qos};
+  H token, h = 0, off = 0; U32 yes = 1; char b[8]; IN4 f; int n = sizeof f;
+  IS(open_engine(&h), (int)0xC0000022);
+  IS(NtCreateToken(&token, 0xF01FF, &a, 2, &logon, &never, &me, &groups, none, &owner, &owner, &acl, source), 0);
+  IS(NtSetInformationThread((H)-2, 5, &token, 8), 0);
+  IS(open_engine(&h), 0);
+  IS(NtSetInformationThread((H)-2, 5, &off, 8), 0);
+  IS(state(h, 3), 0);
+
+  // To a port; only once it is in force, and no longer.
+  S l, c, s; IN4 to = server(&l, 0); pair(&c, &s);
+  IN4 peer; IS(getpeername(c, &peer, &n), 0);
+  IS(block(h, 48, 7, swap(to.port), 0), 0);
+  S x = tcp(); IS(connect(x, &to, sizeof to), 0); closesocket(x);
+  IS(engine(h, 0x128030), 0);
+  x = tcp(); FAILS(connect(x, &to, sizeof to), 10013); closesocket(x);
+  IS(send(c, "there", 5, 0), 5); IS(recv(s, b, 8, 0), 5);
+  IS(unblock(h, 48), 0);
+  x = tcp(); IS(connect(x, &to, sizeof to), 0); closesocket(x);
+  // What there is already ends.
+  IS(block(h, 48, 7, swap(peer.port), 1), 0);
+  FAILS(send(c, "x", 1, 0), 10054); IS(recv(s, b, 8, 0), 0);
+  IS(unblock(h, 48), 0); closesocket(c); closesocket(s);
+  // From anybody: nobody gets to know of the connection.
+  closesocket(l); to = server(&l, 0);
+  IS(block(h, 44, 4, swap(to.port), 1), 0);
+  IS(ioctlsocket(l, 0x8004667E, &yes), 0);
+  x = tcp(); IS(connect(x, &to, sizeof to), 0);
+  FAILS(accept(l, 0, 0), 10035); FAILS(recv(x, b, 8, 0), 10054); closesocket(x);
+  IS(unblock(h, 44), 0);
+  x = tcp(); IS(connect(x, &to, sizeof to), 0); s = accept(l, 0, 0); IS(s != NONE, 1);
+  closesocket(x); closesocket(s); closesocket(l);
+
+  // Datagrams, out and in.
+  S in = WSASocketW(2, 2, 17, 0, 0, 1), out = WSASocketW(2, 2, 17, 0, 0, 1); to = at(127, 0);
+  IS(bind(in, &to, sizeof to), 0); n = sizeof to; IS(getsockname(in, &to, &n), 0); IS(ioctlsocket(in, 0x8004667E, &yes), 0);
+  IS(block(h, 48, 7, swap(to.port), 1), 0);
+  FAILS(sendto(out, "no", 2, 0, &to, sizeof to), 10013);
+  IS(unblock(h, 48), 0); IS(block(h, 44, 4, swap(to.port), 1), 0);
+  IS(sendto(out, "no", 2, 0, &to, sizeof to), 2);
+  b[0] = 0; n = sizeof f; FAILS(recvfrom(in, b, 8, 0, &f, &n), 10035); IS(b[0], 0);
+  IS(unblock(h, 44), 0);
+  IS(sendto(out, "yes", 3, 0, &to, sizeof to), 3); n = sizeof f; IS(recvfrom(in, b, 8, 0, &f, &n), 3); IS(b[0], 'y');
+  closesocket(in); closesocket(out);
+
+  // To take an address, and to wait.
+  IS(block(h, 36, 4, 4711, 1), 0);
+  to = at(127, 4711); x = tcp(); FAILS(bind(x, &to, sizeof to), 10013);
+  IS(unblock(h, 36), 0); IS(bind(x, &to, sizeof to), 0);
+  IS(block(h, 40, 4, 4711, 1), 0); FAILS(listen(x, 5), 10013);
+  // What cannot be done is refused: a layer at which nobody asks, and a request cut short.
+  IS(block(h, 0, 4, 1, 1), (int)0xC00000BB);
+  begin(1, 0); IS(engine(h, 0x128018), (int)0xC000000D);
+  // All of it goes with the engine.
+  IS(NtClose(h), 0); IS(listen(x, 5), 0); closesocket(x);
+}
+
 static void version6(void) {
   S l = WSASocketW(23, 1, 6, 0, 0, 1), c = WSASocketW(23, 1, 6, 0, 0, 1), s; IN6 a = {23}, b; int n = sizeof a; U32 v = 0;
   a.ip[15] = 1;
@@ -263,7 +368,7 @@ void start(void) {
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
   if (*w == 't') { RUN(outside); } else {
-  RUN(streams); RUN(errors); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(speed); }
+  RUN(streams); RUN(errors); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(filters); RUN(speed); }
   if (bad) number(bad), text(" FAILED\n"); else text("all passed\n");
   ExitProcess(bad);
 }
