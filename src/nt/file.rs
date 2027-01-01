@@ -5,7 +5,7 @@ use super::{
     input,
     io::{self, Call},
     memory::Landing,
-    pipe, put, redirector, reparse, reply, ustr, watch,
+    pipe, put, put_status, redirector, reparse, reply, ustr, watch,
 };
 use crate::{
     fs,
@@ -106,7 +106,7 @@ pub const TABLE: &[(&str, Handler)] = &[
 
 /// Fills an IO_STATUS_BLOCK for success.
 fn done(iosb: u64, info: u64) -> Result<Status> {
-    put(iosb, [0, info]);
+    put_status(iosb, SUCCESS, info);
     Ok(SUCCESS)
 }
 

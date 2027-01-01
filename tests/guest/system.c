@@ -21,6 +21,10 @@ API long NtCreateEvent(H *, U32, void *, U32, U32);
 API long NtSetEvent(H, U32 *);
 API long NtWaitForMultipleObjects(U32, H *, U32, B, I64 *);
 API long NtTerminateProcess(H, long);
+API long NtAllocateVirtualMemory(H, void **, U64, U64 *, U32, U32);
+API long NtFreeVirtualMemory(H, void **, U64 *, U32);
+API long NtFlushInstructionCache(H, void *, U64);
+API long NtFlushProcessWriteBuffers(void);
 API I64 RtlGetSystemTimePrecise(void);
 API long RtlAdjustPrivilege(U32, B, B, B *);
 API long RtlSystemTimeToLocalTime(I64 *, I64 *);
@@ -156,6 +160,31 @@ static void shared(void) {
   say("shared: flags %llx, bias %lld min, zone %llu\n", SHARED(U32, 0x2F0), (I64)SHARED(U64, 0x20) / MINUTE, SHARED(U32, 0x240));
 }
 
+// Code that is written again and again at one place, as compilers in programs do.
+static void code(void) {
+  void *p = 0;
+  U64 size = 4096;
+  int old = 0;
+  is("memory for code", NtAllocateVirtualMemory((H)-1, &p, 0, &size, 0x3000, 0x40), 0);
+  for (U32 i = 0; i < 1000; i++) {
+#ifdef __x86_64__
+    *(volatile B *)p = 0xB8, *(volatile U32 *)((B *)p + 1) = i, *((volatile B *)p + 5) = 0xC3;
+#else
+    ((volatile U32 *)p)[0] = 0x52800000 | i << 5, ((volatile U32 *)p)[1] = 0xD65F03C0;
+#endif
+    // At last without saying where.
+    old += NtFlushInstructionCache((H)-1, i < 990 ? p : 0, i < 990 ? 8 : 0) != 0 || ((U32 (*)(void))p)() != i;
+  }
+  is("code that was replaced", old, 0);
+  is("no code without a process", (U32)NtFlushInstructionCache((H)0x7770, p, 8) >> 30, 3);
+  is("a barrier for all threads", NtFlushProcessWriteBuffers(), 0);
+  void *was = p;
+  size = 0;
+  NtFreeVirtualMemory((H)-1, &p, &size, 0x8000);
+  // It goes on, whatever is answered.
+  NtFlushInstructionCache((H)-1, was, 4096);
+}
+
 static void waits(void) {
   H two[2];
   I64 soon = -100000;
@@ -205,6 +234,7 @@ static void resolution(void) {
 void start(PEB *p) {
   peb = p;
   shared();
+  code();
   zone();
   clocks();
   classes();

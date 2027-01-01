@@ -8,8 +8,8 @@ use std::arch::global_asm;
 global_asm!(
     r#"
     .text
-    .globl wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_touch, wk_copy, wk_fill
-    .hidden wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_touch, wk_copy, wk_fill
+    .globl wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_touch, wk_copy, wk_fill, wk_flush
+    .hidden wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_touch, wk_copy, wk_fill, wk_flush
     .globl wk_access, wk_access_end, wk_refused
     .hidden wk_access, wk_access_end, wk_refused
     .balign 64
@@ -76,6 +76,23 @@ wk_fill:                                // To, length.
     subs x1, x1, #1
     b.ne 3b
 4:  ret
+wk_flush:                               // From, to, sizes of the lines for data and for code.
+    sub x4, x2, #1
+    bic x4, x0, x4
+1:  dc cvau, x4
+    add x4, x4, x2
+    cmp x4, x1
+    b.lo 1b
+    dsb ish
+    sub x4, x3, #1
+    bic x4, x0, x4
+2:  ic ivau, x4
+    add x4, x4, x3
+    cmp x4, x1
+    b.lo 2b
+    dsb ish
+    isb
+    ret
     .cfi_endproc
 wk_access_end:
 

@@ -205,7 +205,7 @@ impl Vm {
     /// Has writes to a new region watched.
     pub fn watch(&mut self, base: u64) {
         if let Some(r) = self.regions.get_mut(&base) {
-            r.written = Some(vec![false; r.pages.len()]);
+            r.written = Some(vec![!can_force(); r.pages.len()]);
         }
     }
 
@@ -419,6 +419,16 @@ impl Vm {
         r.written.iter_mut().for_each(|w| w[pages.start] = true);
         writable(r.pages[pages.start])
     }
+    /// What may be executed: addresses and lengths.
+    pub fn code(&self) -> Vec<(u64, u64)> {
+        let runs = |(base, r): (&u64, &Region)| {
+            let (base, all) = (*base, (0..r.pages.len()).collect::<Vec<_>>());
+            // The bits of PAGE_EXECUTE and the others that allow it; a guarded page is not there yet.
+            let code = all.chunk_by(|a, b| r.pages[*a] == r.pages[*b]).filter(|c| r.pages[c[0]] & 0xE0 != 0 && r.pages[c[0]] & PAGE_GUARD == 0);
+            code.map(|c| (base + c[0] as u64 * PAGE, c.len() as u64 * PAGE)).collect::<Vec<_>>()
+        };
+        self.regions.iter().flat_map(runs).collect()
+    }
     /// Whether writes to an address are watched.
     pub fn is_watched(&self, addr: u64) -> bool {
         self.find(addr).is_some_and(|(_, r)| r.written.is_some())
@@ -430,7 +440,7 @@ impl Vm {
         let base = (addr & !(PAGE - 1)) - pages.start as u64 * PAGE;
         let w = r.written.as_mut().ok_or(INVALID_PARAMETER)?;
         let found: Vec<_> = pages.filter(|i| w[*i]).take(most).collect();
-        if reset {
+        if reset && can_force() {
             // What is written until the host refuses it is part of what is reported.
             found.iter().for_each(|i| w[*i] = false);
             for run in runs(found.iter().copied().filter(|i| writable(r.pages[*i]))) {
@@ -453,6 +463,25 @@ impl Vm {
         r.pages[pages.start] = p & !PAGE_GUARD;
         host_protect(page, PAGE, p & !PAGE_GUARD).is_ok()
     }
+}
+
+/// Whether the kernel can write to memory that the host protects, as debuggers do: for others, what
+/// is watched could only be written by the process itself. Some hosts refuse that. All pages that
+/// are watched always count as written there, which costs who asks time and loses nothing.
+fn can_force() -> bool {
+    use std::os::unix::fs::FileExt;
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| unsafe {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let m = libc::mmap(std::ptr::null_mut(), PAGE as usize, libc::PROT_READ, flags, -1, 0);
+        let mem = std::fs::File::options().write(true).open("/proc/self/mem");
+        let can = m != libc::MAP_FAILED && mem.is_ok_and(|f| f.write_all_at(&[1], m as u64).is_ok());
+        libc::munmap(m, PAGE as usize);
+        if !can {
+            gap!("this host lets nobody write to protected memory: all of a program's watched pages count as written");
+        }
+        can
+    })
 }
 
 unsafe extern "C-unwind" {

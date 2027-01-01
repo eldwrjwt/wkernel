@@ -19,7 +19,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*, fence},
     },
     time::Instant,
 };
@@ -281,6 +281,8 @@ impl Thread {
     /// Makes the thread notice a changed flag, wherever it is.
     pub fn poke(&self) {
         self.bell.ring();
+        // Either this finds the host's thread or that one, which has just begun, the flag.
+        fence(SeqCst);
         let (pid, tid) = (self.host_process(), self.host.load(Acquire));
         if tid != 0 && pid != 0 {
             unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, SIG_POKE) };
@@ -621,6 +623,8 @@ pub fn host_thread(stack: usize, f: impl FnOnce() + Send + 'static) -> bool {
 /// Makes the calling host thread the one that carries `t`.
 pub fn become_thread(t: &Arc<Thread>) {
     t.host.store(crate::lock::host_tid(), Release);
+    // See `Thread::poke`.
+    fence(SeqCst);
     THREAD.set(Box::into_raw(Box::new(t.clone())));
 }
 

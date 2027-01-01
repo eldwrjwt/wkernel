@@ -93,6 +93,16 @@ pub fn put<T>(p: u64, v: T) {
     }
 }
 
+/// Fills an IO_STATUS_BLOCK. Programs may look at the status without waiting for anything, and then
+/// have to find the rest done.
+pub fn put_status(iosb: u64, status: Status, info: u64) {
+    if iosb != 0 {
+        put(iosb + 8, info);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        put(iosb, u64::from(status));
+    }
+}
+
 /// Copies an information class's result out, with the length rules most of them share.
 pub fn reply(buf: u64, len: u32, ret_len: u64, data: &[u8]) -> Result<Status> {
     put(ret_len, data.len() as u32);

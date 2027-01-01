@@ -1,5 +1,6 @@
 use super::{Blob, Cx, Handler, reply};
 use crate::{
+    arch,
     kernel::{self, Process},
     status::*,
     vm::{self, *},
@@ -88,12 +89,23 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtSetInformationVirtualMemory", |_| Ok(SUCCESS)),
     ("NtFlushInstructionCache", |cx| {
-        crate::arch::flush_code(cx.a(1), cx.a(2));
-        Ok(SUCCESS)
+        let (p, at, len) = (super::process::target(cx.a(0))?, cx.a(1), cx.a(2));
+        if !arch::CODE_IS_SEPARATE {
+            return Ok(SUCCESS);
+        }
+        p.run(move || {
+            let all = if at == 0 { kernel::vm().code() } else { vec![(at, len)] };
+            crate::guard::guarded(|| all.iter().for_each(|c| arch::flush_code(c.0, c.1)))?;
+            crate::lock::fence_threads(true);
+            Ok(SUCCESS)
+        })?
     }),
     ("NtLockVirtualMemory", |_| Ok(SUCCESS)),
     ("NtUnlockVirtualMemory", |_| Ok(SUCCESS)),
-    ("NtFlushProcessWriteBuffers", |_| Ok(SUCCESS)),
+    ("NtFlushProcessWriteBuffers", |_| {
+        crate::lock::fence_threads(false);
+        Ok(SUCCESS)
+    }),
     ("NtReadVirtualMemory", |cx| {
         copy(cx.a(0), cx.a(1), cx.a(2), cx.a(3), cx.a(4), false)
     }),

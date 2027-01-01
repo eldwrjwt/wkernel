@@ -434,6 +434,9 @@ const PCR_SIZE: usize = 0x1000;
 /// processor at 0x9A4 are zero.
 const PCR_THREAD: u64 = 0x988;
 
+unsafe extern "C-unwind" {
+    fn wk_flush(at: u64, end: u64, data: u64, code: u64);
+}
 unsafe extern "C" {
     fn wk_export();
     fn wk_call(f: u64, args: *const u64, n: usize) -> u64;
@@ -455,8 +458,10 @@ pub fn set_current_thread(_teb: u64, thread: u64) {
     unsafe { ((wk_get_pcr() + PCR_THREAD) as *mut u64).write(thread) }
 }
 
+/// Whether the processor has to be told of code that was written.
+pub const CODE_IS_SEPARATE: bool = true;
 /// Makes the processor see code that was written. To be called where it will run, or before
-/// others know of it.
+/// others know of it. As with other accesses of `vm`, nothing may be there.
 pub fn flush_code(at: u64, len: u64) {
     if len == 0 {
         return;
@@ -464,19 +469,7 @@ pub fn flush_code(at: u64, len: u64) {
     unsafe {
         let sizes: u64;
         asm!("mrs {}, ctr_el0", out(reg) sizes, options(nomem, nostack));
-        let (data, code) = (4 << (sizes >> 16 & 15), 4 << (sizes & 15));
-        let mut p = at & !(data - 1);
-        while p < at + len {
-            asm!("dc cvau, {0}", in(reg) p);
-            p += data;
-        }
-        asm!("dsb ish");
-        p = at & !(code - 1);
-        while p < at + len {
-            asm!("ic ivau, {0}", in(reg) p);
-            p += code;
-        }
-        asm!("dsb ish", "isb");
+        wk_flush(at, at.saturating_add(len), 4 << (sizes >> 16 & 15), 4 << (sizes & 15));
     }
 }
 

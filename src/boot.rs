@@ -214,18 +214,16 @@ fn shared_data() -> Result<()> {
     Ok(())
 }
 
-/// Writes a KSYSTEM_TIME, of which readers compare both high parts.
+/// Writes a KSYSTEM_TIME. Some readers compare both high parts, others read the first two parts
+/// at once and would find a time that is minutes off if these were written one by one.
 ///
 /// # Safety
 /// `at` is in the kernel's mapping of the shared page.
 unsafe fn put_time(at: u64, v: u64) {
-    let (lo, hi) = (v as u32, (v >> 32) as u32);
     unsafe {
-        ((at + 8) as *mut u32).write_volatile(hi);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        (at as *mut u32).write_volatile(lo);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        ((at + 4) as *mut u32).write_volatile(hi);
+        vm::write(at + 8, (v >> 32) as u32);
+        std::sync::atomic::fence(Release);
+        vm::write(at, v);
     }
 }
 
@@ -614,4 +612,39 @@ pub fn start(o: &Options) -> Result<Infallible> {
         thread::resume(&t);
         Ok(p)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The low half starts anew every seven minutes.
+    #[test]
+    fn nobody_finds_half_a_time() {
+        let time = |high: u32| u64::from(high) << 32 | u64::from(!high);
+        let fits = move |v: u64| v == time((v >> 32) as u32);
+        let at = Box::leak(Box::new([0u64; 8])).as_ptr() as u64 + 0x14;
+        let done = &*Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        unsafe { put_time(at, time(0)) };
+        let reader = std::thread::spawn(move || {
+            let (mut n, mut wrong) = (0, [0; 2]);
+            while !done.load(Relaxed) {
+                // At once, and in parts.
+                wrong[0] += i32::from(!fits(unsafe { vm::read(at) }));
+                let high: u32 = unsafe { vm::read(at + 4) };
+                std::sync::atomic::fence(Acquire);
+                let low: u32 = unsafe { vm::read(at) };
+                std::sync::atomic::fence(Acquire);
+                if high == unsafe { vm::read(at + 8) } {
+                    wrong[1] += i32::from(!fits(u64::from(high) << 32 | u64::from(low)));
+                    n += 1;
+                }
+            }
+            (n, wrong)
+        });
+        (0..2_000_000).for_each(|i| unsafe { put_time(at, time(i)) });
+        done.store(true, Relaxed);
+        let (n, wrong) = reader.join().unwrap();
+        assert!(n > 100 && wrong == [0, 0], "{wrong:?} of {n}");
+    }
 }

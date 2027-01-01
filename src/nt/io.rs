@@ -7,7 +7,7 @@
 //! here.
 //!
 //! Lock order: the object tables, then a device's lock, then the list of a process's requests.
-use super::{Cx, Handler, memory::Landing, put};
+use super::{Cx, Handler, memory::Landing, put_status};
 use crate::{
     guard::guarded,
     kernel::{Process, SIG_POKE, Thread, kernel, me, thread, uptime},
@@ -165,7 +165,7 @@ impl Request {
         if self.process.is_me() && !is_error(status) {
             let all = guarded(|| {
                 unsafe { vm::store(self.buf, data) };
-                put(iosb, result);
+                put_status(iosb, status, info);
             });
             if let Err(s) = all {
                 ok = false;
@@ -174,14 +174,17 @@ impl Request {
         } else if self.waits && data.len() <= PARCEL {
             *self.parcel.lock() = data.to_vec();
         } else {
-            let n = if iosb == 0 { 0 } else { 16 };
+            let n = if iosb == 0 { 0 } else { 8 };
+            // In the order of `put_status`. The host takes hold of the pages of each piece anew,
+            // which is a barrier.
             let copy = |result: &[u64; 2], n: usize, data: &[u8]| {
-                let l = [part(data.as_ptr() as u64, data.len()), part(result.as_ptr() as u64, n)];
-                let r = [part(self.buf, data.len()), part(iosb, n)];
+                let at = result.as_ptr() as u64;
+                let l = [part(data.as_ptr() as u64, data.len()), part(at + 8, n), part(at, n)];
+                let r = [part(self.buf, data.len()), part(iosb + 8, n), part(iosb, n)];
                 if n + data.len() == 0 {
                     return true;
                 }
-                self.process.write(&l, &r) == n + data.len()
+                self.process.write(&l, &r) == 2 * n + data.len()
             };
             if !copy(&result, n, data) && !data.is_empty() {
                 ok = false;
@@ -411,7 +414,7 @@ impl Call {
         if inline && is_error(status) {
             return Err(status);
         }
-        put(self.to.iosb, [u64::from(status), info]);
+        put_status(self.to.iosb, status, info);
         if self.held {
             self.held = false;
             let mut t = tables();

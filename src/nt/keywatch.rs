@@ -5,7 +5,7 @@
 //!
 //! Lock order: the registry or the object tables, then the list of watches.
 use super::{
-    Attributes, Blob, Cx, Handler, put,
+    Attributes, Blob, Cx, Handler, put_status,
     registry::{key, registry},
     sync,
 };
@@ -96,7 +96,7 @@ impl Due {
             let result = [u64::from(status), 0];
             if w.iosb == 0 {
             } else if w.process.is_me() {
-                put(w.iosb, result);
+                put_status(w.iosb, status, 0);
             } else {
                 let part = |p: u64| libc::iovec { iov_base: p as *mut _, iov_len: 16 };
                 let (from, to) = (part(result.as_ptr() as u64), part(w.iosb));

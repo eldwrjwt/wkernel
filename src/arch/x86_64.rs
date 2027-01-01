@@ -289,6 +289,8 @@ pub fn set_current_thread(teb: u64, thread: u64) {
 }
 /// Processors see by themselves that code was written.
 pub fn flush_code(_at: u64, _len: u64) {}
+/// Whether the processor has to be told of code that was written.
+pub const CODE_IS_SEPARATE: bool = false;
 
 /// What the host makes of the trap instructions that NT serves.
 pub const TRAP_SIGNAL: i32 = libc::SIGSEGV;

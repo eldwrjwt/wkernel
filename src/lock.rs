@@ -40,6 +40,21 @@ pub fn futex_wake(word: &AtomicU32, n: i32) {
     unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE, n) };
 }
 
+/// Makes each running thread of this process do what a memory barrier does or, with `code`, look at
+/// its instructions again.
+pub fn fence_threads(code: bool) {
+    use libc::*;
+    let ask = |what: c_int| unsafe { syscall(SYS_membarrier, what, 0, 0) } == 0;
+    let (what, register) = match code {
+        true => (MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE),
+        false => (MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED),
+    };
+    // A process has to say once that it will want this.
+    if !ask(what) && !(ask(register) && ask(what)) && !ask(MEMBARRIER_CMD_GLOBAL) {
+        gap!("this host has no barrier for all threads: {}", std::io::Error::last_os_error());
+    }
+}
+
 /// Holds the owner's host thread id, so that a lock whose owner was killed can be taken.
 #[repr(transparent)]
 pub struct RawLock(AtomicU32);
