@@ -41,6 +41,13 @@ pub fn number(name: &str) -> Option<u32> {
     Some(u32::from_le_bytes(find(&policy, &utf16(name))?.1.try_into().ok()?))
 }
 
+/// The type and raw data of a value in the product policy.
+pub fn lookup(name: &str) -> Option<(u32, Vec<u8>)> {
+    let policy = option("ProductPolicy")?;
+    let (kind, data) = find(&policy, &utf16(name))?;
+    Some((kind, data.to_vec()))
+}
+
 /// NtProductType and the mask of suites.
 pub fn product() -> (u32, u32) {
     kind(&option("ProductType").unwrap_or_default(), &option("ProductSuite").unwrap_or_default())

@@ -13,6 +13,7 @@ pub mod image;
 mod heap;
 mod io;
 mod ke;
+pub mod licence;
 mod lpc;
 pub mod mm;
 mod obj;
@@ -292,6 +293,7 @@ pub fn init() -> Result<()> {
     obj::init();
     rtl::init();
     se::init();
+    licence::init();
     pnp::init();
     debug::init();
     Ok(())

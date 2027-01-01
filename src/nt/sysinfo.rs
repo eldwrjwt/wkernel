@@ -296,9 +296,10 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         // SystemBootEntropyInformation is for the kernel alone.
         0x75 if !crate::km::is_caller() => return Err(ACCESS_DENIED),
         0x75 => entropy(),
-        // SystemPolicyInformation is answered by the licensing driver, SystemMemoryTopologyInformation
-        // from tables of the firmware.
-        0x86 | 0x8A => return Err(NOT_SUPPORTED),
+        // SystemPolicyInformation is answered by ntoskrnl's own licensing code,
+        // SystemMemoryTopologyInformation from tables of the firmware.
+        0x86 => return crate::km::licence::policy(buf, len, ret),
+        0x8A => return Err(NOT_SUPPORTED),
         // SystemDeviceInformation: disks, floppies, CD-ROMs, tapes, serial and parallel ports,
         // of which there are no device objects.
         7 => b.zero(24),

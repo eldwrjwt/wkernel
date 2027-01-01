@@ -90,6 +90,12 @@ impl Driver {
     fn memory(&self) -> &'static mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.base as *mut u8, self.pe.image_size as usize) }
     }
+    pub(super) fn bytes(&self) -> &'static [u8] {
+        unsafe { std::slice::from_raw_parts(self.base as *const u8, self.pe.image_size as usize) }
+    }
+    pub(super) fn export_rva(&self, name: &str) -> Option<u32> {
+        self.exports.get(name).copied()
+    }
     pub fn is_code(&self, rva: u32) -> bool {
         self.pe.sections.iter().any(|s| s.flags & 0x2000_0000 != 0 && (s.rva..s.rva + s.vsize).contains(&rva))
     }
