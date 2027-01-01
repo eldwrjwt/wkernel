@@ -668,6 +668,8 @@ fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
             crate::gpu::owned::ours();
             unsafe {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // Let sibling guest processes copy directly between each other's memory under Yama.
+                libc::prctl(libc::PR_SET_PTRACER, parent as libc::c_ulong);
                 // The first process answers this for the whole system, and the others go with it.
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
                 if libc::getppid() != parent {
