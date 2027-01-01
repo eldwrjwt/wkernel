@@ -142,10 +142,21 @@ fn host_protect(addr: u64, size: u64, p: u32) -> Result<()> {
     }
 }
 
-/// Maps a page a second time, which the host only does for shared memory.
+/// Maps a page a second time, which the host only does for shared memory. In two steps: when the host
+/// refuses, it may have cleared the place it was told already, and another thread gets that.
 fn twice(page: u64, to: u64) -> bool {
-    let fixed = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
-    unsafe { libc::mremap(page as *mut _, 0, PAGE as usize, fixed, to as *mut libc::c_void) as u64 == to }
+    let (n, fixed) = (PAGE as usize, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED);
+    unsafe {
+        let new = libc::mremap(page as *mut _, 0, n, libc::MREMAP_MAYMOVE);
+        if new == libc::MAP_FAILED {
+            return false;
+        }
+        let done = libc::mremap(new, n, n, fixed, to as *mut libc::c_void) as u64 == to;
+        if !done {
+            libc::munmap(new, n);
+        }
+        done
+    }
 }
 pub fn drop_view(at: u64, size: u64) {
     let start = at & !(PAGE - 1);
@@ -756,5 +767,38 @@ mod tests {
         assert!(vm.view(d, 4).is_none());
         vm.release(d, 0).unwrap();
         vm.release(maps[1], 0).unwrap();
+    }
+
+    /// Who maps memory of its own meanwhile keeps it.
+    #[test]
+    fn a_view_takes_no_place_of_others() {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (pages, rw) = (PAGE as usize, libc::PROT_READ | libc::PROT_WRITE);
+        std::thread::scope(|s| {
+            for mark in 1..=3u8 {
+                let done = &done;
+                s.spawn(move || {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        unsafe {
+                            let p = libc::mmap(std::ptr::null_mut(), pages, rw, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as *mut u8;
+                            p.write_volatile(mark);
+                            std::thread::yield_now();
+                            assert_eq!(p.read_volatile(), mark);
+                            libc::munmap(p.cast(), pages);
+                        }
+                    }
+                });
+            }
+            let mut vm = Vm::default();
+            let ok = (0..3000).all(|_| {
+                let b = vm.alloc(0, PAGE, PAGE_READONLY).unwrap();
+                let to = vm.view(b, PAGE);
+                to.inspect(|to| drop_view(*to, PAGE));
+                vm.release(b, 0).unwrap();
+                to.is_some()
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(ok);
+        });
     }
 }
