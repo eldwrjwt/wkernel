@@ -60,6 +60,28 @@ and the picture stays black. They need one more option:
 in the options count from `STATE`. Guests reach no other machine unless `--net` is given.
 `wkernel` without arguments lists all options.
 
+## Vulkan and Direct3D 11
+
+With `--vulkan libvulkan.so.1` guests use the host's Vulkan, through a `vulkan-1.dll` of ours that
+lies beside the program:
+
+    guest/vulkan/build.sh OUT x64
+
+There are no surfaces and swapchains yet: programs can draw, but not present. Direct3D 11 works the
+same way on top of it, with DXVK, which the script fetches:
+
+    guest/d3d11/build.sh DIR
+
+`DIR/out/triangle.exe` and `vulkan-1.dll` then belong in one directory of the guest and `DIR/out/dxvk`
+below it. In a Server Core image, `compare.py` says whether the picture is right:
+
+    triangle.exe C:\test\dxvk\d3d11.dll hardware C:\test\picture.raw
+    guest/d3d11/compare.py picture.raw
+
+`guest/vulkan/test/run.sh` runs the tests of the bridge itself.
+
+## When something goes wrong
+
 For finding out what goes wrong there are `--trace` (every system call; slow), `--clock` (where
 the time goes) and breakpoints in the drivers, which `src/km/debug.rs` describes.
 
