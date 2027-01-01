@@ -32,12 +32,22 @@ enum { DISPOSITION = 4, ALLOCATION = 5, END = 6, DISPOSITION_EX = 21, USER_MAPPE
 static H file(U32 how) { return CreateFileW(F, 0xC0010000, 7, 0, how, 0, 0); }
 static int end(H h, U64 at) { return SetFileInformationByHandle(h, END, &at, 8); }
 static U32 size(H h) { U64 n = 0; IS(GetFileSizeEx(h, &n), 1); return n; }
+// Another file, to be put in the place of the first: FileRenameInfo, which knows no flags.
+static int replace(const W *name) {
+  struct { U32 replace, pad; H root; U32 bytes; W name[40]; } r = {1, 0, 0, 0, {0}};
+  for (U32 i = 0; name[i]; i++) { r.name[i] = name[i]; r.bytes += 2; }
+  H h = CreateFileW(L"C:\\mapped.new", 0xC0010000, 7, 0, 2, 0, 0); IS(h != NONE, 1);
+  int ok = SetFileInformationByHandle(h, 3, &r, sizeof r); U32 e = GetLastError();
+  if (!ok) { char yes = 1; SetFileInformationByHandle(h, DISPOSITION, &yes, 1); }
+  CloseHandle(h); return ok ? 0 : e;
+}
 static void refused(H h) {
   IS(end(h, 0x3000), 0); IS(GetLastError(), USER_MAPPED); IS(end(h, 0), 0); IS(GetLastError(), USER_MAPPED);
   U64 few = 0x1000; IS(SetFileInformationByHandle(h, ALLOCATION, &few, 8), 0); IS(GetLastError(), USER_MAPPED);
   IS(file(2) == NONE, 1); IS(GetLastError(), USER_MAPPED); IS(file(5) == NONE, 1); IS(GetLastError(), USER_MAPPED);
   char yes = 1; IS(SetFileInformationByHandle(h, DISPOSITION, &yes, 1), 0); IS(GetLastError(), DENIED);
-  IS(size(h), 0x20000);
+  IS(CreateFileW(F, 0xC0010000, 7, 0, 3, 0x04000000, 0) == NONE, 1); IS(GetLastError(), DENIED);
+  IS(replace(F), DENIED); IS(size(h), 0x20000);
 }
 
 void start(void) {
@@ -57,6 +67,7 @@ void start(void) {
   // A program that runs, this one.
   h = CreateFileW(L"C:\\mapped.exe", 0x80010000, 7, 0, 3, 0, 0); IS(h != NONE, 1);
   char yes = 1; IS(SetFileInformationByHandle(h, DISPOSITION, &yes, 1), 0); IS(GetLastError(), DENIED); CloseHandle(h);
+  IS(replace(L"C:\\mapped.exe"), DENIED); IS(replace(F), 0); IS(DeleteFileW(F), 1);
   text(bad ? "mapped: FAILED\r\n" : "mapped: all passed\r\n");
   ExitProcess(bad);
 }

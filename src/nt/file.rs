@@ -365,6 +365,9 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         allowed(attributes, given, write && !dir, replace, options)?;
         maximum &= attributes & catalog::READ_ONLY == 0;
     }
+    if options & DELETE_ON_CLOSE != 0 && dev.is_none() && !dir && before.as_ref().is_some_and(super::section::is_mapped) {
+        return Err(CANNOT_DELETE);
+    }
     let share_bits = access | if options & DELETE_ON_CLOSE != 0 { 0x1_0000 } else { 0 };
     let mask = dev.is_none().then(|| ShareMask::from(share_bits, share_access)).flatten();
     let mut share_guard = None;
@@ -1029,6 +1032,8 @@ fn set(cx: &mut Cx) -> Result<Status> {
             let (replace, root, n): (u32, u64, u32) =
                 unsafe { (vm::read(buf), vm::read(buf + 8), vm::read(buf + 16)) };
             let ignores = matches!(class, 65 | 72) && replace & 0x40 != 0;
+            // The one in its place may live on in memory then.
+            let may_live = matches!(class, 65 | 72) && replace & 2 != 0;
             let w: Vec<u16> =
                 (0..u64::from(n / 2)).map(|i| unsafe { vm::read(buf + 20 + 2 * i) }).collect();
             let name = String::from_utf16_lossy(&w);
@@ -1050,6 +1055,9 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 }
                 let read_only = |m: Metadata| catalog::of(&to, &m) & catalog::READ_ONLY != 0;
                 if !ignores && to.metadata().is_ok_and(read_only) {
+                    return Err(ACCESS_DENIED);
+                }
+                if !may_live && to.metadata().is_ok_and(|m| super::section::is_mapped(&m)) {
                     return Err(ACCESS_DENIED);
                 }
                 if link {
@@ -1090,7 +1098,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             const POSIX: u8 = 2;
             const CHECK_IMAGES: u8 = 4;
             let may_live = flags & POSIX != 0 && flags & CHECK_IMAGES == 0;
-            if now & ASKED != 0 && !f.dir && !may_live && super::section::is_mapped(&f.fd)? {
+            if now & ASKED != 0 && !f.dir && !may_live && super::section::is_mapped(&stat(&f)?) {
                 return Err(CANNOT_DELETE);
             }
             if now & ASKED != 0 && f.dir {

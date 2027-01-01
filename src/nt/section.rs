@@ -403,9 +403,9 @@ pub fn emptying(m: &std::fs::Metadata) -> Result<Guard<'static, Images>> {
     Ok(all)
 }
 /// Whether the file is there in the memory of a process, as an image or not.
-pub fn is_mapped(fd: &OwnedFd) -> Result<bool> {
-    let (key, all) = (key(&fstat(fd)?), kernel().images.lock());
-    Ok(all.is_image(&key) || all.data.contains_key(&key))
+pub fn is_mapped(m: &std::fs::Metadata) -> bool {
+    let (key, all) = (key(m), kernel().images.lock());
+    all.is_image(&key) || all.data.contains_key(&key)
 }
 
 /// Images are not put below this, where programs have what wants to be at a certain address.
