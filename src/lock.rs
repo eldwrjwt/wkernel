@@ -26,6 +26,51 @@ pub fn host_tid() -> u32 {
 /// To be called in the child after a fork.
 pub fn forget_tid() {
     TID.set(0);
+    LATER.with(|l| (l.depth.set(0), l.rung.set(0)));
+}
+
+/// Bells that were rung while the thread had a lock that those they wake want first of all. Only
+/// the sleepers' waking is put off: the count has changed, and who looks does not go to sleep.
+struct Later {
+    depth: Cell<u32>,
+    rung: Cell<usize>,
+    /// On the heap, which stays mapped. Should a bell be gone by then, somebody wakes for nothing.
+    bells: [Cell<*mut u32>; 16],
+}
+thread_local! {
+    static LATER: Later = const { Later { depth: Cell::new(0), rung: Cell::new(0), bells: [const { Cell::new(std::ptr::null_mut()) }; 16] } };
+}
+impl Later {
+    /// Notes a bell, if it is to be later and there is room.
+    fn note(&self, word: &AtomicU32) -> bool {
+        let n = self.rung.get();
+        if self.depth.get() == 0 {
+            return false;
+        }
+        if self.bells[..n].iter().any(|b| b.get() == word.as_ptr()) {
+            return true;
+        }
+        let Some(b) = self.bells.get(n) else { return false };
+        b.set(word.as_ptr());
+        self.rung.set(n + 1);
+        true
+    }
+}
+
+/// From here to `wake_now` the thread's bells wake nobody. Goes into itself.
+pub fn wake_later() {
+    LATER.with(|l| l.depth.set(l.depth.get() + 1));
+}
+/// To be called once the lock is free.
+pub fn wake_now() {
+    LATER.with(|l| {
+        l.depth.set(l.depth.get() - 1);
+        if l.depth.get() == 0 {
+            for b in &l.bells[..l.rung.replace(0)] {
+                wake_at(b.get(), i32::MAX);
+            }
+        }
+    });
 }
 
 /// Sleeps while `*word == seen`; false if the time ran out.
@@ -39,7 +84,10 @@ pub fn futex_wait(word: &AtomicU32, seen: u32, left: Option<Duration>) -> bool {
     r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ETIMEDOUT)
 }
 pub fn futex_wake(word: &AtomicU32, n: i32) {
-    unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE, n) };
+    wake_at(word.as_ptr(), n);
+}
+fn wake_at(word: *mut u32, n: i32) {
+    unsafe { libc::syscall(libc::SYS_futex, word, libc::FUTEX_WAKE, n) };
 }
 
 /// Makes each running thread of this process do what a memory barrier does or, with `code`, look at
@@ -178,7 +226,9 @@ impl Bell {
     }
     pub fn ring(&self) {
         self.0.fetch_add(1, Release);
-        futex_wake(&self.0, i32::MAX);
+        if !LATER.with(|l| l.note(&self.0)) {
+            futex_wake(&self.0, i32::MAX);
+        }
     }
     /// False if the time ran out.
     pub fn sleep(&self, count: u32, until: Option<Instant>) -> bool {

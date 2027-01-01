@@ -1,7 +1,7 @@
 //! Objects, their names and the handles of every process.
 use crate::{
     kernel::{Process, Thread, kernel, me, uptime},
-    lock::Guard,
+    lock::{Guard, wake_later, wake_now},
     nt::{
         io::{Io, Request},
         rights,
@@ -12,6 +12,7 @@ use crate::{
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, VecDeque},
+    ops::{Deref, DerefMut},
     os::fd::OwnedFd,
     sync::{Arc, atomic::Ordering::*},
     time::Instant,
@@ -310,7 +311,7 @@ pub struct Tables {
     names: BTreeMap<String, (ObjId, String)>,
     /// Directories, in lower case, with another one that has what they lack.
     shadows: BTreeMap<String, String>,
-    handles: HashMap<u32, Vec<Option<Handle>>>,
+    handles: HashMap<u32, Handles>,
     bodies: HashMap<u64, ObjId>,
     /// What drivers have yet to be told of their objects, and the thread that does so.
     news: VecDeque<(u32, Option<ObjId>, News)>,
@@ -321,11 +322,66 @@ pub struct Tables {
     pub deadlines: Vec<(u64, Arc<Request>)>,
     pub threads: HashMap<u32, Arc<Thread>>,
     pub processes: BTreeMap<u32, Arc<Process>>,
+    /// What objects that are gone had. To let go of it may take calls of the host, which are made
+    /// when others can have the tables.
+    gone: Vec<Object>,
+}
+
+/// The handles of a process.
+#[derive(Default)]
+struct Handles {
+    all: Vec<Option<Handle>>,
+    /// No place before this one is free.
+    free: usize,
+}
+
+impl Handles {
+    /// Puts a handle where the first free place is.
+    fn put(&mut self, h: Handle) -> usize {
+        let free = self.all[self.free..].iter().position(Option::is_none).map(|i| i + self.free);
+        let i = free.unwrap_or_else(|| {
+            self.all.push(None);
+            self.all.len() - 1
+        });
+        self.all[i] = Some(h);
+        self.free = i + 1;
+        i
+    }
+    fn clear(&mut self, i: usize) {
+        self.all[i] = None;
+        self.free = self.free.min(i);
+    }
+}
+
+/// The tables while they are locked. Who is woken meanwhile goes on when they are free, as it wants
+/// them too.
+pub struct Locked(Option<Guard<'static, Tables>>);
+impl Deref for Locked {
+    type Target = Tables;
+    #[inline]
+    fn deref(&self) -> &Tables {
+        self.0.as_ref().unwrap()
+    }
+}
+impl DerefMut for Locked {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Tables {
+        self.0.as_mut().unwrap()
+    }
+}
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let gone = std::mem::take(&mut self.gone);
+        self.0 = None;
+        wake_now();
+        drop(gone);
+    }
 }
 
 #[track_caller]
-pub fn tables() -> Guard<'static, Tables> {
-    kernel().ob.lock()
+pub fn tables() -> Locked {
+    wake_later();
+    Locked(Some(kernel().ob.lock()))
 }
 
 const LAST: u64 = u64::MAX;
@@ -435,8 +491,8 @@ impl Tables {
         }
         let s = self.objects[id.0 as usize].take().unwrap();
         self.free.push(id.0);
-        self.timers.retain(|t| *t != id);
         if let Object::Timer { .. } = s.object {
+            self.timers.retain(|t| *t != id);
             // The number will be another object's.
             crate::km::work::on_timer(id, None);
         }
@@ -478,8 +534,11 @@ impl Tables {
                 _ => crate::km::free_body(s.body),
             }
         }
-        if let Object::Factory(f) = s.object {
+        if let Object::Factory(f) = &s.object {
             self.unref(f.port);
+        }
+        if s.object.io().is_some() || matches!(s.object, Object::Section(_) | Object::Thread(_) | Object::Process(_)) {
+            self.gone.push(s.object);
         }
     }
 
@@ -553,8 +612,11 @@ impl Tables {
         self.unref(id);
     }
 
-    fn table(&mut self, pid: u32) -> &mut Vec<Option<Handle>> {
+    fn handles_of(&mut self, pid: u32) -> &mut Handles {
         self.handles.entry(pid).or_default()
+    }
+    fn table(&mut self, pid: u32) -> &mut Vec<Option<Handle>> {
+        &mut self.handles_of(pid).all
     }
     /// A new handle of a process, to an object of the kernel's own: see `hand` for others. The
     /// table takes its own reference.
@@ -570,12 +632,7 @@ impl Tables {
         h.flags &= INHERIT | PROTECT;
         h.access = crate::nt::security::spelled(self.slot(h.id).object.kind(), h.access);
         let pid = if kernel { SYSTEM } else { pid };
-        let t = self.table(pid);
-        let i = t.iter().position(Option::is_none).unwrap_or_else(|| {
-            t.push(None);
-            t.len() - 1
-        });
-        t[i] = Some(h);
+        let i = self.handles_of(pid).put(h);
         (i as u64 + 1) * 4 + if kernel { KERNEL_BASE } else { 0 }
     }
     pub fn handle(&mut self, pid: u32, h: u64) -> Result<Handle> {
@@ -601,7 +658,7 @@ impl Tables {
         let (pid, h) = owner(pid, h);
         let old = self.handle(pid, h)?;
         self.loses(pid, old.id);
-        self.table(pid)[(h / 4) as usize - 1] = None;
+        self.handles_of(pid).clear((h / 4) as usize - 1);
         self.leaves(pid, old.id);
         self.drop_handle(old.id);
         Ok(())
@@ -623,7 +680,7 @@ impl Tables {
         for i in 0..self.table(pid).len() {
             if let Some(h) = self.table(pid)[i] {
                 self.loses(pid, h.id);
-                self.table(pid)[i] = None;
+                self.handles_of(pid).clear(i);
                 self.leaves(pid, h.id);
                 self.drop_handle(h.id);
             }
@@ -989,7 +1046,7 @@ pub enum Why {
 
 /// A new handle of a process to an object that may be a driver's, who can refuse it. That one
 /// runs without the lock.
-pub fn hand(mut t: Guard<Tables>, pid: u32, h: Handle, why: Why) -> Result<u64> {
+pub fn hand(mut t: Locked, pid: u32, h: Handle, why: Why) -> Result<u64> {
     let made = t.enter(pid, h);
     let (pid, at) = owner(pid, made);
     ask(t, pid, at, why)?;
@@ -997,7 +1054,7 @@ pub fn hand(mut t: Guard<Tables>, pid: u32, h: Handle, why: Why) -> Result<u64> 
 }
 /// Asks the driver whose object it is about a handle that is in the table already, so that others
 /// count it. What is refused is gone as if it had never been there.
-fn ask(mut t: Guard<Tables>, pid: u32, at: u64, why: Why) -> Result<()> {
+fn ask(mut t: Locked, pid: u32, at: u64, why: Why) -> Result<()> {
     let h = t.handle(pid, at)?;
     let Object::Driver(kind) = *t.object(h.id) else { return Ok(()) };
     let Some(process) = t.processes.get(&pid).and_then(|p| p.id.get()).copied() else { return Ok(()) };
@@ -1013,7 +1070,7 @@ fn ask(mut t: Guard<Tables>, pid: u32, at: u64, why: Why) -> Result<()> {
         match r {
             Ok(access) => t.handle_mut(pid, at)?.access = access,
             Err(_) => {
-                t.table(pid)[(at / 4) as usize - 1] = None;
+                t.handles_of(pid).clear((at / 4) as usize - 1);
                 t.drop_handle(h.id);
             }
         }
@@ -1031,7 +1088,7 @@ pub fn inherit(from: u32, to: u32) {
     new.iter().flatten().for_each(|h| t.hold_handle(h.id));
     let mut driven = |h: &Option<Handle>| h.is_some_and(|h| matches!(t.object(h.id), Object::Driver(_)));
     let asked: Vec<_> = (1..).zip(&new).filter(|(_, h)| driven(h)).map(|(i, _)| i * 4).collect();
-    t.handles.insert(to, new);
+    t.handles.insert(to, Handles { all: new, free: 0 });
     drop(t);
     for at in asked {
         let _ = ask(tables(), to, at, Why::Inherit);
@@ -1122,7 +1179,7 @@ pub struct How {
 }
 
 /// Waits for objects that were looked up under the lock `t`.
-pub fn wait_for(mut t: Guard<'static, Tables>, ids: &[ObjId], until: Option<Instant>, how: How) -> Result<Status> {
+pub fn wait_for(mut t: Locked, ids: &[ObjId], until: Option<Instant>, how: How) -> Result<Status> {
     let How { all, alertable, must } = how;
     let thread = crate::kernel::thread();
     let mut queued = false;
@@ -1262,5 +1319,17 @@ mod tests {
         assert_eq!(t.arm(packet, port, event, [3; 4]), Ok(true));
         queue(&mut t).state.lock().queue.clear();
         assert_eq!(t.cancel(packet, true), Err(CANCELLED));
+    }
+
+    #[test]
+    fn a_handle_gets_the_first_free_place() {
+        let h = Handle { id: ObjId(0), access: 0, flags: 0 };
+        let mut t = Handles::default();
+        assert_eq!([t.put(h), t.put(h), t.put(h), t.put(h)], [0, 1, 2, 3]);
+        t.clear(2);
+        t.clear(0);
+        assert_eq!([t.put(h), t.put(h), t.put(h)], [0, 2, 4]);
+        t.clear(4);
+        assert_eq!(t.put(h), 4);
     }
 }
