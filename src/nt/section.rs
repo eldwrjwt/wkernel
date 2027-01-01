@@ -3,7 +3,7 @@ use super::{Blob, Cx, Handler, put, reply};
 use crate::{
     arch,
     kernel::{self, kernel},
-    lock::Mutex,
+    lock::{Guard, Mutex},
     ob::{self, Object, Section},
     pe::Pe,
     status::*,
@@ -114,7 +114,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
 
 /// A section of a file, or of memory if there is none.
 pub fn make(file: Option<Arc<ob::File>>, max: u64, protect: u32, attributes: u32) -> Result<Section> {
-    let mut s = Section { file: None, memfd: None, size: max, protect, attributes, image: None };
+    let mut s = Section { file: None, memfd: None, size: max, protect, attributes, image: None, data: None };
     let Some(f) = file else {
         if max == 0 {
             return Err(INVALID_PARAMETER);
@@ -126,24 +126,13 @@ pub fn make(file: Option<Arc<ob::File>>, max: u64, protect: u32, attributes: u32
     if f.dir {
         return Err(0xC000_0020);
     }
-    let len = std::fs::metadata(&f.host).map_err(|_| OBJECT_NAME_NOT_FOUND)?.len();
     if attributes & (SEC_IMAGE | SEC_IMAGE_NO_EXECUTE) != 0 {
         let i = image(&f.host)?;
         s.size = i.pe.image_size.into();
         s.image = Some(i);
     } else {
-        if len == 0 && max == 0 {
-            return Err(0xC000_011E);
-        }
-        if max > len {
-            if protect & 0x44 == 0 {
-                return Err(SECTION_TOO_BIG);
-            }
-            if unsafe { libc::ftruncate(f.fd.as_raw_fd(), max as i64) } != 0 {
-                return Err(host_error());
-            }
-        }
-        s.size = if max == 0 { len } else { max };
+        let (data, size) = Data::new(&kernel().images, &f.fd, max, protect & 0x44 != 0)?;
+        (s.data, s.size) = (Some(data.into()), size);
     }
     note!("{}", f.path);
     s.file = Some(f);
@@ -195,7 +184,7 @@ impl Section {
 pub fn anonymous(size: u64) -> Result<Section> {
     let size = align_up(size, PAGE);
     let memfd = Some(memfd(size)?);
-    Ok(Section { file: None, memfd, size, protect: PAGE_READWRITE, attributes: 0x800_0000, image: None })
+    Ok(Section { file: None, memfd, size, protect: PAGE_READWRITE, attributes: 0x800_0000, image: None, data: None })
 }
 
 /// Maps a part of a data section into the calling process.
@@ -214,9 +203,8 @@ fn view(s: &Section, want: u64, offset: u64, size: u64, prot: u32, fills: bool, 
     }
     if let Some(f) = &s.file {
         vm.set_file(base, f.path.clone());
-        if let Some(w) = f.writer.as_ref().filter(|_| matches!(prot & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) {
-            vm.hold(base, w.clone());
-        }
+        let writer = f.writer.clone().filter(|_| matches!(prot & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE));
+        vm.hold(base, Arc::new((writer, s.data.clone())));
     }
     Ok(base)
 }
@@ -287,9 +275,20 @@ pub struct Images {
     making: Vec<(Key, u32)>,
     /// How many have a file open for writing.
     writers: HashMap<Key, usize>,
+    /// How long the sections of a file's data are, in whole pages.
+    data: HashMap<Key, Vec<u64>>,
 }
 
 impl Images {
+    /// Whether the file may get this length. The host lets it be cut short under a view, whose
+    /// pages past the end are gone then; NT does not.
+    fn may_end(&self, key: &Key, at: u64) -> Result<()> {
+        let end = at.div_ceil(PAGE).saturating_mul(PAGE);
+        if self.data.get(key).is_some_and(|all| all.iter().any(|n| *n > end)) { Err(USER_MAPPED_FILE) } else { Ok(()) }
+    }
+    fn is_image(&self, key: &Key) -> bool {
+        self.making.iter().any(|m| m.0 == *key) || self.all.get(key).is_some_and(|(_, i)| Arc::strong_count(i) > 1)
+    }
     fn gone(&mut self, host: u32) {
         self.making.retain(|m| m.1 != host);
     }
@@ -325,7 +324,7 @@ impl Writer {
     /// Not possible while the file is in use as an image.
     fn new(images: &'static Mutex<Images>, m: &std::fs::Metadata) -> Result<Writer> {
         let (mut all, key) = (images.lock(), key(m));
-        if all.making.iter().any(|m| m.0 == key) || all.all.get(&key).is_some_and(|(_, i)| Arc::strong_count(i) > 1) {
+        if all.is_image(&key) {
             return Err(SHARING_VIOLATION);
         }
         all.all.remove(&key);
@@ -346,6 +345,67 @@ impl Drop for Writer {
 /// To be had before a file is opened for writing.
 pub fn writer(m: &std::fs::Metadata) -> Result<Writer> {
     Writer::new(&kernel().images, m)
+}
+
+/// Exists while there is a section of a file's data, or a view of one.
+pub struct Data(&'static Mutex<Images>, Key, u64);
+impl Data {
+    /// Of the file as it is, or of as much as `max` if that is not 0. One that may be written to
+    /// gets longer if it has to.
+    fn new(images: &'static Mutex<Images>, fd: &OwnedFd, max: u64, writes: bool) -> Result<(Data, u64)> {
+        let mut all = images.lock();
+        let m = fstat(fd)?;
+        let size = if max == 0 { m.len() } else { max };
+        if size == 0 {
+            return Err(MAPPED_FILE_SIZE_ZERO);
+        }
+        if size > m.len() {
+            if !writes {
+                return Err(SECTION_TOO_BIG);
+            }
+            set_length(fd, size)?;
+        }
+        let pages = align_up(size, PAGE);
+        all.data.entry(key(&m)).or_default().push(pages);
+        Ok((Data(images, key(&m), pages), size))
+    }
+}
+impl Drop for Data {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut all) = self.0.lock().data.entry(self.1) {
+            if let Some(i) = all.get().iter().position(|n| *n == self.2) {
+                all.get_mut().swap_remove(i);
+            }
+            if all.get().is_empty() {
+                all.remove();
+            }
+        }
+    }
+}
+pub fn fstat(fd: &OwnedFd) -> Result<std::fs::Metadata> {
+    // It is not closed here.
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd.as_raw_fd()) });
+    file.metadata().map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
+}
+fn set_length(fd: &OwnedFd, size: u64) -> Result<()> {
+    if unsafe { libc::ftruncate(fd.as_raw_fd(), size as i64) } == 0 { Ok(()) } else { Err(host_error()) }
+}
+/// Gives an open file another length. Nobody can make a section of it in between.
+pub fn resize(fd: &OwnedFd, size: u64) -> Result<()> {
+    let all = kernel().images.lock();
+    all.may_end(&key(&fstat(fd)?), size)?;
+    set_length(fd, size)
+}
+/// To be held while a file is opened that loses all it has.
+pub fn emptying(m: &std::fs::Metadata) -> Result<Guard<'static, Images>> {
+    let all = kernel().images.lock();
+    all.may_end(&key(m), 0)?;
+    Ok(all)
+}
+/// Whether the file is there in the memory of a process, as an image or not.
+pub fn is_mapped(fd: &OwnedFd) -> Result<bool> {
+    let (key, all) = (key(&fstat(fd)?), kernel().images.lock());
+    Ok(all.is_image(&key) || all.data.contains_key(&key))
 }
 
 /// Images are not put below this, where programs have what wants to be at a certain address.
@@ -725,6 +785,7 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
         protect: PAGE_EXECUTE,
         attributes: SEC_IMAGE,
         image: Some(i.clone()),
+        data: None,
     };
     let file = ob::create(Object::File(f), None, 0x12_0089).0;
     Ok((file, ob::create(Object::Section(s.into()), None, 0xF_001F).0))
@@ -838,6 +899,24 @@ mod tests {
         drop(i);
         drop(Writer::new(images, &m).unwrap());
         assert!(images.lock().all.is_empty() && images.lock().writers.is_empty());
+    }
+    #[test]
+    fn a_file_is_not_cut_short_under_a_section() {
+        let images: &'static Mutex<Images> = Box::leak(Box::default());
+        let fd = memfd(0x2800).unwrap();
+        let key = key(&fstat(&fd).unwrap());
+        assert_eq!(Data::new(images, &fd, 0x4000, false).err(), Some(SECTION_TOO_BIG));
+        let (one, size) = Data::new(images, &fd, 0, false).unwrap();
+        assert_eq!(size, 0x2800);
+        let (two, size) = Data::new(images, &fd, 0x5000, true).unwrap();
+        assert_eq!((size, fstat(&fd).unwrap().len()), (0x5000, 0x5000));
+        let may = |at| images.lock().may_end(&key, at).err();
+        assert_eq!((may(0x4000), may(0x4001), may(u64::MAX)), (Some(USER_MAPPED_FILE), None, None));
+        drop(two);
+        // Within its last page nothing is lost that a view shows.
+        assert_eq!((may(0x2000), may(0x2001), may(0)), (Some(USER_MAPPED_FILE), None, Some(USER_MAPPED_FILE)));
+        drop(one);
+        assert!(may(0).is_none() && images.lock().data.is_empty());
     }
     #[test]
     fn a_process_killed_at_an_image_leaves_its_file_free() {

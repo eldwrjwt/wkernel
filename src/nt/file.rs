@@ -404,7 +404,10 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         Some(fd) => unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) },
         None => unsafe { libc::open(name.as_ptr(), f | libc::O_CLOEXEC, 0o644) },
     };
+    let gets_empty = before.as_ref().filter(|_| flags & libc::O_TRUNC != 0);
+    let still = gets_empty.map(super::section::emptying).transpose()?;
     let mut fd = sys(flags);
+    drop(still);
     if fd < 0 && maximum && !write {
         flags &= !libc::O_ACCMODE;
         writer = None;
@@ -990,7 +993,6 @@ fn set(cx: &mut Cx) -> Result<Status> {
         _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
-    let fd = f.fd.as_raw_fd();
     let host_ok = |r: i32| if r == 0 { Ok(()) } else { Err(host_error()) };
     match class {
         4 => {
@@ -1084,6 +1086,13 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 return Err(CANNOT_DELETE);
             }
             let now = doom(f.doomed.load(Relaxed), flags)?;
+            // One that goes from its directory at once may live on in memory, if that is fine.
+            const POSIX: u8 = 2;
+            const CHECK_IMAGES: u8 = 4;
+            let may_live = flags & POSIX != 0 && flags & CHECK_IMAGES == 0;
+            if now & ASKED != 0 && !f.dir && !may_live && super::section::is_mapped(&f.fd)? {
+                return Err(CANNOT_DELETE);
+            }
             if now & ASKED != 0 && f.dir {
                 if current(&f).and_then(std::fs::read_dir).map_err(from_host)?.next().is_some() {
                     return Err(DIRECTORY_NOT_EMPTY);
@@ -1092,8 +1101,14 @@ fn set(cx: &mut Cx) -> Result<Status> {
             f.doomed.store(now, Relaxed);
         }
         14 => *f.pos.lock() = unsafe { vm::read(buf) },
-        19 => {}
-        20 => host_ok(unsafe { libc::ftruncate(fd, vm::read(buf)) })?,
+        // The blocks are the host's affair, but what has none ends there.
+        19 => {
+            let size: u64 = unsafe { vm::read(buf) };
+            if size < super::section::fstat(&f.fd)?.len() {
+                super::section::resize(&f.fd, size)?;
+            }
+        }
+        20 => super::section::resize(&f.fd, unsafe { vm::read(buf) })?,
         // Priority hint, valid data length, the storage reserve to charge.
         43 | 39 | 74 => {}
         c => {

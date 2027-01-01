@@ -154,6 +154,8 @@ pub struct Section {
     pub protect: u32,
     pub attributes: u32,
     pub image: Option<Arc<crate::nt::section::Image>>,
+    /// Set if it is of a file and no image.
+    pub data: Option<Arc<crate::nt::section::Data>>,
 }
 
 #[derive(Default)]
