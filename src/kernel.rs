@@ -50,6 +50,8 @@ pub struct Kernel {
     pub logons: Mutex<Vec<crate::nt::token::Linked>>,
     pub names: Mutex<crate::fs::Names>,
     pub images: Mutex<crate::nt::section::Images>,
+    pub shares: Mutex<crate::nt::file::Shares>,
+    pub file_locks: crate::nt::file::FileLocks,
     /// Images are placed from here down, at one address for all processes.
     pub next_image: AtomicU64,
     /// The same for images with 32-bit addresses.
@@ -820,6 +822,8 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         logons: Mutex::default(),
         names: Mutex::default(),
         images: Mutex::default(),
+        shares: Mutex::default(),
+        file_locks: Default::default(),
         next_image: AtomicU64::new(0x3E_0000_0000),
         next_narrow: AtomicU64::new(0x7000_0000),
         next_timer: AtomicU64::new(u64::MAX),

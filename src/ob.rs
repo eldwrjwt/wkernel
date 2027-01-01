@@ -138,6 +138,8 @@ pub struct File {
     pub doomed: bool,
     /// Set if it is open for writing.
     pub writer: Option<Arc<crate::nt::section::Writer>>,
+    /// Released when the last handle to the file closes.
+    pub share: crate::lock::Mutex<Option<crate::nt::file::Share>>,
     pub io: Io,
 }
 
