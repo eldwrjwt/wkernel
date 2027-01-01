@@ -39,13 +39,18 @@ const DATAGRAM: u16 = 3;
 const PORT_CLOSED: u16 = 5;
 const CONNECTION_REQUEST: u16 = 10;
 const CONNECTION_REPLY: u16 = 11;
-/// The sender waits, so there has to be an answer.
+/// In place of the kind of a message whose sender has left or does not want an answer any more.
+const CANCELED: u16 = 12;
+/// A server does not want a client. That is no message, but how its receive ends.
+const REFUSAL: u16 = 0xFF;
+/// There has to be an answer.
 const CONTINUATION: u16 = 0x2000;
 
 const RELEASE_MESSAGE: u32 = 0x1_0000;
 const SYNC_REQUEST: u32 = 0x2_0000;
 const WAIT_ALERTABLE: u32 = 0x20_0000;
-/// Port attributes.
+/// Port attributes. Without the first a client only gets answers.
+const TAKES_REQUESTS: u32 = 0x2_0000;
 const SEVERAL_HANDLES: u32 = 0x200_0000;
 const LPC_PORT: u32 = 0x1000;
 const WAITABLE_PORT: u32 = 0x4_0000;
@@ -71,7 +76,13 @@ const FROM_KERNEL: u16 = 0x8000;
 const DISCONNECTED: Status = 0xC000_0037;
 const REFUSED: Status = 0xC000_0041;
 const MISMATCH: Status = 0xC000_021F;
+const PORT_IS_CLOSED: Status = 0xC000_0700;
+const MESSAGE_LOST: Status = 0xC000_0701;
 const INVALID_MESSAGE: Status = 0xC000_0702;
+const REQUEST_CANCELED: Status = 0xC000_0703;
+const REQUESTS_NOT_ALLOWED: Status = 0xC000_0707;
+/// A message is canceled that the receiver has read already.
+const READ_ALREADY: Status = 0x4000_002E;
 const MESSAGE_TOO_LONG: Status = 0xC000_002F;
 /// SecurityImpersonation: a server may do all on this machine that the client may.
 const IMPERSONATION: u32 = 2;
@@ -96,13 +107,22 @@ pub struct Port {
     waitable: AtomicBool,
     /// Its owner asks for the handles of a message one by one and is only told how many there are.
     fetches: AtomicBool,
+    /// A client that only gets answers.
+    quiet: AtomicBool,
+    /// Disconnected: no more messages come in or go out. Set under the lock of the queue that the
+    /// messages for this port are in, so that none is counted afterwards.
+    cut: AtomicBool,
+    /// There is no handle any more. Set under the same lock.
+    closed: AtomicBool,
     /// A communication port has the connection port, whose queue it uses.
     of: Option<Arc<Port>>,
     /// The server is this kernel, which answers at once in the thread that asks.
     kernel: Option<Service>,
     context: AtomicU64,
-    /// How many messages have come out of this port, whichever queue they were in.
-    received: Arc<AtomicU32>,
+    /// How many messages there were for this port, whichever queue they are in. The RPC library
+    /// gives up what belongs to a port once it has received that many, so each that is counted can
+    /// be received, and each completion belongs to one that is counted.
+    messages: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -116,10 +136,10 @@ struct State {
     completion: Option<(ObjId, u64)>,
     /// A callback object of a driver, and what to tell it.
     callback: Option<(u64, u64)>,
-    /// The other end. Weak, since both know each other.
+    /// The other end. Weak, since both know each other. Until a client is accepted it is the port
+    /// that it asked.
     peer: Weak<Port>,
     connected: bool,
-    closed: bool,
     sections: HashMap<u64, Arc<Section>>,
     views: HashMap<u64, View>,
     /// The views that came with messages, by message.
@@ -179,13 +199,15 @@ struct View {
 struct Message {
     id: u32,
     kind: u16,
+    canceled: AtomicBool,
     data: Vec<u8>,
     from: (u32, u32),
-    /// The sender's port and, for a client's message, the server's port for that client.
+    /// The sender's port.
     port: Arc<Port>,
+    /// The one it is for: a server's messages are in the queue that it listens on, but each is for
+    /// the port that stands for the client.
+    to: Arc<Port>,
     context: u64,
-    /// What the receiver calls the port it came through.
-    port_context: u64,
     /// The thread that waits for the reply.
     waiter: Option<Arc<Thread>>,
     answer: Mutex<Option<Result<Answer>>>,
@@ -196,9 +218,7 @@ struct Message {
     token: Arc<Token>,
     /// How far the receiver may go in the sender's place.
     level: u32,
-    /// What counts the messages of the port this one is for, and its number there, which it gets
-    /// when it is taken from the queue.
-    count: Arc<AtomicU32>,
+    /// Its number among the messages for that port.
     number: AtomicU32,
 }
 struct Answer {
@@ -223,10 +243,55 @@ fn leak_later(h: Handle) {
     note!("a handle in an unread message stays open: object {}", h.id.0);
 }
 
-/// The number of the next message of a port. The RPC library knows from the number of the last one
-/// how many others are still being worked on, and keeps what belongs to the port until then.
-fn next(count: &AtomicU32) -> u32 {
-    count.fetch_add(1, AcqRel) + 1
+impl Message {
+    fn new(id: u32, kind: u16, data: Vec<u8>, port: &Arc<Port>, to: &Arc<Port>) -> Message {
+        Message {
+            id,
+            kind,
+            canceled: AtomicBool::new(false),
+            data,
+            from: (port.pid, 0),
+            port: port.clone(),
+            to: to.clone(),
+            context: 0,
+            waiter: None,
+            answer: Mutex::new(None),
+            view: None,
+            remote: AtomicU64::new(0),
+            handles: Mutex::default(),
+            token: Arc::new(Token::system()),
+            level: IMPERSONATION,
+            number: AtomicU32::new(0),
+        }
+    }
+    /// The kind that its receiver sees.
+    fn kind(&self) -> u16 {
+        if self.canceled.load(Relaxed) { CANCELED } else { self.kind }
+    }
+    /// Whether there has to be an answer.
+    fn asks(&self) -> bool {
+        matches!(self.kind & 0xFF, REQUEST | CONNECTION_REQUEST)
+    }
+    /// The receiver does not get the handles.
+    fn give_up(&self, t: &mut Tables) {
+        self.handles.lock().drain(..).for_each(|h| t.unref(h.id));
+    }
+    /// Ends the wait for an answer, if nothing else has. Without a thread that waits, the request
+    /// itself has to go back to its sender, and this is what gets there.
+    fn fail(&self, r: Status) -> Option<Arc<Message>> {
+        let mut answer = self.answer.lock();
+        if !self.asks() || answer.is_some() {
+            return None;
+        }
+        *answer = Some(Err(r));
+        if let Some(w) = &self.waiter {
+            w.bell.ring();
+            return None;
+        }
+        let mut back = Message::new(self.id, CANCELED, self.data.clone(), &self.to, &self.port);
+        back.context = self.context;
+        Some(back.into())
+    }
 }
 
 fn message_id() -> u32 {
@@ -235,15 +300,63 @@ fn message_id() -> u32 {
 }
 
 impl State {
-    /// The next message, if there is one. Numbered under the lock, so that the last one of a port
-    /// has the highest number. One that did not fit and was put back keeps its number.
-    fn take(&mut self) -> Option<Arc<Message>> {
-        let m = self.queue.pop_front()?;
-        if m.number.load(Relaxed) == 0 {
-            m.number.store(next(&m.count), Relaxed);
+    /// The next message, if there is one and it is not too long.
+    fn take(&mut self, room: Option<u64>) -> Result<Option<Arc<Message>>> {
+        let Some(m) = self.queue.front() else { return Ok(None) };
+        if room.is_some_and(|r| r < (HEADER + m.data.len()) as u64) {
+            return Err(BUFFER_TOO_SMALL);
         }
-        Some(m)
+        if m.asks() && !m.canceled.load(Relaxed) {
+            self.pending.insert(m.id, m.clone());
+        }
+        let m = self.queue.pop_front();
+        if m.as_ref().is_some_and(|m| m.kind == REFUSAL) { Err(REFUSED) } else { Ok(m) }
     }
+}
+
+/// Who has to hear that a message is in a queue now.
+struct News {
+    queue: Arc<Port>,
+    reader: Option<Arc<Thread>>,
+    completion: Option<(ObjId, u64)>,
+    callback: Option<(u64, u64)>,
+}
+impl News {
+    fn tell(self, t: &mut Tables) {
+        if let Some(r) = self.reader {
+            r.bell.ring();
+        }
+        if let Some((object, context)) = self.callback {
+            crate::km::notify_later(object, context);
+        }
+        if let Some((port, key)) = self.completion {
+            t.post(port, [key, 0, 0, 0]);
+        } else if let Some(id) = self.queue.id() {
+            t.changed(id);
+        }
+    }
+}
+
+/// Puts a message into the queue that its receiver reads, where it is counted.
+fn enqueue(m: &Arc<Message>) -> Result<News> {
+    let queue = m.to.queue().clone();
+    let mut s = queue.state.lock();
+    let gone = [&queue, &m.to].iter().any(|p| p.cut.load(Acquire));
+    match m.kind & 0xFF {
+        // What comes back to its sender belongs to what there was before that left.
+        CANCELED if queue.closed.load(Acquire) || m.to.closed.load(Acquire) => return Err(DISCONNECTED),
+        CANCELED => {}
+        REPLY | CONNECTION_REPLY | PORT_CLOSED | REFUSAL if gone => return Err(REQUEST_CANCELED),
+        REPLY | CONNECTION_REPLY | PORT_CLOSED | REFUSAL => {}
+        _ if gone || m.port.cut.load(Acquire) => return Err(DISCONNECTED),
+        _ if m.to.quiet.load(Acquire) => return Err(REQUESTS_NOT_ALLOWED),
+        _ => {}
+    }
+    m.number.store(m.to.count(), Relaxed);
+    s.queue.push_back(m.clone());
+    let (reader, completion, callback) = (s.readers.pop(), s.completion, s.callback);
+    drop(s);
+    Ok(News { queue, reader, completion, callback })
 }
 
 impl Port {
@@ -256,22 +369,21 @@ impl Port {
             waitable: AtomicBool::new(false),
             fetches: AtomicBool::new(false),
             pid,
+            quiet: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             max,
             kernel: of.as_ref().and_then(|p| p.kernel),
             // Servers may also accept a client through the port for another one.
             of: of.map(|p| p.queue().clone()),
             context: AtomicU64::new(0),
-            received: Arc::default(),
+            messages: AtomicU32::new(0),
             state: Mutex::default(),
         })
     }
-    /// The server's port for a client knows the server's name for it.
-    fn peer_context(&self) -> u64 {
-        self.state.lock().peer.upgrade().map_or(0, |p| p.context.load(Acquire))
-    }
-    /// What counts the messages sent through this port.
-    fn counter(&self) -> Arc<AtomicU32> {
-        self.state.lock().peer.upgrade().map_or_else(|| self.received.clone(), |p| p.received.clone())
+    /// The number of one more message for this port.
+    fn count(&self) -> u32 {
+        self.messages.fetch_add(1, AcqRel) + 1
     }
     fn id(&self) -> Option<ObjId> {
         self.id.load(Acquire).checked_sub(1).map(|i| ObjId(i as u32))
@@ -281,57 +393,22 @@ impl Port {
         self.of.as_ref().unwrap_or(self)
     }
     pub fn ready(self: &Arc<Self>) -> bool {
-        let s = self.queue().state.lock();
-        !s.queue.is_empty() || s.closed
+        let q = self.queue();
+        !q.state.lock().queue.is_empty() || q.closed.load(Acquire)
     }
-    fn push(self: &Arc<Self>, m: Arc<Message>) {
-        if let Some(s) = self.kernel {
-            s.take(&m.data);
-            return;
-        }
-        let (reader, completion, callback) = {
-            let mut s = self.state.lock();
-            if s.closed {
-                drop(s);
-                if let Some(w) = &m.waiter {
-                    *m.answer.lock() = Some(Err(DISCONNECTED));
-                    w.bell.ring();
-                }
-                return;
-            }
-            s.queue.push_back(m);
-            (s.readers.pop(), s.completion, s.callback)
-        };
-        let direct = reader.is_some();
-        if let Some(r) = reader {
-            r.bell.ring();
-        }
-        if let Some((port, key)) = completion {
-            tables().post(port, [key, 0, 0, 0]);
-        } else if !direct {
-            // It may be closed at any time without this lock.
-            let mut t = tables();
-            if let Some(id) = self.id() {
-                t.changed(id);
-            }
-        }
-        if let Some((object, context)) = callback {
-            crate::km::callback::notify(object, context, 0);
-        }
-    }
-    /// The next message; waits for one.
-    fn pop(&self, until: Option<Instant>, alertable: bool) -> Result<Arc<Message>> {
+    /// The next message, if it fits; waits for one.
+    fn pop(&self, room: Option<u64>, until: Option<Instant>, alertable: bool) -> Result<Arc<Message>> {
         let t = thread();
         loop {
             let count = t.bell.count();
             {
                 let mut s = self.state.lock();
                 s.readers.retain(|r| r.tid != t.tid);
-                if let Some(m) = s.take() {
+                if let Some(m) = s.take(room)? {
                     return Ok(m);
                 }
-                if s.closed {
-                    return Err(DISCONNECTED);
+                if self.closed.load(Acquire) {
+                    return Err(PORT_IS_CLOSED);
                 }
                 // Whoever is told of messages in another way comes for them only.
                 if s.completion.is_some() || self.waitable.load(Acquire) {
@@ -354,10 +431,29 @@ impl Port {
             if !t.sleep(count, until) {
                 let mut s = self.state.lock();
                 s.readers.retain(|r| r.tid != t.tid);
-                return s.take().ok_or(TIMEOUT);
+                return s.take(room)?.ok_or(TIMEOUT);
             }
         }
     }
+}
+
+/// Sends a message on its way to `m.to`.
+fn push(m: &Arc<Message>) -> Result<()> {
+    if let Some(s) = m.to.kernel {
+        s.take(&m.data);
+        return Ok(());
+    }
+    let mut news = enqueue(m).inspect_err(|_| m.give_up(&mut tables()))?;
+    let callback = news.callback.take();
+    match news.reader.take() {
+        // Who waits in a receive needs neither.
+        Some(r) if news.completion.is_none() => r.bell.ring(),
+        r => News { reader: r, ..news }.tell(&mut tables()),
+    }
+    if let Some((object, context)) = callback {
+        crate::km::callback::notify(object, context, 0);
+    }
+    Ok(())
 }
 
 /// The ports of the kernel, with their names.
@@ -373,12 +469,13 @@ pub fn services() -> [(Arc<Port>, &'static str); 2] {
 /// of the authority, which waits for that.
 fn join(server: &Arc<Port>, client: &Arc<Port>) -> Result<()> {
     let own = Port::new(server.max, Some(server.clone()));
-    link(&own, client);
+    link(&own, client)?;
     if server.kernel != Some(Service::Security) {
         kernel::kernel().ports.lock().push(own);
         return Ok(());
     }
-    let (back, m, _) = connect(r"\SeLsaCommandPort", 0x200, 0, vec![0; 0x18], Cargo::default(), false, None)?;
+    let back = Port::new(0x200, None);
+    let (m, _) = connect(&back, r"\SeLsaCommandPort", vec![0; 0x18], Cargo::default(), false, None)?;
     note!("the reference monitor asks for a connection, message {}", m.id);
     // Ends only know each other weakly, and these have no handles.
     kernel::kernel().ports.lock().extend([own, back]);
@@ -398,11 +495,39 @@ impl Service {
     }
 }
 
-fn link(a: &Arc<Port>, b: &Arc<Port>) {
-    for (a, b) in [(a, b), (b, a)] {
+/// Makes `server` the other end of a client, unless that has left.
+fn link(server: &Arc<Port>, client: &Arc<Port>) -> Result<()> {
+    for (a, b) in [(server, client), (client, server)] {
         let mut s = a.state.lock();
+        if a.cut.load(Acquire) {
+            return Err(REQUEST_CANCELED);
+        }
         s.peer = Arc::downgrade(b);
         s.connected = true;
+    }
+    Ok(())
+}
+
+/// Nobody waits any more for an answer to what was sent through `p`, and whoever reads it from now
+/// on finds it canceled. It stays in its queue, since it was counted. Returns what goes back.
+fn cancel(p: &Arc<Port>) -> Vec<Arc<Message>> {
+    let Some(peer) = p.state.lock().peer.upgrade() else { return vec![] };
+    let s = peer.queue().state.lock();
+    let ours = |m: &&Arc<Message>| Arc::ptr_eq(&m.port, p);
+    s.queue.iter().filter(ours).for_each(|m| m.canceled.store(true, Relaxed));
+    let lost: Vec<_> = s.queue.iter().chain(s.pending.values()).filter(ours).cloned().collect();
+    drop(s);
+    lost.iter().filter_map(|m| m.fail(MESSAGE_LOST)).collect()
+}
+
+/// Lets no more messages through. What was sent to this port can still be read, and the other end is
+/// not told before the port is closed.
+fn disconnect(p: &Arc<Port>) {
+    let s = p.queue().state.lock();
+    p.cut.store(true, Release);
+    drop(s);
+    for m in cancel(p) {
+        let _ = push(&m);
     }
 }
 
@@ -410,89 +535,42 @@ fn link(a: &Arc<Port>, b: &Arc<Port>) {
 pub fn closed(t: &mut Tables, p: &Arc<Port>) {
     // The id may soon be another object's.
     p.id.store(0, Release);
-    let (peer, readers, unread, pending) = {
+    let (lost, mut readers) = {
+        let mut s = p.queue().state.lock();
+        p.cut.store(true, Release);
+        p.closed.store(true, Release);
+        let own = |m: &Arc<Message>| p.of.is_none() || Arc::ptr_eq(&m.to, p);
+        let (mut lost, kept): (VecDeque<_>, _) = std::mem::take(&mut s.queue).into_iter().partition(own);
+        s.queue = kept;
+        lost.extend(s.pending.extract_if(|_, m| own(m)).map(|(_, m)| m));
+        (lost, s.readers.clone())
+    };
+    let (peer, connected) = {
         let mut s = p.state.lock();
-        s.closed = true;
-        s.connected = false;
-        let peer = std::mem::take(&mut s.peer).upgrade();
-        let (q, h) = (std::mem::take(&mut s.queue), std::mem::take(&mut s.pending));
         s.sections.clear();
-        (peer, std::mem::take(&mut s.readers), q, h)
+        readers.append(&mut s.readers);
+        (s.peer.upgrade(), s.connected)
     };
     readers.iter().for_each(|r| r.bell.ring());
-    let fail = |m: &Message| {
-        if let Some(w) = &m.waiter {
-            let mut a = m.answer.lock();
-            if a.is_none() {
-                *a = Some(Err(if m.kind & 0xFF == CONNECTION_REQUEST { REFUSED } else { DISCONNECTED }));
-            }
-            w.bell.ring();
+    let mut news = vec![];
+    for m in lost {
+        m.give_up(t);
+        news.extend(m.fail(if m.kind & 0xFF == CONNECTION_REQUEST { REFUSED } else { MESSAGE_LOST }));
+    }
+    // What goes back to a client that is gone is told of, but cannot be read.
+    let completion = p.state.lock().completion;
+    for _ in cancel(p) {
+        if let Some((port, key)) = completion {
+            t.post(port, [key, 0, 0, 0]);
         }
-    };
-    unread.iter().for_each(|m| fail(m));
-    pending.values().for_each(|m| fail(m));
-    let Some(peer) = peer else { return };
-    // Requests of the client that the server holds are answered by nobody any more.
-    if let Some(of) = &p.of {
-        let lost: Vec<_> = {
-            let mut s = of.state.lock();
-            let ids: Vec<u32> =
-                s.pending.iter().filter(|(_, m)| Arc::ptr_eq(&m.port, &peer)).map(|(i, _)| *i).collect();
-            let mut lost: Vec<_> = ids.iter().filter_map(|i| s.pending.remove(i)).collect();
-            s.queue.retain(|m| {
-                let own = Arc::ptr_eq(&m.port, &peer);
-                if own {
-                    lost.push(m.clone());
-                }
-                !own
-            });
-            lost
-        };
-        lost.iter().for_each(|m| fail(m));
     }
-    // A client that has left by itself is not told that the server left too: it may have given
-    // up what its messages are for.
-    if peer.of.is_none() && peer.state.lock().closed {
-        return;
+    if let Some(peer) = peer
+        && connected
+        && !peer.quiet.load(Acquire)
+    {
+        news.insert(0, Message::new(message_id(), PORT_CLOSED, vec![0; 8], p, &peer).into());
     }
-    let m = Arc::new(Message {
-        id: message_id(),
-        kind: PORT_CLOSED,
-        data: vec![0; 8],
-        from: (p.pid, 0),
-        port: p.clone(),
-        context: 0,
-        port_context: peer.context.load(Acquire),
-        waiter: None,
-        answer: Mutex::new(None),
-        view: None,
-        remote: AtomicU64::new(0),
-        handles: Mutex::default(),
-        token: Arc::new(Token::system()),
-        level: IMPERSONATION,
-        count: peer.received.clone(),
-        number: AtomicU32::new(0),
-    });
-    let to = peer.queue();
-    let (reader, completion) = {
-        let mut s = to.state.lock();
-        if peer.of.is_none() {
-            s.connected = false;
-        }
-        s.queue.push_back(m);
-        if let Some((object, context)) = s.callback {
-            crate::km::notify_later(object, context);
-        }
-        (s.readers.pop(), s.completion)
-    };
-    if let Some(r) = reader {
-        r.bell.ring();
-    }
-    if let Some((port, key)) = completion {
-        t.post(port, [key, 0, 0, 0]);
-    } else if let Some(id) = to.id() {
-        t.changed(id);
-    }
+    news.iter().filter_map(|m| enqueue(m).ok()).for_each(|n| n.tell(t));
 }
 
 fn port(h: u64) -> Result<Arc<Port>> {
@@ -735,31 +813,22 @@ fn deliver(
     Ok(remote)
 }
 
-fn new_message(p: &Arc<Port>, kind: u16, data: Vec<u8>, c: Cargo, wait: bool) -> Arc<Message> {
+fn new_message(p: &Arc<Port>, to: &Arc<Port>, kind: u16, data: Vec<u8>, c: Cargo, wait: bool) -> Arc<Message> {
     let t = thread();
     let (level, always) = {
         let s = p.state.lock();
         (s.client.level, s.client.token.clone())
     };
-    let level = c.token.as_ref().map_or(level, |t| t.level);
-    Arc::new(Message {
-        id: message_id(),
-        kind: if crate::km::is_guest() { kind } else { kind | FROM_KERNEL },
-        data,
-        from: (t.pid, t.tid),
-        port: p.clone(),
-        context: c.context,
-        port_context: p.peer_context(),
-        waiter: wait.then(|| t.clone()),
-        answer: Mutex::new(None),
-        view: c.view,
-        remote: AtomicU64::new(0),
-        handles: Mutex::new(c.handles),
-        token: c.token.or(always).unwrap_or_else(effective),
-        level,
-        count: p.counter(),
-        number: AtomicU32::new(0),
-    })
+    let kind = if crate::km::is_guest() { kind } else { kind | FROM_KERNEL };
+    let mut m = Message::new(message_id(), kind, data, p, to);
+    m.from = (t.pid, t.tid);
+    m.context = c.context;
+    m.waiter = wait.then(|| t.clone());
+    m.view = c.view;
+    m.handles = Mutex::new(c.handles);
+    m.level = c.token.as_ref().map_or(level, |t| t.level);
+    m.token = c.token.or(always).unwrap_or_else(effective);
+    m.into()
 }
 
 /// Waits for the answer to a synchronous request.
@@ -767,101 +836,107 @@ fn answer(m: &Message, until: Option<Instant>) -> Result<Answer> {
     let t = thread();
     loop {
         let count = t.bell.count();
-        if let Some(a) = m.answer.lock().take() {
-            return a;
+        let mut a = m.answer.lock();
+        match &*a {
+            // It stays, so that nobody answers after that.
+            Some(Err(e)) => return Err(*e),
+            Some(Ok(_)) => return a.take().unwrap(),
+            None => drop(a),
         }
         if t.dying() {
-            return Err(THREAD_IS_TERMINATING);
+            return give_up(m, THREAD_IS_TERMINATING);
         }
         if !t.sleep(count, until) {
-            return m.answer.lock().take().unwrap_or(Err(TIMEOUT));
+            return give_up(m, TIMEOUT);
         }
     }
 }
 
-/// The port that a message sent through `p` is queued on.
-fn destination(p: &Port) -> Result<Arc<Port>> {
-    let s = p.state.lock();
-    if !s.connected {
-        return Err(DISCONNECTED);
+/// Stops waiting for an answer, unless it has just come.
+fn give_up(m: &Message, r: Status) -> Result<Answer> {
+    if let Some(a) = m.answer.lock().replace(Err(r)) {
+        return a;
     }
-    let peer = s.peer.upgrade().ok_or(DISCONNECTED)?;
-    Ok(peer.of.clone().unwrap_or(peer))
+    let s = m.to.queue().state.lock();
+    s.queue.iter().filter(|o| o.id == m.id).for_each(|m| m.canceled.store(true, Relaxed));
+    Err(r)
+}
+
+/// The port that a message sent through `p` is for. It may also be written straight to the port that
+/// a server listens on: drivers do it, and servers that want to hear from themselves.
+fn other_end(p: &Arc<Port>) -> Result<Arc<Port>> {
+    let s = p.state.lock();
+    match s.peer.upgrade() {
+        Some(peer) if s.connected => Ok(peer),
+        None if p.of.is_none() && !s.connected => Ok(p.clone()),
+        _ => Err(DISCONNECTED),
+    }
 }
 
 /// Answers a message that was received through `p`.
 fn respond(p: &Arc<Port>, raw: Raw, c: Cargo) -> Result<()> {
     let m = p.queue().state.lock().pending.remove(&raw.id).ok_or(MISMATCH)?;
     let t = thread();
+    let mut answer = m.answer.lock();
+    if answer.is_some() {
+        drop(answer);
+        c.handles.iter().for_each(|h| tables().unref(h.id));
+        return Err(if m.waiter.is_some() && m.port.closed.load(Acquire) { INVALID_MESSAGE } else { REQUEST_CANCELED });
+    }
     if let Some(w) = &m.waiter {
-        let a = Answer { number: next(&m.port.received), kind: REPLY, data: raw.data, from: (t.pid, t.tid), handles: c.handles, view: c.view };
-        *m.answer.lock() = Some(Ok(a));
+        *answer = Some(Ok(Answer {
+            number: m.port.count(),
+            kind: REPLY,
+            data: raw.data,
+            from: (t.pid, t.tid),
+            handles: c.handles,
+            view: c.view,
+        }));
         w.bell.ring();
         return Ok(());
     }
-    let answer = Arc::new(Message {
-        id: m.id,
-        kind: REPLY,
-        data: raw.data,
-        from: (t.pid, t.tid),
-        port: p.clone(),
-        context: m.context,
-        port_context: p.peer_context(),
-        waiter: None,
-        answer: Mutex::new(None),
-        view: c.view,
-        remote: AtomicU64::new(0),
-        handles: Mutex::new(c.handles),
-        token: effective(),
-        level: IMPERSONATION,
-        count: m.port.received.clone(),
-        number: AtomicU32::new(0),
-    });
-    m.port.queue().push(answer);
-    Ok(())
+    drop(answer);
+    let mut a = Message::new(m.id, REPLY, raw.data, p, &m.port);
+    a.from = (t.pid, t.tid);
+    a.context = m.context;
+    a.view = c.view;
+    a.handles = Mutex::new(c.handles);
+    a.token = effective();
+    push(&a.into())
 }
 
 /// Sends a request and waits for the reply to it.
 fn call(p: &Arc<Port>, raw: Raw, c: Cargo, until: Option<Instant>) -> Result<(u32, u64, Answer)> {
-    let to = inbox(p)?;
     let context = c.context;
+    let to = other_end(p)?;
     if let Some(s) = to.kernel {
-        let a = Answer { number: next(&p.received), kind: REPLY, data: s.take(&raw.data), from: (SYSTEM_PROCESS, 0), handles: vec![], view: None };
+        let a = Answer { number: p.count(), kind: REPLY, data: s.take(&raw.data), from: (SYSTEM_PROCESS, 0), handles: vec![], view: None };
         return Ok((message_id(), context, a));
     }
-    let m = new_message(p, REQUEST | CONTINUATION, raw.data, c, true);
-    to.push(m.clone());
+    let m = new_message(p, &to, REQUEST | CONTINUATION, raw.data, c, true);
+    push(&m)?;
     Ok((m.id, context, answer(&m, until)?))
 }
 
-/// Receives a message into the guest's buffer.
-fn receive(p: &Arc<Port>, buf: u64, room: Option<u64>, attrs: u64, until: Option<Instant>, alertable: bool) -> Result<(Arc<Message>, u64)> {
-    let q = p.queue();
-    let m = q.pop(until, alertable)?;
-    let size = match write_message(buf, room, m.id, m.kind, m.from, &m.data) {
-        Ok(n) => n,
-        Err(e) => {
-            put_size_back(q, m.clone());
-            return Err(e);
-        }
-    };
+/// Receives a message into the guest's buffer, from the queue of `q`.
+fn receive(p: &Arc<Port>, q: &Arc<Port>, buf: u64, room: Option<u64>, attrs: u64, until: Option<Instant>, alertable: bool) -> Result<(Arc<Message>, u64)> {
+    let m = q.pop(room, until, alertable)?;
+    let kind = m.kind();
+    let size = write_message(buf, room, m.id, kind, m.from, &m.data)?;
+    if kind == CANCELED {
+        m.give_up(&mut tables());
+    }
     let handles = std::mem::take(&mut *m.handles.lock());
     // Only servers learn about tokens. Clients that ask do not even leave room for it: the RPC
     // library would have its stack overwritten.
     let server = p.of.is_some() || p.state.lock().peer.ptr_eq(&Weak::new());
     let token = server.then_some(&*m.token);
-    let remote = deliver(attrs, p, (m.port_context, m.context, m.id, m.number.load(Relaxed)), m.view.as_ref(), handles, token)?;
+    let remote = deliver(attrs, p, (m.to.context.load(Acquire), m.context, m.id, m.number.load(Relaxed)), m.view.as_ref().filter(|_| kind != CANCELED), handles, token)?;
     if remote != 0 {
         m.remote.store(remote, Release);
     }
-    if m.waiter.is_some() || m.kind & !FROM_KERNEL == REQUEST || m.kind & 0xFF == CONNECTION_REQUEST {
-        q.state.lock().pending.insert(m.id, m.clone());
-    }
-    note!("message {} type {:#x} of {:?}, {} bytes", m.id, m.kind, m.from, m.data.len());
+    note!("message {} type {:#x} of {:?}, {} bytes", m.id, kind, m.from, m.data.len());
     Ok((m, size))
-}
-fn put_size_back(q: &Port, m: Arc<Message>) {
-    q.state.lock().queue.push_front(m);
 }
 
 fn fits(p: &Arc<Port>, raw: &Raw) -> Result<()> {
@@ -894,45 +969,43 @@ fn post(p: &Arc<Port>, flags: u32, at: u64, raw: Raw, attrs: u64) -> Result<()> 
     if answers {
         return respond(p, raw, c);
     }
-    let kind = if flags & RELEASE_MESSAGE != 0 { DATAGRAM } else { REQUEST };
-    let to = inbox(p)?;
-    let m = new_message(p, kind, raw.data, c, false);
+    let kind = if flags & RELEASE_MESSAGE != 0 { DATAGRAM } else { REQUEST | CONTINUATION };
+    let m = new_message(p, &other_end(p)?, kind, raw.data, c, false);
     put(at + 0x18, m.id);
     // What the sender needs to cancel it. The RPC library waits for the number to appear.
     if let Some(a) = sent(attrs, ATTR_CONTEXT) {
         put(a + 16, [0, m.id, 0]);
     }
-    to.push(m);
-    Ok(())
+    push(&m)
 }
 
-/// Takes back a message that was sent through `p` and has no answer yet. The answer to one that the
-/// other side has read already goes nowhere.
-fn withdraw(p: &Arc<Port>, id: u32) -> Option<Arc<Message>> {
-    let to = inbox(p).ok()?;
-    let mut s = to.queue().state.lock();
-    let ours = |m: &Arc<Message>| m.id == id && Arc::ptr_eq(&m.port, p);
-    if let Some(i) = s.queue.iter().position(ours) {
-        return s.queue.remove(i);
+/// Takes back a message that was sent through `p` and has no answer yet. One that the other side has
+/// read already cannot be answered any more.
+fn withdraw(p: &Arc<Port>, id: u32) -> Result<Status> {
+    let to = other_end(p)?;
+    let (m, r) = {
+        let s = to.queue().state.lock();
+        let ours = |m: &&Arc<Message>| m.id == id && Arc::ptr_eq(&m.port, p);
+        if let Some(m) = s.queue.iter().find(ours) {
+            m.canceled.store(true, Relaxed);
+            (m.clone(), SUCCESS)
+        } else {
+            // The answer is on its way or has been read.
+            (s.pending.get(&id).filter(ours).cloned().ok_or(INVALID_MESSAGE)?, READ_ALREADY)
+        }
+    };
+    m.answer.lock().get_or_insert(Err(CANCELLED));
+    if let Some(w) = &m.waiter {
+        w.bell.ring();
     }
-    if s.pending.get(&id).is_some_and(ours) { s.pending.remove(&id) } else { None }
-}
-
-/// Where a message goes that may also be written straight to the port that a server listens
-/// on: drivers do it, and servers that want to hear from themselves.
-fn inbox(p: &Arc<Port>) -> Result<Arc<Port>> {
-    match destination(p) {
-        Err(_) if p.of.is_none() && p.state.lock().peer.upgrade().is_none() => Ok(p.clone()),
-        r => r,
-    }
+    Ok(r)
 }
 
 /// Sends a message of a driver's without waiting for anything.
 pub fn notify(p: &Arc<Port>, at: u64) -> Result<()> {
     let raw = read_message(at);
     note!("driver sends {} bytes", raw.data.len());
-    inbox(p)?.push(new_message(p, DATAGRAM, raw.data, Cargo::default(), false));
-    Ok(())
+    push(&new_message(p, &other_end(p)?, DATAGRAM, raw.data, Cargo::default(), false))
 }
 
 /// Sends a driver's request and writes the answer to `recv`, where `size` says there is room.
@@ -940,8 +1013,8 @@ pub fn request(p: &Arc<Port>, at: u64, recv: u64, size: u64, until: Option<Insta
     let raw = read_message(at);
     note!("driver asks with {} bytes {:02x?}", raw.data.len(), &raw.data[..raw.data.len().min(64)]);
     let room = (size != 0).then(|| unsafe { vm::read::<u64>(size) });
-    let m = new_message(p, REQUEST | CONTINUATION, raw.data, Cargo::default(), true);
-    inbox(p)?.push(m.clone());
+    let m = new_message(p, &other_end(p)?, REQUEST | CONTINUATION, raw.data, Cargo::default(), true);
+    push(&m)?;
     let a = answer(&m, until)?;
     let n = write_message(recv, room, m.id, a.kind, a.from, &a.data);
     put(size, (HEADER + a.data.len()) as u64);
@@ -976,11 +1049,11 @@ fn transact(cx: &mut Cx) -> Result<Status> {
     if recv != 0 {
         // Who is called for each message never waits for one.
         let until = if p.state.lock().callback.is_some() { Some(Instant::now()) } else { until };
-        match receive(&p, recv, room, rattrs, until, flags & WAIT_ALERTABLE != 0) {
+        match receive(&p, &p, recv, room, rattrs, until, flags & WAIT_ALERTABLE != 0) {
             Ok((_, n)) => put(psize, n),
             Err(s @ (TIMEOUT | USER_APC)) => return Ok(s),
             Err(BUFFER_TOO_SMALL) => {
-                let n = p.queue().state.lock().queue.front().map_or(0, |m| HEADER + m.data.len());
+                let n = p.state.lock().queue.front().map_or(0, |m| HEADER + m.data.len());
                 put(psize, n as u64);
                 return Err(BUFFER_TOO_SMALL);
             }
@@ -990,9 +1063,8 @@ fn transact(cx: &mut Cx) -> Result<Status> {
     Ok(SUCCESS)
 }
 
-/// Connects to a named port. Returns the client port and the request, which is answered or
-/// will be.
-fn connect(name: &str, max: u64, quality: u64, data: Vec<u8>, c: Cargo, wait: bool, until: Option<Instant>) -> Result<(Arc<Port>, Arc<Message>, Option<Answer>)> {
+/// Connects `p` to a named port. Returns the request, which is answered or will be.
+fn connect(p: &Arc<Port>, name: &str, data: Vec<u8>, c: Cargo, wait: bool, until: Option<Instant>) -> Result<(Arc<Message>, Option<Answer>)> {
     note!("connect to {name}");
     let server = {
         let mut t = tables();
@@ -1003,66 +1075,57 @@ fn connect(name: &str, max: u64, quality: u64, data: Vec<u8>, c: Cargo, wait: bo
             _ => return Err(OBJECT_TYPE_MISMATCH),
         }
     };
-    let p = Port::new(max as usize, None);
-    p.state.lock().client = Client::new(quality);
+    let kind = CONNECTION_REQUEST | CONTINUATION;
     if server.kernel.is_some() {
-        join(&server, &p)?;
-        let m = new_message(&p, CONNECTION_REQUEST, vec![], Cargo::default(), false);
-        let a = Answer { number: next(&p.received), kind: CONNECTION_REPLY, data, from: (SYSTEM_PROCESS, 0), handles: vec![], view: None };
-        return Ok((p, m, wait.then_some(a)));
+        join(&server, p)?;
+        let m = Message::new(message_id(), kind, vec![], p, &server);
+        let a = Answer { number: p.count(), kind: CONNECTION_REPLY, data, from: (SYSTEM_PROCESS, 0), handles: vec![], view: None };
+        return Ok((m.into(), wait.then_some(a)));
     }
-    let m = new_message(&p, CONNECTION_REQUEST | if wait { CONTINUATION } else { 0 }, data, c, wait);
-    server.push(m.clone());
-    let a = if wait { Some(answer(&m, until)?) } else { None };
-    Ok((p, m, a))
+    p.state.lock().peer = Arc::downgrade(&server);
+    let m = new_message(p, &server, kind, data, c, wait);
+    let a = push(&m).and_then(|_| if wait { answer(&m, until).map(Some) } else { Ok(None) });
+    // Who gave up cannot be accepted any more.
+    Ok((m, a.inspect_err(|_| disconnect(p))?))
 }
 
 fn accept(cx: &mut Cx, server: &Arc<Port>, request: u64, context: Option<u64>, yes: bool) -> Result<Option<Arc<Port>>> {
     let raw = read_message(request);
     let m = server.queue().state.lock().pending.remove(&raw.id).ok_or(MISMATCH)?;
     let t = thread();
-    let end = |r: Result<Answer>| match &m.waiter {
-        Some(w) => {
-            *m.answer.lock() = Some(r);
+    let end = |port: &Arc<Port>, r: Result<Vec<u8>>| {
+        let from = (t.pid, t.tid);
+        if let Some(w) = &m.waiter {
+            let mut answer = m.answer.lock();
+            if answer.is_none() {
+                let reply = |data| Answer { number: m.port.count(), kind: CONNECTION_REPLY, data, from, handles: vec![], view: None };
+                *answer = Some(r.map(reply));
+            }
             w.bell.ring();
+            return;
         }
-        None => {
-            let (kind, data) = match r {
-                Ok(a) => (a.kind, a.data),
-                Err(_) => (PORT_CLOSED, vec![]),
-            };
-            m.port.push(Arc::new(Message {
-                id: m.id,
-                kind,
-                data,
-                from: (t.pid, t.tid),
-                port: server.clone(),
-                context: m.context,
-                port_context: 0,
-                waiter: None,
-                answer: Mutex::new(None),
-                view: None,
-                remote: AtomicU64::new(0),
-                handles: Mutex::default(),
-                token: effective(),
-                level: IMPERSONATION,
-                count: m.port.received.clone(),
-                number: AtomicU32::new(0),
-            }));
-        }
+        let (kind, data) = r.map_or((REFUSAL, vec![]), |data| (CONNECTION_REPLY, data));
+        let mut a = Message::new(m.id, kind, data, port, &m.port);
+        a.from = from;
+        a.context = m.context;
+        a.token = effective();
+        // A client that has left since then does not need it.
+        let _ = push(&a.into());
     };
     if !yes {
-        end(Err(REFUSED));
+        end(server, Err(REFUSED));
         return Ok(None);
     }
     let p = Port::new(server.max, Some(server.clone()));
     p.fetches.store(server.fetches.load(Acquire), Release);
+    p.context.store(context.unwrap_or(0), Release);
+    link(&p, &m.port)?;
     let h = publish(&p, None, 0x1F_0001, 0)?;
-    p.context.store(context.unwrap_or(h), Release);
-    link(&p, &m.port);
+    if context.is_none() {
+        p.context.store(h, Release);
+    }
     cx.put(0, h);
-    let number = if m.waiter.is_some() { next(&m.port.received) } else { 0 };
-    end(Ok(Answer { number, kind: CONNECTION_REPLY, data: raw.data, from: (t.pid, t.tid), handles: vec![], view: None }));
+    end(&p, Ok(raw.data));
     Ok(Some(p))
 }
 
@@ -1070,7 +1133,7 @@ fn accept(cx: &mut Cx, server: &Arc<Port>, request: u64, context: Option<u64>, y
 fn alpc_connect(cx: &mut Cx, name: String, attrs: u64) -> Result<Status> {
     let (flags, msg, psize) = (cx.d(4), cx.a(6), cx.a(7));
     let (out, back, until) = (cx.a(8), cx.a(9), deadline(cx.a(10)));
-    let max = if attrs == 0 { 0x1000 } else { unsafe { vm::read(attrs + 0x10) } };
+    let max: u64 = if attrs == 0 { 0x1000 } else { unsafe { vm::read(attrs + 0x10) } };
     let wide = cx.name == "NtAlpcConnectPortEx";
     let room = (psize != 0).then(|| unsafe {
         if wide { vm::read::<u64>(psize) } else { vm::read::<u32>(psize).into() }
@@ -1081,8 +1144,11 @@ fn alpc_connect(cx: &mut Cx, name: String, attrs: u64) -> Result<Status> {
         None => Cargo::default(),
     };
     let wait = flags & SYNC_REQUEST != 0;
-    let (p, m, a) = connect(&name, max, if attrs == 0 { 0 } else { attrs + 4 }, data, c, wait, until)?;
+    let p = Port::new(max as usize, None);
     p.set(attrs);
+    p.quiet.store(attrs == 0 || unsafe { vm::read::<u32>(attrs) } & TAKES_REQUESTS == 0, Release);
+    p.state.lock().client = Client::new(if attrs == 0 { 0 } else { attrs + 4 });
+    let (m, a) = connect(&p, &name, data, c, wait, until)?;
     if let Some(a) = a {
         let n = write_message(msg, room.filter(|_| msg != 0), m.id, a.kind, a.from, &a.data)?;
         if wide { put(psize, n) } else { put(psize, n as u32) }
@@ -1115,7 +1181,9 @@ fn lpc_connect(cx: &mut Cx, server_view: usize) -> Result<Status> {
     if sv != 0 {
         put(sv + 8, [0u64, 0]);
     }
-    let (p, m, a) = connect(&name, 0x1000, cx.a(2), data, c, true, None)?;
+    let p = Port::new(0x1000, None);
+    p.state.lock().client = Client::new(cx.a(2));
+    let (m, a) = connect(&p, &name, data, c, true, None)?;
     if cv != 0 {
         put(cv + 0x20, [base, m.remote.load(Acquire)]);
     }
@@ -1161,11 +1229,11 @@ fn lpc_receive(cx: &mut Cx, until: Option<Instant>) -> Result<Status> {
     if answer != 0 {
         respond(&p, read_message(answer), Cargo::default())?;
     }
-    match receive(&p, buf, None, 0, until, false) {
+    match receive(&p, p.queue(), buf, None, 0, until, false) {
         Ok((m, _)) => {
             // Servers of the old kind, such as dwm, know the plain types only.
-            put(buf + 4, m.kind & !CONTINUATION);
-            put(context, m.port_context);
+            put(buf + 4, m.kind() & !CONTINUATION);
+            put(context, m.to.context.load(Acquire));
             Ok(SUCCESS)
         }
         Err(TIMEOUT) => Ok(TIMEOUT),
@@ -1198,8 +1266,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtAlpcSendWaitReceivePort", transact),
     ("NtAlpcDisconnectPort", |cx| {
-        let p = port(cx.a(0))?;
-        closed(&mut tables(), &p);
+        disconnect(&port(cx.a(0))?);
         Ok(SUCCESS)
     }),
     ("NtAlpcSetInformation", |cx| {
@@ -1241,7 +1308,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         match class {
             0 => {
                 let p = port(cx.a(0))?;
-                let b = Blob::default().d(0).d(p.received.load(Acquire)).q(p.context.load(Acquire));
+                let b = Blob::default().d(0).d(p.messages.load(Acquire)).q(p.context.load(Acquire));
                 reply(buf, len, ret, &b.0)
             }
             // Who is at the other end.
@@ -1271,15 +1338,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtAlpcCancelMessage", |cx| {
         let p = port(cx.a(0))?;
         let id: u32 = unsafe { vm::read(cx.a(2) + 0x14) };
-        let received = p.queue().state.lock().pending.remove(&id);
-        let Some(m) = received.or_else(|| withdraw(&p, id)) else {
-            // The answer is on its way or has been read.
-            return Err(INVALID_MESSAGE);
-        };
-        if let Some(w) = &m.waiter {
-            *m.answer.lock() = Some(Err(0xC000_0120));
-            w.bell.ring();
-        }
+        let Some(m) = p.queue().state.lock().pending.remove(&id) else { return withdraw(&p, id) };
+        m.fail(CANCELLED);
         Ok(SUCCESS)
     }),
     ("NtAlpcCreatePortSection", |cx| {
@@ -1388,7 +1448,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtSecureConnectPort", |cx| lpc_connect(cx, 5)),
     ("NtListenPort", |cx| {
         let p = port(cx.a(0))?;
-        receive(&p, cx.a(1), None, 0, None, false)?;
+        receive(&p, p.queue(), cx.a(1), None, 0, None, false)?;
         Ok(SUCCESS)
     }),
     ("NtAcceptConnectPort", lpc_accept),
@@ -1402,8 +1462,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtRequestPort", |cx| {
         let p = port(cx.a(0))?;
         let raw = read_message(cx.a(1));
-        destination(&p)?.push(new_message(&p, DATAGRAM, raw.data, Cargo::default(), false));
-        Ok(SUCCESS)
+        push(&new_message(&p, &other_end(&p)?, DATAGRAM, raw.data, Cargo::default(), false)).map(|_| SUCCESS)
     }),
     ("NtReplyPort", |cx| {
         respond(&port(cx.a(0))?, read_message(cx.a(1)), Cargo::default())?;
@@ -1427,46 +1486,73 @@ mod tests {
         let listening = port(None);
         let first = port(Some(listening.clone()));
         let (second, client) = (port(Some(first)), port(None));
-        link(&second, &client);
-        assert!(Arc::ptr_eq(&destination(&client).unwrap(), &listening));
+        link(&second, &client).unwrap();
+        assert!(Arc::ptr_eq(other_end(&client).unwrap().queue(), &listening));
     }
     #[test]
     fn kinds_in_messages() {
         assert_eq!(["File", "Event", "Process", "Token", "Job", "Timer"].map(|k| kind_code(&Object::Opaque(k))), [1, 0x10, 0x20, 0x200, 0x800, 0]);
     }
 
-    /// The count that the RPC library waits for before it gives up what belongs to a port.
+    /// The RPC library gives up what belongs to a port once it has received as many messages as were
+    /// counted when it disconnected, so there is no completion without a counted message, and none
+    /// is counted that cannot be received.
     #[test]
-    fn messages_are_numbered_when_taken() {
-        let (server, a, b) = (Port::with_owner(1, 0, None), Port::with_owner(1, 0, None), Port::with_owner(1, 0, None));
-        let message = |to: &Arc<Port>| {
-            Arc::new(Message {
-                id: 4,
-                kind: DATAGRAM,
-                data: vec![],
-                from: (1, 1),
-                port: server.clone(),
-                context: 0,
-                port_context: 0,
-                waiter: None,
-                answer: Mutex::new(None),
-                view: None,
-                remote: AtomicU64::new(0),
-                handles: Mutex::default(),
-                token: Arc::new(Token::system()),
-                level: IMPERSONATION,
-                count: to.received.clone(),
-                number: AtomicU32::new(0),
-            })
+    fn what_is_told_of_is_counted_and_stays() {
+        let new = |of| Port::with_owner(1, 0, of);
+        let listening = new(None);
+        let pair = || {
+            let (server, client) = (new(Some(listening.clone())), new(None));
+            link(&server, &client).unwrap();
+            (server, client)
         };
-        let mut s = server.state.lock();
-        s.queue.extend([message(&a), message(&b), message(&a), message(&a)]);
-        // One that is withdrawn is not missed, and one that is put back is not counted again.
-        s.queue.remove(2);
-        let first = s.take().unwrap();
-        s.queue.push_front(first);
-        let numbers: Vec<_> = std::iter::from_fn(|| s.take()).map(|m| m.number.load(Relaxed)).collect();
-        assert_eq!(numbers, [1, 1, 2]);
-        assert_eq!((a.received.load(Relaxed), b.received.load(Relaxed)), (2, 1));
+        let send = |from: &Arc<Port>, kind| enqueue(&Message::new(4, kind, vec![], from, &other_end(from).unwrap()).into());
+        let kinds = |p: &Arc<Port>| {
+            let mut s = p.state.lock();
+            std::iter::from_fn(|| s.take(None).unwrap()).map(|m| (m.kind(), m.number.load(Relaxed))).collect::<Vec<_>>()
+        };
+        let counted = |p: &Arc<Port>| p.messages.load(Relaxed);
+        listening.state.lock().completion = Some((ObjId(1), 7));
+        let (a, client) = pair();
+        let (b, other) = pair();
+
+        // Each port has its own numbers, and each message in the queue has somebody told of it.
+        for p in [&client, &other, &client, &client] {
+            assert!(send(p, DATAGRAM).unwrap().completion.is_some());
+        }
+        assert_eq!((counted(&a), counted(&b), listening.state.lock().queue.len()), (3, 1, 4));
+        disconnect(&a);
+        assert_eq!(send(&client, DATAGRAM).err(), Some(DISCONNECTED));
+        assert_eq!(send(&a, DATAGRAM).err(), Some(DISCONNECTED));
+        assert_eq!(counted(&a), 3);
+        assert_eq!(kinds(&listening), [(DATAGRAM, 1), (DATAGRAM, 1), (DATAGRAM, 2), (DATAGRAM, 3)]);
+
+        // What a client sent before it left is read as canceled.
+        send(&other, DATAGRAM).unwrap();
+        disconnect(&other);
+        assert_eq!(kinds(&listening), [(CANCELED, 2)]);
+
+        // A request comes back to who left, as part of what was counted by then.
+        let (c, last) = pair();
+        send(&last, REQUEST).unwrap();
+        send(&last, REQUEST).unwrap();
+        let first = listening.state.lock().take(None).unwrap().unwrap();
+        last.cut.store(true, Relaxed);
+        assert!(cancel(&last).iter().all(|m| enqueue(m).is_ok()));
+        assert_eq!((kinds(&last), kinds(&listening)), (vec![(CANCELED, 1), (CANCELED, 2)], vec![(CANCELED, 2)]));
+        assert!(first.answer.lock().is_some());
+        assert_eq!(send(&c, REPLY).err(), Some(REQUEST_CANCELED));
+        assert_eq!((counted(&c), counted(&last)), (2, 2));
+    }
+
+    #[test]
+    fn a_message_that_is_too_long_stays() {
+        let p = Port::with_owner(1, 0, None);
+        enqueue(&Message::new(4, REQUEST, vec![0; 8], &p, &p).into()).unwrap();
+        let mut s = p.state.lock();
+        assert_eq!(s.take(Some(0x2F)).err(), Some(BUFFER_TOO_SMALL));
+        assert!(s.pending.is_empty());
+        assert_eq!(s.take(Some(0x30)).unwrap().unwrap().id, 4);
+        assert!(s.pending.contains_key(&4));
     }
 }
