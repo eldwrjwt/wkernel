@@ -191,7 +191,7 @@ fn load(file: &str, base: u64) -> Result<Driver> {
 /// Where the functions are that have to do with licences. One may be in several parts.
 fn licences(pe: &Pe, m: &[u8]) -> Vec<(u32, u32)> {
     let all = arch::functions(m, pe.dirs.get(3).copied().unwrap_or_default());
-    let tagged = |f: &&arch::Part| m[f.start as usize..f.end as usize].windows(4).any(|w| w == LICENCE);
+    let tagged = |f: &&arch::Part| places(&m[f.start as usize..f.end as usize], &LICENCE).next().is_some();
     let of: HashSet<u32> = all.iter().filter(tagged).map(|f| f.function).collect();
     all.iter().filter(|f| of.contains(&f.function)).map(|f| (f.start, f.end)).collect()
 }
@@ -201,26 +201,47 @@ fn licences(pe: &Pe, m: &[u8]) -> Vec<(u32, u32)> {
 /// of what belongs to user mode. Functions that have to do with licences are not to be changed;
 /// `seh::fault` carries out their reads.
 fn share_data(pe: &Pe, m: &mut [u8], licence: &[(u32, u32)]) {
-    const HIGH: [u8; 6] = [0, 0, 0x80, 0xF7, 0xFF, 0xFF];
     for s in pe.sections.iter().filter(|s| s.flags & 0x2000_0000 != 0) {
         let end = (s.rva as usize + s.vsize as usize).min(m.len());
-        let mut at = s.rva as usize;
-        while at + 8 <= end {
-            if let Some(l) = licence.iter().find(|l| (l.0 as usize..l.1 as usize).contains(&at)) {
-                at = l.1 as usize;
-            } else if m[at + 2..at + 8] == HIGH && m[at + 1] < 0x10 {
-                let v = crate::boot::SHARED_DATA + u64::from(u16::from_le_bytes([m[at], m[at + 1]]));
-                m[at..at + 8].copy_from_slice(&v.to_le_bytes());
-                at += 8;
-            } else if matches!(m[at..at + 8], [0, 0, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0] | [0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0x7F, 0, 0]) {
-                let v = crate::vm::GUEST_END - u64::from(m[at] == 0xFF);
-                m[at..at + 8].copy_from_slice(&v.to_le_bytes());
-                at += 8;
-            } else {
-                at += 1;
-            }
+        if let Some(code) = m.get_mut(s.rva as usize..end) {
+            lower(code, |at| licence.iter().any(|l| (l.0..l.1).contains(&(s.rva + at as u32))));
         }
     }
+}
+/// Puts the guest's addresses into code, except where it is not to be changed.
+fn lower(code: &mut [u8], fixed: impl Fn(usize) -> bool) {
+    // The upper halves of both are rare, and quick to find.
+    let halves = [[0x80, 0xF7, 0xFF, 0xFF], [0xFF, 0x7F, 0, 0]];
+    let mut all: Vec<usize> = halves.iter().flat_map(|h| places(code, h)).filter_map(|at| at.checked_sub(4)).collect();
+    all.sort_unstable();
+    let mut free = 0;
+    for at in all.into_iter().filter(|at| !fixed(*at)) {
+        if at < free {
+            continue;
+        }
+        let v = match code[at..at + 8] {
+            [a, b @ ..0x10, 0, 0, 0x80, ..] => crate::boot::SHARED_DATA + u64::from(u16::from_le_bytes([a, b])),
+            [0, 0, 0xFF, 0xFF, 0xFF, ..] => crate::vm::GUEST_END,
+            [0xFF, 0xFF, 0xFE, 0xFF, 0xFF, ..] => crate::vm::GUEST_END - 1,
+            _ => continue,
+        };
+        code[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        free = at + 8;
+    }
+}
+/// Where these bytes are.
+fn places<'a>(m: &'a [u8], what: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let rest = m.get(from..)?;
+        let p = unsafe { libc::memmem(rest.as_ptr().cast(), rest.len(), what.as_ptr().cast(), what.len()) };
+        if p.is_null() {
+            return None;
+        }
+        let at = from + (p as usize - rest.as_ptr() as usize);
+        from = at + 1;
+        Some(at)
+    })
 }
 
 fn ordinals(pe: &Pe, m: &[u8]) -> Result<Vec<u32>> {
@@ -470,4 +491,20 @@ pub fn init() -> Result<bool> {
     }
     let _ = DRIVERS.set(all);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_in_code_become_the_guests() {
+        let code = |w: &[u64]| [&[0x48, 0xB8][..], &w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()].concat();
+        let (shared, end) = (0xFFFF_F780_0000_0000u64, 0x7FFF_FFFF_0000u64);
+        let others = [shared + 0x1000, 0xFFFF_F781_0000_0000, end + 1, end - 2, 0x7FFF_0000_0000];
+        let mut c = code(&[&[shared + 0x320, end, end - 1, shared][..], &others].concat());
+        lower(&mut c, |at| at == 26);
+        let (s, e) = (crate::boot::SHARED_DATA, crate::vm::GUEST_END);
+        assert!(c == code(&[&[s + 0x320, e, e - 1, shared][..], &others].concat()));
+    }
 }

@@ -240,8 +240,8 @@ fn key(m: &std::fs::Metadata) -> Key {
 pub struct Images {
     /// Each with the time of the last change to its file.
     all: HashMap<Key, ((i64, i64), Arc<Image>)>,
-    /// How many are laying out an image of a file.
-    making: HashMap<Key, usize>,
+    /// Files of which an image is being laid out, each with the host's id of the process.
+    making: Vec<(Key, u32)>,
     /// How many have a file open for writing.
     writers: HashMap<Key, usize>,
 }
@@ -255,44 +255,46 @@ impl Images {
     }
 }
 
-/// One that is counted in a table of `Images`.
-struct Count {
-    images: &'static Mutex<Images>,
-    table: fn(&mut Images) -> &mut HashMap<Key, usize>,
-    key: Key,
-}
-impl Count {
-    fn new(images: &'static Mutex<Images>, all: &mut Images, table: fn(&mut Images) -> &mut HashMap<Key, usize>, key: Key) -> Count {
-        *table(all).entry(key).or_default() += 1;
-        Count { images, table, key }
+/// Exists while an image of a file is being laid out.
+struct Making(&'static Mutex<Images>, Key);
+impl Drop for Making {
+    fn drop(&mut self) {
+        let (mut all, me) = (self.0.lock(), (self.1, std::process::id()));
+        if let Some(i) = all.making.iter().position(|m| *m == me) {
+            all.making.swap_remove(i);
+        }
     }
 }
-impl Drop for Count {
+/// To be called for a process that is gone from the host: it may have been killed at it.
+pub fn process_gone(host: u32) {
+    kernel().images.lock().making.retain(|m| m.1 != host);
+}
+
+/// Exists while a file is open for writing or has a view that can be written to.
+pub struct Writer(&'static Mutex<Images>, Key);
+impl Writer {
+    pub fn is_for(&self, m: &std::fs::Metadata) -> bool {
+        self.1 == key(m)
+    }
+    /// Not possible while the file is in use as an image.
+    fn new(images: &'static Mutex<Images>, m: &std::fs::Metadata) -> Result<Writer> {
+        let (mut all, key) = (images.lock(), key(m));
+        if all.making.iter().any(|m| m.0 == key) || all.all.get(&key).is_some_and(|(_, i)| Arc::strong_count(i) > 1) {
+            return Err(SHARING_VIOLATION);
+        }
+        all.all.remove(&key);
+        *all.writers.entry(key).or_default() += 1;
+        Ok(Writer(images, key))
+    }
+}
+impl Drop for Writer {
     fn drop(&mut self) {
-        let mut all = self.images.lock();
-        if let Entry::Occupied(mut n) = (self.table)(&mut all).entry(self.key) {
+        if let Entry::Occupied(mut n) = self.0.lock().writers.entry(self.1) {
             *n.get_mut() -= 1;
             if *n.get() == 0 {
                 n.remove();
             }
         }
-    }
-}
-
-/// Exists while a file is open for writing or has a view that can be written to.
-pub struct Writer(Count);
-impl Writer {
-    pub fn is_for(&self, m: &std::fs::Metadata) -> bool {
-        self.0.key == key(m)
-    }
-    /// Not possible while the file is in use as an image.
-    fn new(images: &'static Mutex<Images>, m: &std::fs::Metadata) -> Result<Writer> {
-        let (mut all, key) = (images.lock(), key(m));
-        if all.making.contains_key(&key) || all.all.get(&key).is_some_and(|(_, i)| Arc::strong_count(i) > 1) {
-            return Err(SHARING_VIOLATION);
-        }
-        all.all.remove(&key);
-        Ok(Writer(Count::new(images, &mut all, |a| &mut a.writers, key)))
     }
 }
 /// To be had before a file is opened for writing.
@@ -322,7 +324,8 @@ fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
             return Ok(i);
         }
         let written = all.writers.contains_key(&key);
-        (Count::new(images, &mut all, |a| &mut a.making, key), written)
+        all.making.push((key, std::process::id()));
+        (Making(images, key), written)
     };
     let (view, copy);
     let data = if written {
@@ -627,7 +630,9 @@ mod tests {
     #[test]
     fn a_file_is_either_written_to_or_an_image() {
         let images: &'static Mutex<Images> = Box::leak(Box::default());
-        let path = std::env::temp_dir().join(format!("wkernel-image-{}", std::process::id()));
+        // Where code can be mapped from, whatever the temporary directory is.
+        let memory = memfd(0).unwrap();
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", memory.as_raw_fd()));
         let mut f = program();
         // Without relocations it goes where it says.
         f[0x58 + 112 + 44] = 0;
@@ -657,6 +662,5 @@ mod tests {
         drop(i);
         drop(Writer::new(images, &m).unwrap());
         assert!(images.lock().all.is_empty() && images.lock().writers.is_empty());
-        std::fs::remove_file(&path).unwrap();
     }
 }

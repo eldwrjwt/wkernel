@@ -8,29 +8,47 @@ use std::{
 };
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
-pub type Index = (SystemTime, HashMap<String, String>);
+type Index = (SystemTime, HashMap<String, String>);
+
+/// What is known of the host's directories.
+#[derive(Default)]
+pub struct Names {
+    /// Names without regard to case, from when the directory had that time of change.
+    indexes: HashMap<PathBuf, Index>,
+    /// Where directories are, by the path on the drive as it was given. They may have moved.
+    places: HashMap<String, PathBuf>,
+}
 
 pub fn set_root(p: &Path) {
     let _ = ROOT.set(p.to_path_buf());
 }
 
 /// The host's name for `name` in `dir`, from an index that is rebuilt when `dir` changes.
-fn lookup(dir: &Path, name: &str) -> Option<String> {
+/// An error if there is no such directory.
+pub fn lookup(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
     if dir.join(name).symlink_metadata().is_ok() {
-        return Some(name.into());
+        return Ok(Some(name.into()));
     }
-    let stamp = dir.metadata().and_then(|m| m.modified()).ok()?;
-    let mut all = crate::kernel::kernel().names.lock();
+    let stamp = dir.metadata()?.modified()?;
+    let all = &mut crate::kernel::kernel().names.lock().indexes;
     if all.get(dir).is_none_or(|(t, _)| *t != stamp) {
         let names = dir
-            .read_dir()
-            .ok()?
+            .read_dir()?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .map(|n| (n.to_lowercase(), n))
             .collect();
         all.insert(dir.into(), (stamp, names));
     }
-    all[dir].1.get(&name.to_lowercase()).cloned()
+    Ok(all[dir].1.get(&name.to_lowercase()).cloned())
+}
+
+/// The directory at the end of a path on the drive.
+fn walk(parts: &[&str]) -> Result<PathBuf> {
+    let mut p = ROOT.get().expect("root is set").clone();
+    for c in parts {
+        p.push(lookup(&p, c).ok().flatten().ok_or(OBJECT_PATH_NOT_FOUND)?);
+    }
+    Ok(p)
 }
 
 /// The name of the volume that does not depend on drive letters.
@@ -69,7 +87,6 @@ pub fn resolve(nt: &str) -> Result<PathBuf> {
         return Err(BAD_NETWORK_PATH);
     }
     let rest = on_drive(nt).ok_or_else(|| ob::missing(nt))?;
-    let mut p = ROOT.get().expect("root is set").clone();
     let mut parts: Vec<&str> = vec![];
     for c in rest.split('\\').filter(|c| !c.is_empty() && *c != ".") {
         match c {
@@ -82,14 +99,25 @@ pub fn resolve(nt: &str) -> Result<PathBuf> {
     if !rest.starts_with('\\') && parts.first().is_some_and(|c| c.eq_ignore_ascii_case("systemroot")) {
         parts[0] = "Windows";
     }
-    let n = parts.len();
-    for (i, c) in parts.into_iter().enumerate() {
-        match lookup(&p, c) {
-            Some(real) => p.push(real),
-            None if i + 1 == n => p.push(c),
-            None => return Err(OBJECT_PATH_NOT_FOUND),
-        }
+    let Some((name, dir)) = parts.split_last() else { return walk(&[]) };
+    let key = dir.join("\\");
+    let names = || crate::kernel::kernel().names.lock();
+    let known = names().places.get(&key).cloned();
+    if let Some(mut p) = known
+        && let Ok(real) = lookup(&p, name)
+    {
+        p.push(real.as_deref().unwrap_or(name));
+        return Ok(p);
     }
+    let mut p = walk(dir)?;
+    let real = lookup(&p, name).ok().flatten();
+    let places = &mut names().places;
+    // Many programs make directories with names that come only once.
+    if places.len() >= 10_000 {
+        places.clear();
+    }
+    places.insert(key, p.clone());
+    p.push(real.as_deref().unwrap_or(name));
     Ok(p)
 }
 

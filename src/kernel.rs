@@ -44,7 +44,7 @@ pub struct Kernel {
     /// package is its place, from one.
     pub packages: Mutex<Vec<(crate::nt::token::Sid, Vec<ObjId>)>>,
     pub logons: Mutex<Vec<crate::nt::token::Linked>>,
-    pub names: Mutex<HashMap<PathBuf, crate::fs::Index>>,
+    pub names: Mutex<crate::fs::Names>,
     pub images: Mutex<crate::nt::section::Images>,
     /// Images are placed from here down, at one address for all processes.
     pub next_image: AtomicU64,
@@ -655,6 +655,7 @@ fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
 /// Frees what a process that is gone from the host had.
 fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     crate::stack::reclaim(host);
+    crate::nt::section::process_gone(host);
     let mut t = tables();
     let Some(p) = t.processes.values().find(|p| p.host.load(Acquire) == host).cloned() else { return };
     if libc::WIFSIGNALED(wait_status) {

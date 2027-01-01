@@ -757,12 +757,17 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
         note!("pattern {pattern}");
         let pattern: Vec<char> = if pattern.is_empty() { vec!['*'] } else { pattern.chars().collect() };
         let ok = |n: &String| fits(&pattern, &n.chars().collect::<Vec<_>>());
-        let mut names: Vec<String> = std::fs::read_dir(&f.host)
-            .map_err(|_| ACCESS_DENIED)?
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(ok)
-            .collect();
-        names.sort_by_key(|n| n.to_uppercase());
+        let names: Vec<String> = if pattern.iter().any(|c| "*?<>\"/".contains(*c)) {
+            let all = std::fs::read_dir(&f.host).map_err(|_| ACCESS_DENIED)?;
+            let mut names: Vec<_> = all.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(ok).collect();
+            names.sort_by_key(|n| n.to_uppercase());
+            names
+        } else {
+            // One name does not need the others.
+            let name: String = pattern.iter().collect();
+            let found = fs::lookup(&f.host, &name).map_err(|_| ACCESS_DENIED)?;
+            found.into_iter().filter(|n| !matches!(n.as_str(), "." | "..")).collect()
+        };
         let dots = [".", ".."].map(String::from).into_iter().filter(ok);
         *g = Some((dots.chain(names).collect(), 0));
     }
