@@ -663,6 +663,8 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     t.processes.remove(&p.pid);
     t.changed(id);
     t.unref(id);
+    drop(t);
+    crate::nt::apphive::settle();
 }
 
 pub fn end_thread(t: &mut Tables, th: &Thread, code: u32) {

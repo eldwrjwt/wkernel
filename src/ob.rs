@@ -61,6 +61,8 @@ pub enum Object {
     AppKey(u32, Arc<()>),
     Transaction(Arc<crate::nt::keywatch::Transaction>),
     Token(Arc<crate::nt::token::Token>),
+    /// A query for performance counters.
+    Counters(Arc<crate::nt::pcw::Query>),
     /// A registration with event tracing, or one who listens to a session.
     Trace(&'static str),
     /// A kind that exists only so that the guest has a handle to it.
@@ -96,6 +98,7 @@ impl Object {
             Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => "Key",
             Object::Transaction(t) => t.kind(),
             Object::Token(_) => "Token",
+            Object::Counters(_) => crate::nt::pcw::KIND,
             Object::Opaque(k) | Object::Driver(k) | Object::Trace(k) | Object::Held(k, _) => k,
         }
     }
@@ -502,7 +505,11 @@ impl Tables {
                 Object::Query(q) => crate::nt::devquery::closed(self, &q),
                 Object::Software(m) => crate::nt::swdevice::closed(&m),
                 Object::File(f) => crate::nt::file::closed(self, &f),
-                Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => crate::nt::keywatch::closed(self, id),
+                Object::Key(_) | Object::TransactedKey(..) => crate::nt::keywatch::closed(self, id),
+                Object::AppKey(..) => {
+                    crate::nt::keywatch::closed(self, id);
+                    crate::nt::apphive::closed();
+                }
                 Object::Transaction(t) => crate::nt::keywatch::abandoned(&t),
                 Object::Job(j) => crate::nt::job::closed(&j),
                 Object::Held(_, h) => h.end(),
@@ -1072,7 +1079,7 @@ mod tests {
         for d in [r"\??", r"\Device"] {
             t.add(Object::Directory { path: d.into() }, Some(d));
         }
-        assert_eq!(t.missing(r"\Device\PcwDrv"), OBJECT_NAME_NOT_FOUND);
+        assert_eq!(t.missing(r"\Device\Missing"), OBJECT_NAME_NOT_FOUND);
         assert_eq!(t.missing(r"\??\D:"), OBJECT_NAME_NOT_FOUND);
         assert_eq!(t.missing(r"\??\D:\file"), OBJECT_PATH_NOT_FOUND);
     }

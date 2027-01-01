@@ -32,9 +32,12 @@ fn parse(line: &str, tick: u64) -> Option<Usage> {
     })
 }
 
+/// The host's tick in units of 100 ns.
+fn tick() -> u64 {
+    10_000_000 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64
+}
 fn read(path: &str) -> Usage {
-    let tick = 10_000_000 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-    std::fs::read_to_string(path).ok().and_then(|s| parse(&s, tick)).unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|s| parse(&s, tick())).unwrap_or_default()
 }
 
 pub fn of_process(p: &Process) -> Usage {
@@ -62,6 +65,50 @@ fn in_process(t: &Thread, host: u32) -> Usage {
 pub fn at_end(u: &libc::rusage) -> [u64; 3] {
     let time = |t: libc::timeval| t.tv_sec as u64 * 10_000_000 + t.tv_usec as u64 * 10;
     [crate::fs::nt_time(std::time::SystemTime::now()), time(u.ru_stime), time(u.ru_utime)]
+}
+
+/// How a processor has spent its time, in units of 100 ns.
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+pub struct Times {
+    pub idle: u64,
+    pub user: u64,
+    /// With the two below.
+    pub kernel: u64,
+    /// The part of `user` at low priority.
+    pub low: u64,
+    pub interrupt: u64,
+    pub deferred: u64,
+}
+
+/// From the lines of the processors in `/proc/stat`, whose times are in ticks.
+fn times(text: &str, tick: u64) -> Vec<Times> {
+    let line = |l: &str| {
+        // User, nice, system, idle, waiting for a disk, interrupts, deferred.
+        let f: Vec<u64> = l.split_whitespace().skip(1).map_while(|v| v.parse().ok()).map(|v: u64| v * tick).collect();
+        let &[user, low, system, idle, disk, interrupt, deferred, ..] = &f[..] else { return None };
+        let kernel = system + interrupt + deferred;
+        Some(Times { idle: idle + disk, user: user + low, kernel, low, interrupt, deferred })
+    };
+    // The first line is the sum of all.
+    text.lines().skip(1).take_while(|l| l.starts_with("cpu")).filter_map(line).collect()
+}
+
+/// As many as the guest has.
+pub fn of_processors() -> Vec<Times> {
+    let mut v = std::fs::read_to_string("/proc/stat").map_or(vec![], |s| times(&s, tick()));
+    v.resize(super::sysinfo::processors() as usize, Times::default());
+    v
+}
+
+/// The nominal speed of the processors.
+pub fn megahertz() -> u32 {
+    static SPEED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SPEED.get_or_init(|| {
+        let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let line = text.lines().find(|l| l.starts_with("cpu MHz"));
+        let value = line.and_then(|l| l.split_once(':')?.1.trim().parse::<f64>().ok());
+        value.map_or(2000, |v| v as u32)
+    })
 }
 
 /// Processor time in nanoseconds, which here are the cycles that are counted.
@@ -141,6 +188,11 @@ pub fn list(buf: u64, extended: bool) -> Blob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn times_of_processors() {
+        let v = times("cpu  9 9 9 9 9 9 9 0 0 0\ncpu0 1 2 3 4 5 6 7 0 0 0\ncpu1 x\nintr 5 1", 10);
+        assert_eq!(v, [Times { idle: 90, user: 30, kernel: 160, low: 20, interrupt: 60, deferred: 70 }]);
+    }
     #[test]
     fn host_line() {
         let l = "12 (a) b) S 1 2 3 4 5 6 100 7 20 8 30 40 9 9 20 0 3 0 555 8192 2 18446744073709551615 1";

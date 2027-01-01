@@ -36,12 +36,18 @@ fn lookup(dir: &Path, name: &str) -> Option<String> {
 /// The name of the volume that does not depend on drive letters.
 pub const VOLUME: &str = r"\??\Volume{1d00c0de-0000-0000-0000-100000000000}";
 
-/// Files go by the drive letter, whatever name of the volume they were opened by.
+/// Files go by the drive letter, whatever name of the volume or of Windows' directory they were
+/// opened by.
 pub fn by_letter(nt: String) -> String {
-    match nt.get(..VOLUME.len()) {
-        Some(p) if p.eq_ignore_ascii_case(VOLUME) => format!(r"\??\C:{}", &nt[VOLUME.len()..]),
-        _ => nt,
+    for (start, letter) in [(VOLUME, r"\??\C:"), (r"\SystemRoot", r"\??\C:\Windows")] {
+        if let Some((p, rest)) = nt.split_at_checked(start.len())
+            && p.eq_ignore_ascii_case(start)
+            && (rest.is_empty() || rest.starts_with('\\'))
+        {
+            return format!("{letter}{rest}");
+        }
     }
+    nt
 }
 
 /// Strips the namespace prefix: what is left starts with `\` and is relative to C:.
@@ -57,6 +63,11 @@ pub fn on_drive(nt: &str) -> Option<&str> {
 
 /// The host path of an NT path. The last component may be missing; then it is as given.
 pub fn resolve(nt: &str) -> Result<PathBuf> {
+    // There is no way to other machines; see nt/redirector.rs.
+    let of = |p: &str| nt.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
+    if [r"\??\UNC\", r"\Device\Mup\", r"\Device\LanmanRedirector\"].into_iter().any(of) {
+        return Err(BAD_NETWORK_PATH);
+    }
     let rest = on_drive(nt).ok_or_else(|| ob::missing(nt))?;
     let mut p = ROOT.get().expect("root is set").clone();
     let mut parts: Vec<&str> = vec![];
@@ -86,4 +97,16 @@ pub fn resolve(nt: &str) -> Result<PathBuf> {
 pub fn nt_time(t: SystemTime) -> u64 {
     let d = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     d.as_nanos() as u64 / 100 + 116_444_736_000_000_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::by_letter;
+    #[test]
+    fn files_go_by_the_drive_letter() {
+        let f = |s: &str| by_letter(s.into());
+        assert_eq!(f(r"\systemroot\Prefetch"), r"\??\C:\Windows\Prefetch");
+        assert_eq!(f(&format!(r"{}\a", super::VOLUME)), r"\??\C:\a");
+        assert_eq!(f(r"\SystemRootX\a"), r"\SystemRootX\a");
+    }
 }

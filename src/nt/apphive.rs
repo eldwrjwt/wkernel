@@ -12,7 +12,10 @@ use crate::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 use wk_registry::{KeyId, Registry, utf16};
 
@@ -25,6 +28,7 @@ pub struct AppHive {
     root: KeyId,
     file: PathBuf,
     alone: bool,
+    writes: bool,
     used: Weak<()>,
 }
 
@@ -43,18 +47,60 @@ pub fn used(h: u64) -> Option<Arc<()>> {
     }
 }
 
-/// Unmounts what is not used any more. That happens with the next load, so that closing a key
-/// needs neither the registry nor a file.
+/// Set when a key of such a hive was closed, which may have been the last.
+static LEFT: AtomicBool = AtomicBool::new(false);
+
+pub fn closed() {
+    LEFT.store(true, Relaxed);
+}
+/// After keys were closed: hives that nobody uses go back into their files. The caller holds no
+/// locks.
+pub fn settle() {
+    if LEFT.load(Relaxed) && LEFT.swap(false, Relaxed) {
+        leave(&mut registry(), &mut kernel().app_hives.lock());
+    }
+}
+
+/// Writes the hive of the key with the handle `h` to its file.
+pub fn flush(h: u64) {
+    let Some(used) = used(h) else { return };
+    let r = registry();
+    let all = kernel().app_hives.lock();
+    let same = |a: &&AppHive| a.writes && Weak::ptr_eq(&a.used, &Arc::downgrade(&used));
+    if let Some(a) = all.iter().find(same) {
+        registry::write_back(&r, a.root, &a.file);
+    }
+}
+
+/// Unmounts a hive. It is in its file before it is gone here.
+fn unmount(r: &mut Registry, h: &AppHive) -> Result<()> {
+    if h.writes {
+        registry::write_back(r, h.root, &h.file);
+    }
+    let name = r.key_path(h.root).map_err(registry::status)?;
+    r.unload_hive(h.root).map_err(registry::status)?;
+    registry::list(r, &name, None);
+    Ok(())
+}
+
+/// Unmounts what is not used any more.
 fn leave(r: &mut Registry, all: &mut Vec<AppHive>) {
     for h in all.extract_if(.., |h| h.used.strong_count() == 0) {
-        registry::keep(r, h.root, &h.file);
-        if let Ok(name) = r.key_path(h.root) {
-            registry::list(r, &name, None);
-        }
-        if let Err(e) = r.unload_hive(h.root) {
-            gap!("cannot unmount {}: {e:?}", h.file.display());
+        if let Err(e) = unmount(r, &h) {
+            gap!("cannot unmount {}: {e:#x}", h.file.display());
         }
     }
+}
+
+/// Unmounts the hive whose root is `k`, although keys of it may be open, if it is one of these.
+pub fn unload(r: &mut Registry, k: KeyId) -> Result<bool> {
+    unload_from(r, &mut kernel().app_hives.lock(), k)
+}
+fn unload_from(r: &mut Registry, all: &mut Vec<AppHive>, k: KeyId) -> Result<bool> {
+    let Some(i) = all.iter().position(|h| h.root == k) else { return Ok(false) };
+    unmount(r, &all[i])?;
+    all.remove(i);
+    Ok(true)
 }
 
 fn mount(r: &mut Registry, all: &mut Vec<AppHive>, name: &str, file: &Path, flags: u32) -> Result<(KeyId, Arc<()>)> {
@@ -72,7 +118,7 @@ fn mount(r: &mut Registry, all: &mut Vec<AppHive>, name: &str, file: &Path, flag
     }
     let root = registry::mount_at(r, &utf16(name), file).map_err(registry::status)?;
     let used = Arc::new(());
-    all.push(AppHive { root, file: file.into(), alone, used: Arc::downgrade(&used) });
+    all.push(AppHive { root, file: file.into(), alone, writes: flags & READ_ONLY == 0, used: Arc::downgrade(&used) });
     Ok((root, used))
 }
 
@@ -127,6 +173,31 @@ mod tests {
         assert!(r.key_info(root).is_err());
         assert_eq!(r.value(other, &utf16("n")).unwrap().data[..], [7, 0, 0, 0]);
         assert_eq!(get(&mut r, r"\REGISTRY\A\5", 0).err(), Some(SHARING_VIOLATION));
+        // It is in the file itself, for whoever reads that.
+        let hive = wk_registry::Hive::new(std::fs::read(&file).unwrap()).unwrap();
+        let mut r = Registry::new();
+        let root = r.load_hive(&utf16(r"\REGISTRY\MACHINE\X"), Some(hive), None).unwrap();
+        assert_eq!(r.value(root, &utf16("n")).unwrap().data[..], [7, 0, 0, 0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_that_is_unloaded_early_is_gone_for_good() {
+        let dir = std::env::temp_dir().join(format!("wkernel-app-hive-early-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("HIVE");
+        let (mut r, mut all) = (Registry::new(), vec![]);
+        let (root, used) = mount(&mut r, &mut all, r"\REGISTRY\A\1", &file, 0).unwrap();
+        r.set_value(root, &utf16("n"), 4, &[7, 0, 0, 0]).unwrap();
+        assert_eq!(unload_from(&mut r, &mut all, root), Ok(true));
+        assert!(all.is_empty() && r.key_info(root).is_err());
+        // A new file in its place is not touched when the last key is closed.
+        std::fs::write(&file, wk_registry::empty_hive(7)).unwrap();
+        drop(used);
+        leave(&mut r, &mut all);
+        let (root, _used) = mount(&mut r, &mut all, r"\REGISTRY\A\2", &file, 0).unwrap();
+        assert!(r.value(root, &utf16("n")).is_err());
+        assert_eq!(unload_from(&mut r, &mut all, KeyId(0)), Ok(false));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

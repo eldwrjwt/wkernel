@@ -161,6 +161,20 @@ pub(super) fn keep(r: &Registry, root: KeyId, path: &std::path::Path) {
     }
 }
 
+/// Writes the hive mounted at `root` to its file, if it has changed, for others that read that.
+pub(super) fn write_back(r: &Registry, root: KeyId, path: &std::path::Path) {
+    if r.hive_change_count(root) == Ok(0) {
+        return;
+    }
+    let now = fs::nt_time(std::time::SystemTime::now());
+    let all = r.save_hive(root, true, now).map_err(|e| format!("{e:?}"));
+    match all.and_then(|b| wk_registry::write_file_atomic(path, &b).map_err(|e| e.to_string())) {
+        // Changes that were kept are in it now.
+        Ok(()) => drop(std::fs::remove_file(changes(path))),
+        Err(e) => gap!("cannot write {}: {e}", path.display()),
+    }
+}
+
 /// Keeps the changes of all hives that are in a file, for the next start of the system.
 pub fn keep_all() {
     let mut r = registry();
@@ -290,7 +304,7 @@ fn hardware(r: &mut Registry) {
             ("Identifier", text(&crate::arch::processor_identifier())),
             ("ProcessorNameString", text("wkernel virtual processor")),
             ("VendorIdentifier", text(&crate::arch::processor_vendor())),
-            ("~MHz", number(2000)),
+            ("~MHz", number(super::usage::megahertz())),
             ("FeatureSet", number(0)),
         ];
         set(&format!(r"{SYSTEM}\CentralProcessor\{i}"), &values);
@@ -527,6 +541,9 @@ fn unload(cx: &mut Cx) -> Result<Status> {
     let (base, name) = target(cx.a(0))?;
     let mut r = registry();
     let k = r.open_key(base, &name, false).map_err(status)?;
+    if apphive::unload(&mut r, k)? {
+        return Ok(SUCCESS);
+    }
     let path = r.key_path(k).map_err(status)?;
     let file = r.open_key(None, &utf16(HIVE_LIST), false).ok();
     let file = file.and_then(|l| r.value(l, &path).ok().map(|v| units_of(&v.data)));
@@ -685,7 +702,11 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtUnloadKey", unload),
     ("NtUnloadKey2", unload),
     ("NtUnloadKeyEx", unload),
-    ("NtFlushKey", |cx| key(cx.a(0)).map(|_| SUCCESS)),
+    ("NtFlushKey", |cx| {
+        key(cx.a(0))?;
+        apphive::flush(cx.a(0));
+        Ok(SUCCESS)
+    }),
     ("NtSetInformationKey", |_| Ok(SUCCESS)),
 ];
 

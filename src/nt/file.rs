@@ -4,7 +4,7 @@ use super::{
     Attributes, Blob, Cx, Handler, afd, condrv, devquery,
     input,
     io::{self, Call},
-    pipe, put, reparse, reply, ustr, watch,
+    pipe, put, redirector, reparse, reply, ustr, watch,
 };
 use crate::{
     fs,
@@ -95,6 +95,10 @@ pub const TABLE: &[(&str, Handler)] = &[
         {
             return c.end(cx, result);
         }
+        if matches!(&c.object, Object::File(f) if f.path.eq_ignore_ascii_case(REDIRECTOR)) {
+            let result = redirector::control(cx);
+            return c.end(cx, result);
+        }
         Err(INVALID_DEVICE_REQUEST)
     }),
 ];
@@ -114,6 +118,8 @@ fn flush(cx: &mut Cx, iosb: usize) -> Result<Status> {
     }
 }
 
+const REDIRECTOR: &str = r"\device\lanmanredirector";
+
 /// Devices that are host devices.
 fn device(path: &str) -> Option<&'static str> {
     match path.to_ascii_lowercase().as_str() {
@@ -123,6 +129,7 @@ fn device(path: &str) -> Option<&'static str> {
         r"\device\hostoutput" => Some("/dev/stdout"),
         r"\device\cng" | r"\device\ksecdd" => Some("/dev/urandom"),
         r"\??\nsi" | r"\device\nsi" => Some("/dev/null"),
+        r"\device\pcwdrv" | REDIRECTOR => Some("/dev/null"),
         r"\??\mountpointmanager" | r"\device\mountpointmanager" => Some("/dev/null"),
         // The plug and play manager.
         p if p.starts_with(r"\device\deviceapi\") => Some("/dev/null"),
@@ -697,7 +704,7 @@ fn volume(cx: &mut Cx) -> Result<Status> {
 }
 
 /// Whether a name fits a search expression, with the DOS wildcards `<`, `>` and `"`.
-fn fits(pattern: &[char], name: &[char]) -> bool {
+pub fn fits(pattern: &[char], name: &[char]) -> bool {
     match (pattern.split_first(), name.split_first()) {
         (None, n) => n.is_none(),
         (Some(('*' | '<', rest)), n) => {
@@ -876,6 +883,11 @@ fn control(cx: &mut Cx) -> Result<Status> {
     }
     if f.path.to_ascii_lowercase().ends_with(r"\nsi") {
         let (status, n) = super::nsi::control(cx)?;
+        put(cx.a(4), [u64::from(status), n]);
+        return Ok(status);
+    }
+    if f.path.eq_ignore_ascii_case(r"\Device\PcwDrv") {
+        let (status, n) = super::pcw::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
     }

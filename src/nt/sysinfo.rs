@@ -135,16 +135,31 @@ pub fn memory_pages() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 / PAGE }
 }
 
-/// Bytes that programs could get without others having to give them up.
 /// Pages of memory: all, and those still to be had.
 pub fn partition() -> (u64, u64) {
     (memory_pages(), available() / PAGE)
 }
 
+/// Bytes that programs could get without others having to give them up.
 fn available() -> u64 {
     let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"));
-    line.and_then(|l| l.trim().trim_end_matches(" kB").parse::<u64>().ok()).unwrap_or(1 << 20) << 10
+    host_memory(&text, "MemAvailable").unwrap_or(1 << 30)
+}
+
+/// A line of /proc/meminfo in bytes.
+fn host_memory(text: &str, name: &str) -> Option<u64> {
+    let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
+    Some(line.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
+}
+
+/// SYSTEM_MEMORY_LIST_INFORMATION: pages that are zeroed, free, modified, modified but not to be
+/// written, and bad; those on standby by priority and those taken from there; modified ones of
+/// the page file. What the host could take back of its cache is on standby, with the usual priority.
+fn memory_lists(text: &str) -> Blob {
+    let pages = |name| host_memory(text, name).unwrap_or(0) / PAGE;
+    let free = pages("MemFree");
+    let b = Blob::default().q(0).q(free).q(pages("Dirty")).q(0).q(0);
+    b.zero(5 * 8).q(pages("MemAvailable").saturating_sub(free)).zero(2 * 8 + 8 * 8 + 8)
 }
 
 /// A new GUID of random bits, marked as such.
@@ -235,6 +250,11 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             let (bias, id) = unsafe { (vm::read::<u64>(shared + 0x20), vm::read::<u32>(shared + 0x240)) };
             b.q(now - crate::kernel::uptime()).q(now).q(bias).d(id).d(0).q(0).q(0)
         }
+        // SystemProcessorPerformanceInformation: idle time, that of the kernel with it, user time,
+        // deferred calls, interrupts and their number, which the host has only for all.
+        8 => usage::of_processors().iter().fold(b, |b, t| {
+            b.q(t.idle).q(t.idle + t.kernel).q(t.user).q(t.deferred).q(t.interrupt).q(0)
+        }),
         // SystemProcessInformation, and with more about each thread.
         5 | 0x39 => usage::list(buf, class == 0x39),
         // SystemFileCacheInformation and its second form: the host's cache takes what memory is free.
@@ -333,10 +353,12 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             let (all, free) = (memory_pages(), available() / PAGE);
             b.q(free).q(all - free).q(all * 2).q(all - free)
         }
+        0x50 => memory_lists(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default()),
         // SystemPerformanceInformation: idle time, transfers, then memory in pages.
         2 => {
             let (all, free) = (memory_pages() as u32, (available() / PAGE) as u32);
-            let b = b.zero(0x2C).d(free).d(all - free).d(all.saturating_mul(2)).d(all - free);
+            let idle = usage::of_processors().iter().map(|t| t.idle).sum();
+            let b = b.q(idle).zero(0x24).d(free).d(all - free).d(all.saturating_mul(2)).d(all - free);
             let rest = (len as usize).clamp(0x138, 0x158) - b.0.len();
             b.zero(rest)
         }
@@ -353,6 +375,14 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_is_memory_on_standby() {
+        let b = super::memory_lists("MemTotal: 900 kB\nMemFree:  40 kB\nMemAvailable: 100 kB\nDirty: 8 kB\n").0;
+        assert_eq!(b.len(), 0xB0);
+        let set: Vec<_> = b.chunks(8).enumerate().filter(|(_, c)| c[0] != 0).map(|(i, c)| (i, c[0])).collect();
+        assert_eq!(set, [(1, 10), (2, 2), (10, 15)]);
+    }
+
     #[test]
     fn entropy() {
         let (a, b) = (super::entropy().0, super::entropy().0);

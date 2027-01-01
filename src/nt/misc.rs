@@ -16,7 +16,11 @@ fn unsupported(_: &mut Cx) -> Result<Status> {
 }
 
 pub const TABLE: &[(&str, Handler)] = &[
-    ("NtClose", |cx| ob::close(cx.a(0)).map(|()| SUCCESS)),
+    ("NtClose", |cx| {
+        ob::close(cx.a(0))?;
+        super::apphive::settle();
+        Ok(SUCCESS)
+    }),
     ("NtDuplicateObject", |cx| {
         let from = super::process::target(cx.a(0))?;
         let options = cx.d(6);
