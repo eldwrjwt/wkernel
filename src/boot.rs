@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU32, Ordering::*},
+        atomic::{AtomicU32, AtomicU64, Ordering::*},
     },
 };
 
@@ -194,7 +194,11 @@ fn shared_data() -> Result<()> {
         // Of the flags only the one of systems that can have several sessions, as all but the
         // smallest editions; programs and drivers choose names of objects by it.
         vm::write(page + 0x2F0, 0x100u32);
+        // The performance counter has the unit of the clocks. Time since a tick is counted as
+        // (counter << shift) * increment >> 64, with both for the system and the interrupt time.
         vm::write(page + 0x300, 10_000_000u64);
+        vm::write(page + 0x358, [1u64 << 63; 2]);
+        vm::write(page + 0x368, [1u8; 2]);
         vm::write(page + 0x330, 0x7C5A_91E3u32);
         // UnparkedProcessorCount
         vm::write(page + 0x36A, nt::sysinfo::processors() as u16);
@@ -244,13 +248,39 @@ pub fn set_zone(now: u64) {
     stamp.fetch_add(1, Release);
 }
 
+/// The time since the start and the time of day. The host adjusts the rate of both clocks alike,
+/// so that what is between them stays, unless someone sets the time. It is only taken anew
+/// then, since reading one after the other errs a little each time, and time would go back.
+fn both_clocks() -> (u64, u64) {
+    static BETWEEN: AtomicU64 = AtomicU64::new(0);
+    // In units of 100 ns.
+    const ERROR: u64 = 10;
+    let up = uptime();
+    let between = fs::nt_time(std::time::SystemTime::now()) - up;
+    let known = BETWEEN.load(Relaxed);
+    if known == 0 || uptime() - up <= ERROR && between.abs_diff(known) > 2 * ERROR {
+        BETWEEN.store(between, Relaxed);
+        return (up, up + between);
+    }
+    (up, up + known)
+}
+
 /// Brings the clocks in the shared page up to date.
 pub fn tick() {
     let Some(&(_, page)) = kernel().shared.get() else { return };
-    let (up, now) = (uptime(), fs::nt_time(std::time::SystemTime::now()));
+    let (up, now) = both_clocks();
     let put = |at, v| unsafe { put_time(page + at, v) };
+    // TimeUpdateLock: odd while the clocks and what the counter was then do not fit together.
+    let lock = unsafe { &*((page + 0x340) as *const AtomicU64) };
+    let n = lock.load(Relaxed);
+    lock.store(n + 1, Relaxed);
+    std::sync::atomic::fence(Release);
     put(0x08, up);
     put(0x14, now);
+    for at in [0x348, 0x350] {
+        unsafe { ((page + at) as *mut u64).write_volatile(up) };
+    }
+    lock.store(n + 2, Release);
     // Before the first time that is zero.
     if now >= unsafe { vm::read(page + ZONE_UNTIL) } {
         set_zone(now);
