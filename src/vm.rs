@@ -135,6 +135,16 @@ fn host_protect(addr: u64, size: u64, p: u32) -> Result<()> {
     }
 }
 
+/// Maps a page a second time, which the host only does for shared memory.
+fn twice(page: u64, to: u64) -> bool {
+    let fixed = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
+    unsafe { libc::mremap(page as *mut _, 0, PAGE as usize, fixed, to as *mut libc::c_void) as u64 == to }
+}
+pub fn drop_view(at: u64, size: u64) {
+    let start = at & !(PAGE - 1);
+    unsafe { libc::munmap(start as *mut _, (align_up(at + size, PAGE) - start) as usize) };
+}
+
 impl Vm {
     fn find(&self, addr: u64) -> Option<(u64, &Region)> {
         let (&b, r) = self.regions.range(..=addr).next_back()?;
@@ -452,6 +462,68 @@ impl Vm {
         Ok(found.into_iter().map(|i| base + i as u64 * PAGE).collect())
     }
 
+    /// Whether the guest may write all of a range.
+    pub fn may_write(&self, addr: u64, size: u64) -> bool {
+        let Some(end) = addr.checked_add(size) else { return false };
+        let mut at = addr & !(PAGE - 1);
+        while at < end {
+            match self.query(at) {
+                Ok(i) if i.protect & 0xCC != 0 && i.protect & PAGE_GUARD == 0 => at += i.size,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// A second place for memory of the guest's where the kernel can write to it although the guest
+    /// cannot. Files and other processes do not see that: the guest gets its own copy of a page
+    /// first. Its protection stays. To be given back with `drop_view`.
+    pub fn view(&mut self, addr: u64, size: u64) -> Option<u64> {
+        let (start, end) = (addr & !(PAGE - 1), align_up(addr.checked_add(size)?, PAGE));
+        let len = (end - start) as usize;
+        let none = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        let to = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, none, -1, 0) };
+        if to == libc::MAP_FAILED {
+            return None;
+        }
+        let done = (start..end).step_by(PAGE as usize).all(|p| {
+            let to = to as u64 + (p - start);
+            // What is written to a view of a file would be in the file.
+            let own = self.query(p).is_ok_and(|i| i.kind != MEM_MAPPED);
+            own && (twice(p, to) || self.own(p) && twice(p, to))
+        });
+        if done && unsafe { libc::mprotect(to, len, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
+            return Some(to as u64 + addr % PAGE);
+        }
+        unsafe { libc::munmap(to, len) };
+        None
+    }
+    /// Replaces a page by a copy that only this process has, but that can be mapped twice. Only for
+    /// pages that the guest cannot write to, as a write in between would be lost.
+    fn own(&mut self, page: u64) -> bool {
+        let Ok(i) = self.query(page) else { return false };
+        if i.state != MEM_COMMIT || i.protect & 0xCD != 0 || i.protect & PAGE_GUARD != 0 {
+            return false;
+        }
+        let Ok(prot) = host_prot(i.protect) else { return false };
+        let (n, rw) = (PAGE as usize, libc::PROT_READ | libc::PROT_WRITE);
+        unsafe {
+            let new = libc::mmap(std::ptr::null_mut(), n, rw, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0);
+            if new == libc::MAP_FAILED {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(page as *const u8, new.cast(), n);
+            crate::arch::flush_code(new as u64, PAGE);
+            // In one step: other threads may be running what is there.
+            let fixed = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
+            if libc::mprotect(new, n, prot) != 0 || libc::mremap(new, n, n, fixed, page) == libc::MAP_FAILED {
+                libc::munmap(new, n);
+                return false;
+            }
+        }
+        true
+    }
+
     /// Clears the guard bit of a page that was touched; false if it had none.
     pub fn take_guard(&mut self, addr: u64) -> bool {
         let page = addr & !(PAGE - 1);
@@ -622,4 +694,60 @@ pub fn part<T>(p: u64) -> *mut T {
 #[cold]
 fn missing(p: u64) -> ! {
     crate::guard::refused(ACCESS_VIOLATION, 0, p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+    /// The kernel writes to code of an image: the process sees it, nobody else does.
+    #[test]
+    fn the_kernel_writes_where_the_guest_cannot() {
+        let fd = unsafe { libc::memfd_create(c"image".as_ptr(), 0) };
+        let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        file.write_all_at(&[0x90; 3 * PAGE as usize], 0).unwrap();
+        let mut vm = Vm::default();
+        let size = 3 * PAGE;
+        let maps = [0; 2].map(|_| {
+            let b = vm.reserve(0, size, PAGE_EXECUTE_WRITECOPY, MEM_IMAGE, u64::MAX, 0).unwrap();
+            vm.map_file(b, size, file.as_raw_fd(), 0, PAGE_EXECUTE_READ).unwrap();
+            b
+        });
+        let b = maps[0];
+        let at = b + PAGE - 2;
+        assert!(!vm.may_write(at, 4));
+        let to = vm.view(at, 4).unwrap();
+        assert!(to >= GUEST_END && to % PAGE == at % PAGE);
+        let (all, view) = unsafe { (std::slice::from_raw_parts(b as *const u8, size as usize), to as *mut [u8; 4]) };
+        assert!(all.iter().all(|c| *c == 0x90));
+        unsafe { view.write_volatile([1, 2, 3, 4]) };
+        assert_eq!(all[PAGE as usize - 3..][..6], [0x90, 1, 2, 3, 4, 0x90]);
+        // The file and who else has it are as before.
+        let mut there = [0; 3 * PAGE as usize];
+        file.read_exact_at(&mut there, 0).unwrap();
+        assert!(there.iter().all(|c| *c == 0x90));
+        assert_eq!(unsafe { ((maps[1] + PAGE - 2) as *const [u8; 4]).read() }, [0x90; 4]);
+        // The guest's protection is, too; the next view is of the same memory.
+        assert_eq!(vm.query(b).unwrap().protect, PAGE_EXECUTE_READ);
+        let again = vm.view(at, 4).unwrap();
+        unsafe { (again as *mut u8).write_volatile(9) };
+        assert_eq!(unsafe { view.read_volatile() }, [9, 2, 3, 4]);
+        drop_view(again, 4);
+        // It outlives the guest's memory, as locked pages do.
+        vm.release(b, 0).unwrap();
+        assert_eq!(unsafe { view.read_volatile() }, [9, 2, 3, 4]);
+        drop_view(to, 4);
+        // No view of what is not there, or of a file that is mapped as such.
+        assert!(vm.view(b, 4).is_none());
+        let d = vm.reserve(0, PAGE, PAGE_READONLY, MEM_MAPPED, u64::MAX, 0).unwrap();
+        vm.map_file(d, PAGE, file.as_raw_fd(), 0, PAGE_READONLY).unwrap();
+        assert!(vm.view(d, 4).is_none());
+        // Nor if it could be written to once.
+        vm.map_file(d, PAGE, file.as_raw_fd(), 0, PAGE_READWRITE).unwrap();
+        vm.protect(d, PAGE, PAGE_READONLY).unwrap();
+        assert!(vm.view(d, 4).is_none());
+        vm.release(d, 0).unwrap();
+        vm.release(maps[1], 0).unwrap();
+    }
 }

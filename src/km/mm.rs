@@ -64,9 +64,6 @@ pub fn alias(at: u64, len: u64) -> Option<u64> {
         Some(to as u64 + at % PAGE)
     }
 }
-pub fn drop_alias(at: u64, len: u64) {
-    unsafe { libc::munmap((at & !(PAGE - 1)) as *mut _, align_up(at % PAGE + len, PAGE) as usize) };
-}
 
 /// Lets code of a driver run, or no longer. Other processes may be running it, and each has a
 /// protection of its own, so that nobody loses the right to.

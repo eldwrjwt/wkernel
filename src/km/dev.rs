@@ -27,6 +27,9 @@ mod mdl {
     pub const LENGTH: u64 = 0x30;
     /// Has an address for the kernel; its pages are locked.
     pub const READY: u16 = 3;
+    pub const HAS_ADDRESS: u16 = 1;
+    /// Locked to be written to.
+    pub const WRITE: u16 = 0x80;
     /// `ex` gave the pages.
     pub const OWN: u16 = 0x4000;
 }
@@ -42,6 +45,10 @@ fn init_mdl(m: u64, at: u64, len: u64) {
     set(m, mdl::COUNT, len as u32);
     set(m, mdl::OFFSET, (at & (PAGE - 1)) as u32);
 }
+/// What a list describes: address and length.
+fn mdl_range(m: u64) -> (u64, u64) {
+    (get::<u64>(m, mdl::START) + u64::from(get::<u32>(m, mdl::OFFSET)), get::<u32>(m, mdl::COUNT).into())
+}
 /// The kernel sees the memory of the process where the process does.
 fn ready(m: u64) -> u64 {
     let at = get::<u64>(m, mdl::START) + u64::from(get::<u32>(m, mdl::OFFSET));
@@ -49,16 +56,60 @@ fn ready(m: u64) -> u64 {
     set(m, mdl::FLAGS, get::<u16>(m, mdl::FLAGS) | mdl::READY);
     at
 }
-/// Where the kernel may write what the list describes. Code of drivers can only be written in
-/// another place.
-fn mapped(m: u64) -> u64 {
+/// Locks what a list describes. What a driver writes to although the process may not gets no
+/// address from this: the driver has to ask for one of the kernel's.
+pub fn lock(m: u64, user: bool, write: bool) {
     let at = ready(m);
-    if !image::at(at).is_some_and(|d| d.is_code((at - d.base) as u32)) {
-        return at;
+    if !write {
+        return;
     }
-    let to = mm::alias(at, get::<u32>(m, mdl::COUNT).into()).unwrap_or(0);
+    let (at, len) = (at, get::<u32>(m, mdl::COUNT).into());
+    let mut flags = get::<u16>(m, mdl::FLAGS) | mdl::WRITE;
+    if at < vm::GUEST_END && !crate::kernel::vm().may_write(at, len) {
+        if user {
+            crate::guard::refused(ACCESS_VIOLATION, 1, at);
+        }
+        flags &= !mdl::HAS_ADDRESS;
+    }
+    set(m, mdl::FLAGS, flags);
+}
+/// Where the kernel may write what the list describes. Code of drivers and what the process may
+/// not write to can only be written in another place.
+fn mapped(m: u64) -> u64 {
+    let (at, len) = mdl_range(m);
+    let flags = get::<u16>(m, mdl::FLAGS);
+    let to = if image::at(at).is_some_and(|d| d.is_code((at - d.base) as u32)) {
+        mm::alias(at, len)
+    } else if flags & (mdl::WRITE | mdl::HAS_ADDRESS) == mdl::WRITE && at < vm::GUEST_END {
+        crate::kernel::vm().view(at, len)
+    } else {
+        return ready(m);
+    };
+    let to = to.unwrap_or(0);
+    ready(m);
     set(m, mdl::MAPPED, to);
+    if to == 0 {
+        set(m, mdl::FLAGS, flags);
+    }
     to
+}
+/// Takes back an address that `mapped` made.
+fn unmap(m: u64) {
+    let ((at, len), flags) = (mdl_range(m), get::<u16>(m, mdl::FLAGS));
+    let to: u64 = get(m, mdl::MAPPED);
+    if flags & mdl::HAS_ADDRESS == 0 || to == at || to == 0 {
+        return;
+    }
+    if at < vm::GUEST_END {
+        // It may have been code. The guest's own address may be gone by now.
+        crate::arch::flush_code(to, len);
+    }
+    vm::drop_view(to, len);
+    if at < vm::GUEST_END {
+        set(m, mdl::FLAGS, flags & !mdl::HAS_ADDRESS);
+    } else {
+        ready(m);
+    }
 }
 fn pages(len: u64) -> u64 {
     let n = vm::align_up(len, PAGE);
@@ -115,16 +166,15 @@ exports! { TABLE:
         init_mdl(m, at, len);
         m
     }
-    MmProbeAndLockPages(m: u64, _mode: u8, _what: u32) { ready(m); }
-    MmUnlockPages(m: u64) { set(m, mdl::FLAGS, get::<u16>(m, mdl::FLAGS) & !mdl::READY) }
+    // IoReadAccess is 0; the others write.
+    MmProbeAndLockPages(m: u64, mode: u8, what: u32) { lock(m, mode != 0, what != 0) }
+    MmUnlockPages(m: u64) {
+        unmap(m);
+        set(m, mdl::FLAGS, get::<u16>(m, mdl::FLAGS) & !(mdl::READY | mdl::WRITE));
+    }
     MmMapLockedPagesSpecifyCache(m: u64, _mode: u8, _cache: u32, _want: u64, _check: u32, _priority: u32) -> u64 { mapped(m) }
     MmMapLockedPages(m: u64, _mode: u8) -> u64 { mapped(m) }
-    MmUnmapLockedPages(at: u64, m: u64) {
-        if at != get::<u64>(m, mdl::START) + u64::from(get::<u32>(m, mdl::OFFSET)) {
-            mm::drop_alias(at, get::<u32>(m, mdl::COUNT).into());
-            ready(m);
-        }
-    }
+    MmUnmapLockedPages(_at: u64, m: u64) { unmap(m) }
     MmChangeImageProtection(m: u64, _table: u64, size: u64, what: u32) -> Status {
         let (at, len) = (get::<u64>(m, mdl::START), u64::from(get::<u32>(m, mdl::COUNT)));
         if !matches!(what, 1 | 2) || size >> 32 != 0 || get::<u32>(m, mdl::OFFSET) != 0 || len % PAGE != 0 {
