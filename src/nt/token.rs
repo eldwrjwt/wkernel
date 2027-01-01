@@ -455,7 +455,15 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
         21 => b.d((t.marks & FILTERED != 0).into()),
         25 => groups(b, buf, &[(level, 0x60)]),
         27 => b.d(1),
-        28 => return Err(NOT_FOUND),
+        // The SID of the logon, which only tokens of those who have logged on hold.
+        28 => {
+            const LOGON_ID: u32 = 0xC000_0000;
+            let of: Vec<_> = s.groups.iter().filter(|g| g.1 & LOGON_ID == LOGON_ID).cloned().collect();
+            if of.is_empty() {
+                return Err(NOT_FOUND);
+            }
+            groups(b.d(of.len() as u32).d(0), buf, &of)
+        }
         // The app container: whether there is one, capabilities, SID, number.
         29 => b.d(t.package.is_some().into()),
         30 => {
@@ -794,6 +802,19 @@ mod tests {
         t.state.lock().groups = vec![(users, 7)];
         let s = t.filter(4, &[], &[], vec![]).unwrap().state.lock().clone();
         assert!(s.privileges.iter().all(|p| !among(ELEVATING, p.0)) && s.privileges.len() == 25);
+    }
+
+    #[test]
+    fn the_sid_of_a_logon_comes_as_a_group() {
+        let (users, logon) = (sid(5, &[32, 545]), sid(5, &[5, 0, 77]));
+        let t = Token::system();
+        t.state.lock().groups = vec![(users.clone(), 7)];
+        assert_eq!(information(&t, 28, 0x1000).err(), Some(NOT_FOUND));
+        t.state.lock().groups = vec![(users, 7), (logon.clone(), 0xC000_0007)];
+        let b = information(&t, 28, 0x1000).unwrap();
+        // A count, an entry of 16 bytes that points behind itself, and the SID.
+        assert_eq!((&b[..4], &b[8..16], &b[16..20]), (&[1, 0, 0, 0][..], &0x1018u64.to_le_bytes()[..], &[7, 0, 0, 0xC0][..]));
+        assert_eq!(b[24..], logon[..]);
     }
 
     #[test]
