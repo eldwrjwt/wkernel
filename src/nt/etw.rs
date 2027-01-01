@@ -238,7 +238,7 @@ impl Session {
             self.now.resize(BUFFER_HEADER, 0);
             if self.mode & REAL_TIME != 0 || self.flush != 0 {
                 self.due = uptime() + self.patience();
-                kernel().trace_due.fetch_min(self.due, AcqRel);
+                kernel().ticker.expect(&kernel().trace_due, self.due);
             }
         }
         let at = self.now.len();

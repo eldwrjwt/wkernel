@@ -13,6 +13,9 @@ API long NtQuerySystemInformation(U32, void *, U32, U32 *);
 API long NtQuerySystemInformationEx(U32, void *, U32, void *, U32, U32 *);
 API long NtSetSystemInformation(U32, void *, U32);
 API long NtQuerySystemTime(I64 *);
+API long NtDelayExecution(int, I64 *);
+API long NtSetTimerResolution(U32, B, U32 *);
+API long NtQueryTimerResolution(U32 *, U32 *, U32 *);
 API long NtQueryPerformanceCounter(I64 *, I64 *);
 API long NtCreateEvent(H *, U32, void *, U32, U32);
 API long NtSetEvent(H, U32 *);
@@ -160,6 +163,41 @@ static void waits(void) {
   is("both, for all", NtWaitForMultipleObjects(2, two, 0, 0, &soon), 0);
 }
 
+// The largest step of the time since the start, in units of 100 ns.
+static U64 step(void) {
+  U64 most = 0, last = SHARED(U64, 8);
+  for (I64 end = last + 1000000; (I64)last < end;) {
+    U64 now = SHARED(U64, 8);
+    if (now - last > most) most = now - last;
+    last = now;
+  }
+  return most;
+}
+
+static void resolution(void) {
+  U32 most, least, now;
+  U64 early = 0;
+  // Whoever has waited finds by any clock that the time is up.
+  for (int i = 0; i < 50; i++) {
+    I64 from = RtlGetSystemTimePrecise(), wait = -20000, up = SHARED(I64, 8), t;
+    NtDelayExecution(0, &wait);
+    NtQuerySystemTime(&t);
+    if (t - from < 19900 || SHARED(I64, 8) - up < 19900) early++;
+  }
+  is("waits that end early", early, 0);
+  is("nothing to give up", (U32)NtSetTimerResolution(10000, 0, &now), 0xC0000245);
+  is("the resolution", NtQueryTimerResolution(&most, &least, &now), 0);
+  is("the coarsest", most, 156250);
+  U64 usual = step();
+  is("a finer one", NtSetTimerResolution(least, 1, &now), 0);
+  is("as asked", now, least);
+  U64 fine = step();
+  say("clock steps of %llu us at most, %llu us if asked\n", usual / 10, fine / 10, 0);
+  is("finer steps", fine < usual, 1);
+  is("given up", NtSetTimerResolution(least, 0, &now), 0);
+  is("as before", now, 156250);
+}
+
 void start(PEB *p) {
   peb = p;
   shared();
@@ -167,6 +205,7 @@ void start(PEB *p) {
   clocks();
   classes();
   waits();
+  resolution();
   if (bad) say("%llu of %llu FAILED\n", bad, done, 0);
   else say("all %llu passed\n", done, 0, 0);
   NtTerminateProcess((H)-1, bad != 0);

@@ -388,7 +388,7 @@ impl Call {
                 let left = u.saturating_duration_since(Instant::now()).as_nanos() as u64 / 100;
                 let due = uptime() + left;
                 tables().deadlines.push((due, r));
-                kernel().next_timer.fetch_min(due, AcqRel);
+                kernel().ticker.expect(&kernel().next_timer, due);
             }
             return Ok(PENDING);
         }

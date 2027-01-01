@@ -834,7 +834,7 @@ impl Tables {
         self.timers.retain(|t| *t != id);
         if let Some(w) = when {
             self.timers.push(id);
-            kernel().next_timer.fetch_min(w, AcqRel);
+            kernel().ticker.expect(&kernel().next_timer, w);
         }
         was
     }

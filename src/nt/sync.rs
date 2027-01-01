@@ -248,7 +248,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtQuerySystemTime", |cx| {
-        cx.put(0, crate::fs::nt_time(std::time::SystemTime::now()));
+        cx.put(0, crate::boot::time_of_day());
         Ok(SUCCESS)
     }),
 ];

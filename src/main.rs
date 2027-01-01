@@ -17,6 +17,7 @@ mod pe;
 mod screen;
 mod stack;
 mod status;
+mod tick;
 mod trap;
 mod vm;
 mod vnc;

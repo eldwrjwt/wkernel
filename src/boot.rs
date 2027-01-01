@@ -252,28 +252,35 @@ pub fn set_zone(now: u64) {
 /// The time since the start and the time of day. The host adjusts the rate of both clocks alike,
 /// so that what is between them stays, unless someone sets the time. It is only taken anew
 /// then, since reading one after the other errs a little each time, and time would go back.
-fn both_clocks() -> (u64, u64) {
-    static BETWEEN: AtomicU64 = AtomicU64::new(0);
+fn both_clocks(known: &mut u64) -> (u64, u64) {
     // In units of 100 ns.
     const ERROR: u64 = 10;
     let up = uptime();
     let between = fs::nt_time(std::time::SystemTime::now()) - up;
-    let known = BETWEEN.load(Relaxed);
-    if known == 0 || uptime() - up <= ERROR && between.abs_diff(known) > 2 * ERROR {
-        BETWEEN.store(between, Relaxed);
-        return (up, up + between);
+    if *known == 0 || uptime() - up <= ERROR && between.abs_diff(*known) > 2 * ERROR {
+        *known = between;
     }
-    (up, up + known)
+    (up, up + *known)
+}
+
+/// The time of day in the shared page: a guest that reads it there and asks for it elsewhere must
+/// not see it go back.
+pub fn time_of_day() -> u64 {
+    let Some(&(_, page)) = kernel().shared.get() else { return fs::nt_time(std::time::SystemTime::now()) };
+    let _known = kernel().clocks.lock();
+    unsafe { vm::read::<u32>(page + 0x14) as u64 | (vm::read::<u32>(page + 0x18) as u64) << 32 }
 }
 
 /// Brings the clocks in the shared page up to date.
 pub fn tick() {
     let Some(&(_, page)) = kernel().shared.get() else { return };
-    let (up, now) = both_clocks();
+    let mut known = kernel().clocks.lock();
+    let (up, now) = both_clocks(&mut known);
     let put = |at, v| unsafe { put_time(page + at, v) };
     // TimeUpdateLock: odd while the clocks and what the counter was then do not fit together.
     let lock = unsafe { &*((page + 0x340) as *const AtomicU64) };
-    let n = lock.load(Relaxed);
+    // Whoever wrote last may have died over it.
+    let n = lock.load(Relaxed) & !1;
     lock.store(n + 1, Relaxed);
     std::sync::atomic::fence(Release);
     put(0x08, up);
@@ -281,13 +288,13 @@ pub fn tick() {
     for at in [0x348, 0x350] {
         unsafe { ((page + at) as *mut u64).write_volatile(up) };
     }
+    put(0x320, up / u64::from(crate::tick::COARSEST));
     lock.store(n + 2, Release);
+    drop(known);
     // Before the first time that is zero.
     if now >= unsafe { vm::read(page + ZONE_UNTIL) } {
         set_zone(now);
     }
-    // Clock interrupts of 15.625 ms.
-    put(0x320, up / 156_250);
 }
 
 fn environment() -> Vec<u16> {

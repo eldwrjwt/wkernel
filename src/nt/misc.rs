@@ -2,10 +2,10 @@
 use super::{Attributes, Blob, Cx, Handler, put, reply, sync};
 use crate::{
     boot,
-    kernel::{me, thread},
+    kernel::{kernel, me, thread},
     ob::{self, Handle, INHERIT, Object, PROTECT, tables},
     status::*,
-    vm,
+    tick, vm,
 };
 
 pub fn ok(_: &mut Cx) -> Result<Status> {
@@ -335,12 +335,16 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(crate::km::run_driver(&key))
     }),
     ("NtSetTimerResolution", |cx| {
-        cx.put(2, 156_250u32);
-        Ok(SUCCESS)
+        let set = cx.a(1) & 0xFF != 0;
+        note!("{} {}", if set { "ask for" } else { "give up" }, cx.d(0));
+        let before = tick::ask(if set { cx.d(0).max(1) } else { 0 });
+        cx.put(2, kernel().ticker.every());
+        // STATUS_TIMER_RESOLUTION_NOT_SET
+        if set || before != 0 { Ok(SUCCESS) } else { Err(0xC000_0245) }
     }),
     ("NtQueryTimerResolution", |cx| {
-        for i in 0..3 {
-            cx.put(i, 156_250u32);
+        for (i, every) in [tick::COARSEST, tick::FINEST, kernel().ticker.every()].into_iter().enumerate() {
+            cx.put(i, every);
         }
         Ok(SUCCESS)
     }),

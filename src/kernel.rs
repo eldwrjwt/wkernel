@@ -56,6 +56,10 @@ pub struct Kernel {
     pub next_narrow: AtomicU64,
     /// Uptime at which the next timer is due.
     pub next_timer: AtomicU64,
+    pub ticker: crate::tick::Ticker,
+    /// What is between the time since the start and the time of day. Held by whoever writes the
+    /// clocks in the shared page.
+    pub clocks: Mutex<u64>,
     next_id: AtomicU32,
     pub next_message: AtomicU32,
     pub next_session: AtomicU32,
@@ -127,6 +131,8 @@ pub struct Process {
     pub used: Mutex<[u64; 3]>,
     /// Has made calls to win32k.
     pub graphical: AtomicU32,
+    /// How often it wants the clocks to move on, or 0.
+    pub resolution: AtomicU32,
     /// Held while win32k gets to know the process.
     pub starting: Mutex<()>,
     /// Input and output that has not ended.
@@ -258,7 +264,12 @@ impl Thread {
     }
     /// A wait in a system call.
     pub fn sleep(&self, count: u32, until: Option<Instant>) -> bool {
+        let waits = until.is_some_and(|u| u > Instant::now());
         let rung = self.bell.sleep(count, until);
+        if waits && !rung {
+            // The time is up by the clocks that the guest reads, too.
+            crate::boot::tick();
+        }
         if self.suspended.load(Relaxed) != 0 {
             crate::nt::thread::show();
         }
@@ -461,6 +472,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         exit: AtomicU64::new(RUNNING),
         ending: AtomicU64::new(RUNNING),
         graphical: AtomicU32::new(0),
+        resolution: AtomicU32::new(0),
         starting: Mutex::default(),
         started: crate::fs::nt_time(std::time::SystemTime::now()),
         used: Mutex::default(),
@@ -712,6 +724,9 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
         th.held.release(th.tid, *body);
     }
     t.processes.remove(&p.pid);
+    if p.resolution.load(Acquire) != 0 {
+        kernel().ticker.settle(&t);
+    }
     t.changed(id);
     t.unref(id);
     drop(t);
@@ -791,6 +806,8 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         next_image: AtomicU64::new(0x3E_0000_0000),
         next_narrow: AtomicU64::new(0x7000_0000),
         next_timer: AtomicU64::new(u64::MAX),
+        ticker: Default::default(),
+        clocks: Mutex::new(0),
         next_id: AtomicU32::new(0x104),
         next_message: AtomicU32::new(4),
         next_session: AtomicU32::new(0),
@@ -810,19 +827,10 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
     KERNEL.store(Box::into_raw(Box::new(k)), Release);
     crate::stack::prepare();
     crate::boot::prepare()?;
+    host_thread(1 << 20, || kernel().ticker.run());
     // Work for this thread may come from the processes it makes.
     let followed = main()?;
     end_when_asked();
-    host_thread(1 << 20, || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            crate::boot::tick();
-            crate::nt::etw::tick();
-            if kernel().next_timer.load(Acquire) <= uptime() {
-                tables().run_timers();
-            }
-        }
-    });
     host_thread(1 << 20, move || {
         loop {
             let mut status = 0;
