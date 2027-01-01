@@ -125,6 +125,10 @@ const DEVICE_CONTROL: u8 = 14;
 
 /// GUID_BUS_TYPE_PCI
 const PCI: [u8; 16] = [0xB0, 0xDF, 0xEB, 0xC8, 0x10, 0xB5, 0xD0, 0x11, 0x80, 0xE5, 0, 0xA0, 0xC9, 0x25, 0x42, 0xE3];
+/// What dxgkrnl is told of the device that has the firmware's screen: of the kinds of bus it knows,
+/// the one whose devices need nothing but the memory of the screen.
+const ONLY_MEMORY: [u8; 16] =
+    [0x6B, 0x83, 0x5B, 0xB9, 0x4E, 0x23, 0x57, 0x48, 0xA1, 0xF8, 0xD0, 0xD9, 0xA9, 0xBE, 0xC1, 0xC5];
 
 fn guid(p: u64) -> [u8; 16] {
     unsafe { vm::read(p) }
@@ -439,12 +443,14 @@ exports! { TABLE:
         let node = pnp().nodes.lock().iter().find(|n| n.device == device).cloned();
         let Some(n) = node else { return INVALID_DEVICE_REQUEST };
         let bus = crate::gpu::host::device().filter(|_| n.instance.starts_with(r"PCI\"));
+        let screen = n.name == "BasicDisplay";
         // PCI's kind of bus, by its GUID; number 0; and the first place on it, with the function in
         // the lower half.
         let plain = match (bus, property) {
             (Some(_), 0xC) => Some(PCI.to_vec()),
             (Some(_), 0xE) => Some(vec![0; 4]),
             (Some(_), 0x10) => Some(vec![0, 0, 1, 0]),
+            (None, 0xC) if screen => Some(ONLY_MEMORY.to_vec()),
             _ => None,
         };
         if let Some(data) = plain {
@@ -454,7 +460,11 @@ exports! { TABLE:
             return SUCCESS;
         }
         let text = match property {
-            // Description, hardware ID, class and its GUID, physical device object, enumerator
+            // Description, hardware ID, class and its GUID, physical device object, enumerator.
+            // dxgkrnl takes root devices with Microsoft's names, compared byte by byte, for adapters
+            // without a screen. This one has the screen, so its name is in lower case, which is the
+            // same name for everybody else.
+            1 if screen => "ROOT\\basicdisplay\0".into(),
             1 => bus.map_or_else(|| format!("ROOT\\{}\0", n.name), |d| miniport::hardware(d).join("\0") + "\0"),
             5 => n.class.0.into(),
             6 => n.class.1.into(),
