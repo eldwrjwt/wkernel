@@ -7,7 +7,7 @@
 
 #include "shader.h"
 
-System host;
+System host = {nullptr, [] { return 0xb100u; }, nullptr}; // D3D_FEATURE_LEVEL_11_1
 #define EXPECT(x) ((x) ? (void)0 : (printf("FAILED, line %d: %s\n", __LINE__, #x), exit(1)))
 
 // What a picture does not show: every field of a signature is where DXVK reads it.
@@ -43,6 +43,8 @@ int main() {
   uint32_t data[3] = {9, 9, 9};
   ddi::GetCaps c = {ddi::PIPELINE, nullptr, data, 4};
   EXPECT(t.get_caps(o.adapter, &c) == ddi::OK && data[0] == 7 && data[1] == 9);
+  host.level = [] { return 0xa000u; };
+  EXPECT(t.get_caps(o.adapter, &c) == ddi::OK && data[0] == 1);
   c = {ddi::OPTIONS, nullptr, data, 8};
   EXPECT(t.get_caps(o.adapter, &c) == ddi::OK && data[0] == 0 && data[1] == 0 && data[2] == 9);
   c.size = 4; // no room for both

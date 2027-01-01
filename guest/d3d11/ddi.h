@@ -45,7 +45,8 @@ struct GetCaps {
 struct CalcPrivateDeviceSize {
   uint32_t version, build, flags;
 };
-constexpr uint32_t LEVEL_SHIFT = 1, LEVEL_MASK = 7;
+// Flags of a device: that, and its Level. The first is D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS.
+constexpr uint32_t NO_EXTRA_THREADS = 1, LEVEL_SHIFT = 1, LEVEL_MASK = 7;
 struct Device;
 struct CoreCallbacks {
   void (*set_error)(void *core_layer, Result); // for functions that return nothing
@@ -57,12 +58,23 @@ struct CreateDevice {
   struct DeviceTable *table;
   Device *device; // memory of the size we asked for
   const void *dxgi_callbacks;
-  void *dxgi_table;
+  struct DxgiTable *dxgi_table;
   void *core_layer;
   const CoreCallbacks *core_callbacks;
-  uint32_t flags; // FLAG_*, level << LEVEL_SHIFT
+  uint32_t flags;
   void *sub_objects;
 };
+// DXGI1_3_DDI_BASE_FUNCTIONS, observed to be the one that belongs to WDDM_2_2. Each function has one
+// argument, a structure that begins with the device.
+struct DxgiTable {
+  using Missing = Result(Device *const *);
+  Missing *present, *get_gamma_caps, *set_display_mode, *set_resource_priority, *query_resource_residency,
+      *rotate_resource_identities, *blt, *resolve_shared_resource, *blt1, *offer_resources, *reclaim_resources,
+      *get_multiplane_overlay_caps, *get_multiplane_overlay_group_caps, *reserved1, *present_multiplane_overlay,
+      *reserved2, *present1, *check_present_duration_support;
+};
+constexpr unsigned DXGI_ENTRIES = 18;
+static_assert(sizeof(DxgiTable) == DXGI_ENTRIES * sizeof(void *));
 struct Adapter;
 struct AdapterTable {
   size_t (*calc_private_device_size)(Adapter *, const CalcPrivateDeviceSize *);
@@ -98,6 +110,7 @@ struct DepthStencilState;
 struct RasterizerState;
 struct Sampler;
 struct Shader;
+struct Query;
 template <class T> using Destroy = void(Device *, T *);
 template <class Desc, class T> using Create = void(Device *, const Desc *, T *, void *runtime);
 using PrivateSize = size_t(Device *, const void *desc);
@@ -237,7 +250,21 @@ using ResolveSubresource = void(Device *, Resource *to, uint32_t to_index, Resou
 using GenMips = void(Device *, ShaderResourceView *);
 using ResourceHazard = void(Device *, Resource *);
 using ViewHazard = void(Device *, ShaderResourceView *, Resource *);
+using SetPredication = void(Device *, Query *, int32_t value);
 using Flush = int32_t(Device *, uint32_t flags);
+// As Direct3D 11 answers programs, but for the numbers; observed by offering each bit to the runtime.
+// The rest of what a program is told, the runtime adds itself.
+using CheckFormatSupport = void(Device *, uint32_t format, uint32_t *support);
+constexpr uint32_t FORMAT_SAMPLE = 1, FORMAT_TARGET = 2, FORMAT_BLEND = 4, FORMAT_MULTISAMPLED_TARGET = 8,
+                   FORMAT_MULTISAMPLED_LOAD = 0x10, FORMAT_VERTICES = 0x100, FORMAT_UNORDERED_ACCESS = 0x200,
+                   FORMAT_BUFFER = 0x400, FORMAT_GATHER = 0x4000;
+using CheckMultisample = void(Device *, uint32_t format, uint32_t samples, uint32_t flags, uint32_t *levels);
+struct CounterInfo {
+  uint32_t last, at_once;
+  uint8_t units;
+};
+using CheckCounterInfo = void(Device *, CounterInfo *);
+using RelocateFuncs = void(Device *, struct DeviceTable *);
 using Missing = size_t(Device *); // not written yet
 
 // D3DWDDM2_2DDI_DEVICEFUNCS
@@ -286,14 +313,16 @@ struct DeviceTable {
   SetScissorRects *set_scissor_rects;
   ClearRenderTargetView *clear_render_target_view;
   ClearDepthStencilView *clear_depth_stencil_view;
-  Missing *set_predication, *query_get_data;
+  SetPredication *set_predication;
+  Missing *query_get_data;
   Flush *flush;
   GenMips *gen_mips;
   ResourceCopy *resource_copy;
   ResolveSubresource *resource_resolve_subresource;
   Map *resource_map;
   Unmap *resource_unmap;
-  Missing *resource_is_staging_busy, *relocate_device_funcs;
+  Missing *resource_is_staging_busy;
+  RelocateFuncs *relocate_device_funcs;
   PrivateSize *calc_private_resource_size;
   Missing *calc_private_opened_resource_size;
   Create<CreateResource, Resource> *create_resource;
@@ -330,8 +359,11 @@ struct DeviceTable {
   PrivateSize *calc_private_sampler_size;
   Create<void, Sampler> *create_sampler;
   Destroy<Sampler> *destroy_sampler;
-  Missing *calc_private_query_size, *create_query, *destroy_query, *check_format_support,
-      *check_multisample_quality_levels, *check_counter_info, *check_counter;
+  Missing *calc_private_query_size, *create_query, *destroy_query;
+  CheckFormatSupport *check_format_support;
+  CheckMultisample *check_multisample_quality_levels;
+  CheckCounterInfo *check_counter_info;
+  Missing *check_counter;
   DestroyDevice *destroy_device;
   Missing *set_text_filter_size;
   ResourceCopy *resource_convert;

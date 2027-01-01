@@ -22,6 +22,7 @@ struct ddi::RasterizerState { ID3D11RasterizerState *p; };
 struct ddi::Sampler { ID3D11SamplerState *p; };
 struct ddi::ElementLayout { ID3D11InputLayout *p; };
 struct ddi::Shader { ID3D11DeviceChild *p; };
+struct ddi::Query { ID3D11Predicate *p; };
 // The frames that the GPU has not finished, as far as we know, in a ring. Each copies a few bytes to a
 // buffer of its own at its end: mapping that waits for it.
 struct Frames {
@@ -231,9 +232,44 @@ void resolve_subresource(Device *d, Resource *to, uint32_t to_index, Resource *f
 }
 void gen_mips(Device *d, ShaderResourceView *v) { d->context->GenerateMips(v->p); }
 
+void set_predication(Device *d, Query *q, int32_t value) { d->context->SetPredication(object(q), value); }
+
 // DXVK itself knows what is written and then read.
 void resource_hazard(Device *, Resource *) {}
 void view_hazard(Device *, ShaderResourceView *, Resource *) {}
+
+void relocate(Device *, DeviceTable *) {} // nothing here keeps its address
+
+// DXVK says of these what is true of the whole depth buffer. The runtime refuses a driver that can
+// draw to them.
+bool only_reads_depth(uint32_t format) {
+  return format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ||
+         format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || format == DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+}
+
+void check_format_support(Device *d, uint32_t format, uint32_t *out) {
+  static constexpr struct { uint32_t api, ddi; } BITS[] = {
+      {D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, FORMAT_SAMPLE},
+      {D3D11_FORMAT_SUPPORT_RENDER_TARGET, FORMAT_TARGET},
+      {D3D11_FORMAT_SUPPORT_BLENDABLE, FORMAT_BLEND},
+      {D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET, FORMAT_MULTISAMPLED_TARGET},
+      {D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD, FORMAT_MULTISAMPLED_LOAD},
+      {D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER, FORMAT_VERTICES},
+      {D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW, FORMAT_UNORDERED_ACCESS},
+      {D3D11_FORMAT_SUPPORT_BUFFER, FORMAT_BUFFER},
+      {D3D11_FORMAT_SUPPORT_SHADER_GATHER, FORMAT_GATHER},
+  };
+  UINT have = 0;
+  d->device->CheckFormatSupport(DXGI_FORMAT(format), &have); // fails for a format without any
+  if (only_reads_depth(format)) have &= ~D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+  *out = 0;
+  for (auto b : BITS) if (have & b.api) *out |= b.ddi;
+}
+void check_multisample(Device *d, uint32_t format, uint32_t samples, uint32_t flags, uint32_t *levels) {
+  *levels = 0;
+  if (!flags && !only_reads_depth(format)) d->device->CheckMultisampleQualityLevels(DXGI_FORMAT(format), samples, levels); // flags: tiled
+}
+void check_counter_info(Device *, CounterInfo *i) { *i = {}; } // none
 
 int32_t flush(Device *d, uint32_t) {
   end_frame(d);
@@ -423,9 +459,19 @@ void destroy_device(Device *d) {
 
 // The functions that are not written yet: each knows its place in the table, and fails.
 template <unsigned N> size_t missing(Device *d) {
-  log("entry %u of the device's table", N);
-  check(d, "not written yet", NOT_IMPLEMENTED);
+  static bool said;
+  if (!std::exchange(said, true)) log("entry %u of the device's table is not written yet", N);
+  d->callbacks->set_error(d->core_layer, NOT_IMPLEMENTED);
   return sizeof(void *);
+}
+template <unsigned N> Result missing_dxgi(Device *const *) {
+  static bool said;
+  if (!std::exchange(said, true)) log("entry %u of DXGI's table is not written yet", N);
+  return NOT_IMPLEMENTED;
+}
+template <unsigned... N> void fill(DxgiTable *t, std::integer_sequence<unsigned, N...>) {
+  static DxgiTable::Missing *const all[] = {missing_dxgi<N>...};
+  memcpy(t, all, sizeof *t);
 }
 template <unsigned... N> void fill(DeviceTable *t, std::integer_sequence<unsigned, N...>) {
   static Missing *const all[] = {missing<N>...};
@@ -478,7 +524,12 @@ void fill(DeviceTable *t) {
   t->gen_mips = gen_mips;
   t->resource_read_after_write_hazard = resource_hazard;
   t->shader_resource_view_read_after_write_hazard = view_hazard;
+  t->set_predication = set_predication;
   t->flush = flush;
+  t->relocate_device_funcs = relocate;
+  t->check_format_support = check_format_support;
+  t->check_multisample_quality_levels = check_multisample;
+  t->check_counter_info = check_counter_info;
 #define OBJECT(x, X)                                  \
   t->calc_private_##x##_size = private_size<X>;       \
   t->create_##x = create_##x;                         \
@@ -502,6 +553,8 @@ void fill(DeviceTable *t) {
 
 // --- The adapter
 
+constexpr uint32_t LEVELS[] = {D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0}; // by Level
+
 size_t calc_private_device_size(Adapter *, const CalcPrivateDeviceSize *c) {
   log("size of a device: version %08x, build %08x, flags %x", c->version, c->build, c->flags);
   return sizeof(Device);
@@ -510,7 +563,9 @@ size_t calc_private_device_size(Adapter *, const CalcPrivateDeviceSize *c) {
 Result create_device(Adapter *, CreateDevice *c) {
   log("device: version %08x, build %08x, flags %x", c->version, c->build, c->flags);
   if (!host.create) return log("there is no DXVK"), NOT_IMPLEMENTED;
-  constexpr uint32_t LEVELS[] = {D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0};
+  // DXVK always has threads. Those who ask for this draw for dwm (Direct2D, XAML): they also need
+  // Present and shared surfaces, which are not written yet, and would try for ever. Refused, they take WARP.
+  if (c->flags & NO_EXTRA_THREADS) return log("a device without threads is not possible"), NOT_IMPLEMENTED;
   uint32_t level = c->flags >> LEVEL_SHIFT & LEVEL_MASK;
   if (level > LEVEL_11_0) return INVALID;
   Device d = {nullptr, nullptr, c->core_callbacks, c->core_layer, 0, {}};
@@ -523,6 +578,7 @@ Result create_device(Adapter *, CreateDevice *c) {
   if (r = make_frames(d.device, &d.frames); r < 0) return destroy_device(&d), r;
   *c->device = d;
   fill(c->table);
+  if (c->dxgi_table) fill(c->dxgi_table, std::make_integer_sequence<unsigned, DXGI_ENTRIES>());
   return OK;
 }
 
@@ -544,7 +600,9 @@ Result get_caps(Adapter *, const GetCaps *c) {
   // Without command lists the runtime keeps those of deferred contexts itself.
   case THREADING: v[0] = FREE_THREADED; break;
   case SHADER: v[0] = COMPUTE_AND_RAW; break;
-  case PIPELINE: v[0] = 1 << LEVEL_10_0 | 1 << LEVEL_10_1 | 1 << LEVEL_11_0; break;
+  case PIPELINE:
+    for (uint32_t i = 0, most = host.level ? host.level() : 0; i < 3; i++) if (LEVELS[i] <= most) v[0] |= 1 << i;
+    break;
   case OPTIONS:
   case MIN_PRECISION: size = 8; break;
   case ARCHITECTURE:

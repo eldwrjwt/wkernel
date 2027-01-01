@@ -78,12 +78,20 @@ below it. In a Server Core image, `compare.py` says whether the picture is right
     triangle.exe C:\test\dxvk\d3d11.dll hardware C:\test\picture.raw
     guest/d3d11/compare.py picture.raw
 
-`DIR/out/wkgpu.dll` is the beginning of a driver for Windows's own `d3d11.dll`. With it in the
-guest's `System32`, and `--vulkan`, guests have a graphics adapter with the name of the host's GPU.
-Creating a device on it still fails, and programs that ask for "hardware" get this adapter first: do
-not install it to use it. `WKGPU_LOG` in the environment names a file for what the driver is asked.
+`DIR/out/wkgpu.dll` is a driver for Windows's own `d3d11.dll`, with DXVK inside. With it and
+`vulkan-1.dll` in the guest's `System32`, and `--vulkan`, guests have a graphics adapter with the name
+of the host's GPU, and programs that ask for "hardware" draw with it:
 
-The script also builds DXVK and the driver's core for Linux. There the core already draws:
+    triangle.exe C:\Windows\System32\d3d11.dll hardware C:\test\picture.raw
+    guest_test.exe C:\test\dxvk\d3d11.dll
+
+The second draws several scenes both ways and compares them; `bench` behind it measures. The driver
+cannot present yet, and lacks compute, geometry and tessellation shaders and queries. Those that draw
+for the desktop it refuses, so that they take Windows's own renderer: do not install it for daily use.
+`WKGPU_LOG` in the environment names a file, or a directory with `\` at its end, for what the driver
+is asked and cannot do.
+
+The script also builds DXVK and the driver's core for Linux. There the core draws without a guest:
 
     guest/d3d11/test.sh DIR LIBVULKAN
     guest/d3d11/test.sh DIR LIBVULKAN bench

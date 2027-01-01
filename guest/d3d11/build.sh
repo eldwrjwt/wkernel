@@ -1,6 +1,6 @@
 #!/bin/bash
 # build.sh DIR: fetches DXVK into DIR and builds its d3d11.dll and dxgi.dll into DIR/out/dxvk, and
-# into DIR/out the test triangle.exe and wkgpu.dll, the beginning of a driver. Tests the driver's core
+# into DIR/out the test triangle.exe and wkgpu.dll, a driver. Tests the driver's core
 # here. DXVK has the licence of zlib and is no part of this repository. Needs git, meson, ninja,
 # glslang, g++ and the cross compiler x86_64-w64-mingw32-g++ in the path.
 set -eu
@@ -20,12 +20,20 @@ ninja -C "$dir/build" src/d3d11/d3d11.dll src/dxgi/dxgi.dll
 mkdir -p "$dir/out/dxvk"
 for f in d3d11 dxgi; do x86_64-w64-mingw32-strip -o "$dir/out/dxvk/$f.dll" "$dir/build/src/$f/$f.dll"; done
 x86_64-w64-mingw32-g++ -O1 -Wall -static -s "$here/triangle.cpp" -o "$dir/out/triangle.exe" -lgdi32 -luser32
+x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -static -s "$here/guest_test.cpp" -o "$dir/out/guest_test.exe"
 # The driver. Its core sees Direct3D as DXVK declares it for systems that are not Windows.
 warn="-std=c++20 -O2 -Wall -Wextra"
 api="-isystem $dir/src/include/native/windows -isystem $dir/src/include/native/directx"
 for f in core shader; do x86_64-w64-mingw32-g++ $warn -flto $api -c "$here/$f.cpp" -o "$dir/out/$f.obj"; done
-x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/core.obj" "$dir/out/shader.obj" "$here/windows.cpp" \
-  -o "$dir/out/wkgpu.dll"
+x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -msse3 -mfpmath=sse \
+  -DNOMINMAX -D_WIN32_WINNT=0xa00 -DDXVK_WSI_WIN32 -I "$here" -I "$dir/src/src" -isystem "$dir/src/include" \
+  -isystem "$dir/src/include/vulkan/include" -isystem "$dir/src/include/spirv/include" -c "$here/dxvk.cpp" -o "$dir/out/dxvk.obj"
+# All of DXVK's two libraries but for what makes them libraries; dxgi_format is in both.
+parts=$(find "$dir/build/src/d3d11/d3d11.dll.p" "$dir/build/src/dxgi/dxgi.dll.p" -name '*.obj' \
+  ! -name 'd3d11_main.*' ! -name 'dxgi_main.*' ! -name 'dxgi_format.*')
+libs=$(find "$dir/build" -name '*.a' ! -name '*.dll.a')
+x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/core.obj" "$dir/out/shader.obj" "$here/windows.cpp" "$dir/out/dxvk.obj" \
+  $parts -Wl,--start-group $libs -Wl,--end-group -lsetupapi -luser32 -lgdi32 -ladvapi32 -o "$dir/out/wkgpu.dll"
 # DXVK and the core on this system. DXVK wants a library for windows; a small one stands in.
 headless="$here/headless"; mkdir -p "$dir/out/native"
 printf 'Name: glfw\nDescription: no windows\nVersion: 3\nCflags: -I%s\nLibs:\n' "$headless" > "$dir/out/native/glfw.pc"
