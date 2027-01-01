@@ -20,6 +20,7 @@ mod misc;
 pub mod mount;
 pub mod follow;
 pub mod wnf;
+pub mod wmi;
 pub mod cng;
 pub mod etw;
 pub mod job;

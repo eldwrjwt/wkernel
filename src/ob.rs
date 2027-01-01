@@ -58,7 +58,7 @@ pub enum Object {
     /// A key whose changes belong to a transaction.
     TransactedKey(u32, Arc<crate::nt::keywatch::Transaction>),
     /// A key in a hive that stays only while it is used.
-    AppKey(u32, Arc<()>),
+    AppKey(u32, Arc<crate::nt::apphive::Use>),
     Transaction(Arc<crate::nt::keywatch::Transaction>),
     Token(Arc<crate::nt::token::Token>),
     /// A query for performance counters.
@@ -505,11 +505,7 @@ impl Tables {
                 Object::Query(q) => crate::nt::devquery::closed(self, &q),
                 Object::Software(m) => crate::nt::swdevice::closed(&m),
                 Object::File(f) => crate::nt::file::closed(self, &f),
-                Object::Key(_) | Object::TransactedKey(..) => crate::nt::keywatch::closed(self, id),
-                Object::AppKey(..) => {
-                    crate::nt::keywatch::closed(self, id);
-                    crate::nt::apphive::closed();
-                }
+                Object::Key(_) | Object::TransactedKey(..) | Object::AppKey(..) => crate::nt::keywatch::closed(self, id),
                 Object::Transaction(t) => crate::nt::keywatch::abandoned(&t),
                 Object::Job(j) => crate::nt::job::closed(&j),
                 Object::Held(_, h) => h.end(),

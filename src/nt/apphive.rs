@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::*},
     },
 };
 use wk_registry::{KeyId, Registry, utf16};
@@ -29,7 +29,17 @@ pub struct AppHive {
     file: PathBuf,
     alone: bool,
     writes: bool,
-    used: Weak<()>,
+    used: Weak<Use>,
+}
+
+/// What the keys of a hive hold. The flag is set when the last of them has let go, so whoever
+/// sees it finds the hive unused.
+pub struct Use(Arc<AtomicBool>);
+
+impl Drop for Use {
+    fn drop(&mut self) {
+        self.0.store(true, Release);
+    }
 }
 
 /// Whether a full name is in or above these hives.
@@ -40,23 +50,19 @@ pub fn within(name: &str) -> bool {
 }
 
 /// What keeps the hive of the key `h`, if it is one of these.
-pub fn used(h: u64) -> Option<Arc<()>> {
+pub fn used(h: u64) -> Option<Arc<Use>> {
     match ob::get(h) {
         Ok(Object::AppKey(_, u)) => Some(u),
         _ => None,
     }
 }
 
-/// Set when a key of such a hive was closed, which may have been the last.
-static LEFT: AtomicBool = AtomicBool::new(false);
-
-pub fn closed() {
-    LEFT.store(true, Relaxed);
-}
-/// After keys were closed: hives that nobody uses go back into their files. The caller holds no
-/// locks.
+/// After keys were closed: hives that nobody uses go back into their files. One whose last user
+/// was a call, not a handle, waits for the next key or other handle that anybody closes. The caller
+/// holds no locks.
 pub fn settle() {
-    if LEFT.load(Relaxed) && LEFT.swap(false, Relaxed) {
+    let left = &kernel().app_hive_left;
+    if left.load(Relaxed) && left.swap(false, Acquire) {
         leave(&mut registry(), &mut kernel().app_hives.lock());
     }
 }
@@ -69,6 +75,13 @@ pub fn flush(h: u64) {
     let same = |a: &&AppHive| a.writes && Weak::ptr_eq(&a.used, &Arc::downgrade(&used));
     if let Some(a) = all.iter().find(same) {
         registry::write_back(&r, a.root, &a.file);
+    }
+}
+
+/// Writes those that are still used into their files when the system ends.
+pub fn flush_all(r: &Registry) {
+    for a in kernel().app_hives.lock().iter().filter(|a| a.writes) {
+        registry::write_back(r, a.root, &a.file);
     }
 }
 
@@ -103,7 +116,14 @@ fn unload_from(r: &mut Registry, all: &mut Vec<AppHive>, k: KeyId) -> Result<boo
     Ok(true)
 }
 
-fn mount(r: &mut Registry, all: &mut Vec<AppHive>, name: &str, file: &Path, flags: u32) -> Result<(KeyId, Arc<()>)> {
+fn mount(
+    r: &mut Registry,
+    all: &mut Vec<AppHive>,
+    left: &Arc<AtomicBool>,
+    name: &str,
+    file: &Path,
+    flags: u32,
+) -> Result<(KeyId, Arc<Use>)> {
     leave(r, all);
     let alone = flags & ALONE != 0;
     if let Some(h) = all.iter().find(|h| h.file == file)
@@ -117,7 +137,7 @@ fn mount(r: &mut Registry, all: &mut Vec<AppHive>, name: &str, file: &Path, flag
         return Err(OBJECT_NAME_NOT_FOUND);
     }
     let root = registry::mount_at(r, &utf16(name), file).map_err(registry::status)?;
-    let used = Arc::new(());
+    let used = Arc::new(Use(left.clone()));
     all.push(AppHive { root, file: file.into(), alone, writes: flags & READ_ONLY == 0, used: Arc::downgrade(&used) });
     Ok((root, used))
 }
@@ -133,7 +153,8 @@ pub fn load(cx: &mut Cx) -> Result<Status> {
     let file = fs::resolve(&path)?;
     let (root, used) = {
         let mut r = registry();
-        let (root, used) = mount(&mut r, &mut kernel().app_hives.lock(), &name, &file, cx.d(2))?;
+        let k = kernel();
+        let (root, used) = mount(&mut r, &mut k.app_hives.lock(), &k.app_hive_left, &name, &file, cx.d(2))?;
         // The name of a hive that was there already stands for nothing.
         if r.open_key(None, &utf16(&name), false).is_ok() {
             registry::list(&mut r, &utf16(&name), Some(&path));
@@ -159,15 +180,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wkernel-app-hive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("HIVE");
-        let (mut r, mut all) = (Registry::new(), vec![]);
-        let mut get = |r: &mut _, name, flags| mount(r, &mut all, name, &file, flags);
+        let (mut r, mut all, left) = (Registry::new(), vec![], Arc::default());
+        let mut get = |r: &mut _, name, flags| mount(r, &mut all, &left, name, &file, flags);
         assert_eq!(get(&mut r, r"\REGISTRY\A\0", READ_ONLY).err(), Some(OBJECT_NAME_NOT_FOUND));
         let (root, one) = get(&mut r, r"\REGISTRY\A\1", 0).unwrap();
         r.set_value(root, &utf16("n"), 4, &[7, 0, 0, 0]).unwrap();
         let (same, two) = get(&mut r, r"\REGISTRY\A\2", 0).unwrap();
         assert_eq!(same, root);
         assert_eq!(get(&mut r, r"\REGISTRY\A\3", ALONE).err(), Some(SHARING_VIOLATION));
-        drop((one, two));
+        drop(one);
+        assert!(!left.load(Relaxed));
+        drop(two);
+        assert!(left.load(Relaxed));
         // Another one now, with what was changed.
         let (other, _used) = get(&mut r, r"\REGISTRY\A\4", ALONE).unwrap();
         assert!(r.key_info(root).is_err());
@@ -186,8 +210,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wkernel-app-hive-early-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("HIVE");
-        let (mut r, mut all) = (Registry::new(), vec![]);
-        let (root, used) = mount(&mut r, &mut all, r"\REGISTRY\A\1", &file, 0).unwrap();
+        let (mut r, mut all, left) = (Registry::new(), vec![], Arc::default());
+        let (root, used) = mount(&mut r, &mut all, &left, r"\REGISTRY\A\1", &file, 0).unwrap();
         r.set_value(root, &utf16("n"), 4, &[7, 0, 0, 0]).unwrap();
         assert_eq!(unload_from(&mut r, &mut all, root), Ok(true));
         assert!(all.is_empty() && r.key_info(root).is_err());
@@ -195,7 +219,7 @@ mod tests {
         std::fs::write(&file, wk_registry::empty_hive(7)).unwrap();
         drop(used);
         leave(&mut r, &mut all);
-        let (root, _used) = mount(&mut r, &mut all, r"\REGISTRY\A\2", &file, 0).unwrap();
+        let (root, _used) = mount(&mut r, &mut all, &left, r"\REGISTRY\A\2", &file, 0).unwrap();
         assert!(r.value(root, &utf16("n")).is_err());
         assert_eq!(unload_from(&mut r, &mut all, KeyId(0)), Ok(false));
         std::fs::remove_dir_all(&dir).unwrap();

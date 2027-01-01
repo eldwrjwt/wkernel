@@ -34,6 +34,8 @@ pub struct Kernel {
     pub ob: Mutex<Tables>,
     pub registry: Mutex<Option<wk_registry::Registry>>,
     pub app_hives: Mutex<Vec<crate::nt::apphive::AppHive>>,
+    /// Set when one of them may have no user any more.
+    pub app_hive_left: Arc<AtomicBool>,
     pub key_watches: Mutex<Vec<crate::nt::keywatch::Watch>>,
     pub trace: Mutex<crate::nt::etw::State>,
     /// Uptime at which a buffer of a trace session is to be passed on.
@@ -771,6 +773,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         ob: Mutex::default(),
         registry: Mutex::default(),
         app_hives: Mutex::default(),
+        app_hive_left: Arc::default(),
         key_watches: Mutex::default(),
         trace: Mutex::default(),
         trace_due: AtomicU64::new(u64::MAX),

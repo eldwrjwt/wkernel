@@ -426,14 +426,31 @@ impl Call {
     }
 }
 
+/// Keeps the one request that nothing but a cancellation ends.
+#[derive(Default)]
+struct Endless(Mutex<Option<Arc<Request>>>);
+impl Device for Endless {
+    fn withdraw(&self, _: &Arc<Request>, status: Status) -> Vec<Arc<Request>> {
+        let r = self.0.lock().take();
+        r.iter().for_each(|r| _ = r.settle(status, 0, &[]));
+        r.into_iter().collect()
+    }
+}
+
 /// Runs a call that never waits, and makes its end known as that of any other. The handler
 /// fills the I/O status block.
 pub fn at_once(cx: &mut Cx, f: Handler) -> Result<Status> {
     let c = begin(cx)?;
     let r = match f(cx) {
         Ok(s) => (s, cx.at::<[u64; 2]>(4).map_or(0, |v| v[1])),
-        // For what never comes to an end.
-        Err(PENDING) => return Ok(PENDING),
+        // For what never comes to an end, unless it is cancelled.
+        Err(PENDING) => {
+            let endless = Arc::new(Endless::default());
+            return c.run(cx, endless.clone(), (0, 0), (None, false), |r| {
+                *endless.0.lock() = r.cloned();
+                Err(PENDING)
+            });
+        }
         Err(s) => (s, 0),
     };
     c.end(cx, Ok(r))

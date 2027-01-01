@@ -131,6 +131,7 @@ fn device(path: &str) -> Option<&'static str> {
         r"\device\cng" | r"\device\ksecdd" => Some("/dev/urandom"),
         r"\??\nsi" | r"\device\nsi" => Some("/dev/null"),
         r"\device\pcwdrv" | REDIRECTOR => Some("/dev/null"),
+        r"\??\wmidatadevice" | r"\device\wmidatadevice" => Some("/dev/null"),
         r"\??\mountpointmanager" | r"\device\mountpointmanager" => Some("/dev/null"),
         // The plug and play manager.
         p if p.starts_with(r"\device\deviceapi\") => Some("/dev/null"),
@@ -901,6 +902,11 @@ fn control(cx: &mut Cx) -> Result<Status> {
     }
     if f.path.to_ascii_lowercase().ends_with(r"\nsi") {
         let (status, n) = super::nsi::control(cx)?;
+        put(cx.a(4), [u64::from(status), n]);
+        return Ok(status);
+    }
+    if f.path.to_ascii_lowercase().ends_with(r"\wmidatadevice") && f.host.starts_with("/dev") {
+        let (status, n) = super::wmi::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
     }

@@ -260,6 +260,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let p: u32 = unsafe { read(buf) };
             b.d(p).d(0)
         }
+        // Power throttling: none, asked for or not.
+        77 => b.d(1).d(0).d(0),
         // Protection level, subsystem kind, energy, fault information.
         61 => b.b(p.protection),
         75 => b.d(0),

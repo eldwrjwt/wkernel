@@ -178,10 +178,11 @@ pub(super) fn write_back(r: &Registry, root: KeyId, path: &std::path::Path) {
 /// Keeps the changes of all hives that are in a file, for the next start of the system.
 pub fn keep_all() {
     let mut r = registry();
+    apphive::flush_all(&r);
     let Ok(k) = r.open_key(None, &utf16(HIVE_LIST), false) else { return };
     let all: Vec<(Vec<u16>, String)> = (0..)
         .map_while(|i| r.enum_value(k, i).ok().map(|v| (v.name.clone(), units_of(&v.data))))
-        .filter(|(_, file)| !file.is_empty())
+        .filter(|(key, file)| !file.is_empty() && !apphive::within(&String::from_utf16_lossy(key)))
         .collect();
     for (key, file) in all {
         if let (Ok(root), Ok(path)) = (r.open_key(None, &key, false), fs::resolve(&file)) {
