@@ -85,7 +85,6 @@ pub fn want(file: String) {
 type Call = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, f32, f32, f32) -> u64;
 
 /// A call of the library's.
-#[derive(Clone, Copy)]
 struct Ready {
     f: u64,
     args: [u64; 15],
@@ -99,7 +98,7 @@ impl Ready {
     }
     /// Runs it as the library's code, without the memory of the kernel's.
     fn run(&self) -> u64 {
-        let (a, x) = (self.args, self.floats);
+        let (a, x) = (&self.args, &self.floats);
         owned::set_within(true);
         arch::close_kernel();
         let r = unsafe {
