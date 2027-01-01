@@ -515,6 +515,7 @@ pub fn callout(pc: u64, sp: u64) -> u64 {
         e.gregs[REG_RIP as usize] = pc as i64;
         e.gregs[REG_RSP as usize] = sp as i64;
         e.gregs[REG_EFL as usize] = 0x202;
+        e.gregs[REG_CSGSFS as usize] = super::SEGMENTS;
         e.fp[..2].copy_from_slice(&0x27Fu16.to_le_bytes());
         e.fp[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
     }

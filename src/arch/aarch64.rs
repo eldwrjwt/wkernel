@@ -132,6 +132,17 @@ impl Frame {
     pub fn arguments(&self) -> String {
         [0, 1, 2, 3].map(|r| format!("{:x}", self.x(r))).join(", ")
     }
+    /// Whether this is 32-bit code.
+    pub fn is_narrow(&self) -> bool {
+        false
+    }
+    pub fn back_to_call(&mut self) -> bool {
+        false
+    }
+    /// For general protection, which other processors have.
+    pub fn is_privileged(&self) -> Option<bool> {
+        None
+    }
     /// Carries out what Windows lets programs read of the processor and Linux does not: the
     /// counter of cycles, here that of the system's timer, which also only ever rises, and the
     /// exception level, which is 0.
@@ -377,6 +388,18 @@ pub fn protect(_: *mut c_void, _: usize) -> bool {
     false
 }
 pub fn open_kernel() {}
+/// There are processors that run 32-bit ARM code, but no such programs that matter. Those for x86
+/// are for the guest to translate.
+pub const NARROW_MACHINE: Option<u16> = None;
+pub fn narrow_runs() -> bool {
+    false
+}
+pub fn set_narrow() {
+    unreachable!()
+}
+pub fn is_narrow() -> bool {
+    false
+}
 pub fn close_kernel() {}
 
 /// Returns from a signal handler to the guest, unless the thread is to stop. Pokes are held

@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-const STACK: usize = 1 << 20;
+pub const STACK: usize = 1 << 20;
 /// Sent by a thread to itself to become a guest thread.
 const SIG_ENTER: c_int = SIGUSR2;
 
@@ -98,12 +98,21 @@ pub fn init() {
 }
 
 /// A stack with a page below it that ends the process if it is touched. Returns the lowest
-/// usable address.
-fn new_stack() -> *mut c_void {
+/// usable address, which `arch` has to find from any other if there is 32-bit code.
+pub fn new_stack() -> *mut c_void {
     unsafe {
         let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-        let mem = mmap(null_mut(), STACK + 4096, PROT_READ | PROT_WRITE, flags, -1, 0);
+        let more = if arch::is_narrow() { STACK } else { 0 };
+        let mut mem = mmap(null_mut(), STACK + 4096 + more, PROT_READ | PROT_WRITE, flags, -1, 0);
         assert_ne!(mem, MAP_FAILED);
+        if more != 0 {
+            let below = (mem as usize + 4096).next_multiple_of(STACK) - 4096 - mem as usize;
+            if below != 0 {
+                munmap(mem, below);
+            }
+            mem = mem.add(below);
+            munmap(mem.add(STACK + 4096), more - below);
+        }
         assert_eq!(mprotect(mem, 4096, PROT_NONE), 0);
         mem.add(4096)
     }
@@ -158,15 +167,18 @@ extern "C" fn on_enter(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
 
 extern "C" fn on_syscall(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
     arch::open_kernel();
-    if crate::gpu::owned::trapped(uc) {
+    let mut f = unsafe { Frame::new(uc) };
+    if f.is_narrow() {
+        crate::nt::exception::refused_call(&mut f);
+    } else if crate::gpu::owned::trapped(uc) {
         return;
-    }
-    if unsafe { Frame::new(uc) }.syscall_number() & crate::win32k::TABLE_BIT != 0 {
+    } else if f.syscall_number() & crate::win32k::TABLE_BIT != 0 {
         // The guest may be called back, for which the signal stack is of no use.
         unsafe { arch::move_call(uc) };
         return;
+    } else {
+        crate::nt::dispatch(&mut f);
     }
-    crate::nt::dispatch(&mut unsafe { Frame::new(uc) });
     unsafe { arch::sigreturn(uc) };
 }
 

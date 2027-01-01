@@ -73,6 +73,15 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
                 return;
             }
         },
+        libc::SIGSEGV if let Some(privileged) = f.is_privileged() => {
+            if privileged {
+                0xC000_0096
+            } else {
+                // There need not be an address, and the host tells none.
+                info = vec![0, u64::MAX];
+                ACCESS_VIOLATION
+            }
+        }
         libc::SIGSEGV | libc::SIGBUS => {
             if kernel::vm().take_guard(addr) {
                 if super::thread::grow_stack(addr) {
@@ -89,8 +98,25 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
         libc::SIGFPE if code == 1 => 0xC000_0094,
         libc::SIGFPE => 0xC000_0090,
         _ if code == libc::TRAP_TRACE => 0x8000_0004,
-        _ => 0x8000_0003,
+        _ => {
+            f.set_pc(f.pc() - arch::PAST_BREAKPOINT);
+            info = vec![0];
+            0x8000_0003
+        }
     };
+    raise_here(f, status, &info);
+}
+
+/// 32-bit code has made a system call of the host's. Of Windows' there are none for it.
+pub fn refused_call(f: &mut Frame) {
+    if !f.back_to_call() {
+        say!("wkernel: a system call from 32-bit code");
+        process::exit(ILLEGAL_INSTRUCTION);
+    }
+    raise_here(f, ACCESS_VIOLATION, &[0, u64::MAX]);
+}
+
+fn raise_here(f: &mut Frame, status: Status, info: &[u64]) {
     if crate::log::trace() || status == ILLEGAL_INSTRUCTION {
         say!("exception {status:#010x} {info:x?} at {}", boot::symbol(f.pc()));
         say!("    {}", f.dump());

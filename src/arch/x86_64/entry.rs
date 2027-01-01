@@ -5,17 +5,40 @@
 //! The `test` is as long as `call [ENTRY_SLOT]; ret`. The call leaves the guest's return
 //! predictor balanced, and shows where the guest is. The first bytes stay for those who read
 //! the number from them, and the `syscall` stays for those who jump to it.
-use super::{REG_EFL, REG_R11, REG_RCX, REG_RIP, REG_RSP};
+//!
+//! In a process with 32-bit code, FS is the guest's while the guest runs: such code finds its
+//! TEB there, and the 64-bit code around it relies on that. The C library has its thread data
+//! at FS as well, so every way in and out of the kernel exchanges the two, signals included.
+//! `wk_special` is what other processes pay for it, a test that protection keys need anyway.
+use super::{REG_CSGSFS, REG_EFL, REG_R11, REG_RCX, REG_RIP, REG_RSP};
+use crate::{trap::STACK, vm::GUEST_END};
 use libc::*;
 use std::{
     arch::{asm, global_asm},
     mem::offset_of,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
 };
 
 /// Holds the address of `wk_entry`: the unused end of the page of KUSER_SHARED_DATA. All
 /// guest processes are forks, so the kernel is at one address in all of them.
 pub const ENTRY_SLOT: u64 = 0x7FFE_0FF8;
+
+/// Offsets in the 64-bit TEB. The first field is the address of the 32-bit TEB, for Windows too;
+/// the other is where the host's FS is while guest code runs, in what is reserved for debuggers.
+const TEB32: usize = 0;
+const HOST_FS: usize = 0x180;
+/// The bits of `wk_special`.
+const KEYS: u32 = 1;
+const NARROW: u32 = 2;
+
+/// What lies at the lowest address of a stack for signals in a process with 32-bit code.
+#[repr(C)]
+struct Base {
+    host_fs: u64,
+    teb: u64,
+    /// FS when the guest was interrupted last.
+    guest_fs: u64,
+}
 
 /// The guest's registers at the top of the kernel stack.
 #[repr(C, align(16))]
@@ -28,6 +51,9 @@ pub struct Entry {
     pub fp: [u8; 512],
     pub iret: [u64; 5],
 }
+
+/// CS and SS of 64-bit code, as they are in a ucontext.
+pub const SEGMENTS: i64 = 0x2B << 48 | 0x33;
 
 impl Entry {
     /// Fills in what the entry did not store, before it is looked at or replaced.
@@ -43,6 +69,7 @@ impl Entry {
         // xmm0-5 do not survive a call; now they hold the kernel's values.
         self.fp[160..256].fill(0);
         self.gregs[REG_EFL as usize] = 0x202;
+        self.gregs[REG_CSGSFS as usize] = SEGMENTS;
         // As the instruction leaves them.
         self.gregs[REG_RCX as usize] = self.gregs[REG_RIP as usize];
         self.gregs[REG_R11 as usize] = 0x202;
@@ -75,19 +102,28 @@ wk_mxcsr: .long 0x1F80
     // The PKRU values for the kernel and the guest; both 0 without protection keys.
     .section .data.wk,"aw",@progbits
     .balign 8
-    .globl wk_open, wk_closed
-    .hidden wk_open, wk_closed
+    .globl wk_open, wk_closed, wk_special, wk_handlers
+    .hidden wk_open, wk_closed, wk_special, wk_handlers
 wk_open: .long 0
 wk_closed: .long 0
+    // What is to be done on the ways in and out beside the usual.
+wk_special: .long 0
+    .balign 8
+    // What handles each signal, behind wk_signal.
+wk_handlers: .zero 8 * 65
 
     .text
     .globl wk_entry, wk_leave, wk_ret, wk_left, wk_again, wk_sigreturn, wk_sigleave, wk_sigleft, wk_sigagain
     .hidden wk_entry, wk_leave, wk_ret, wk_left, wk_again, wk_sigreturn, wk_sigleave, wk_sigleft, wk_sigagain
+    .globl wk_signal, wk_host_fs
+    .hidden wk_signal, wk_host_fs
     .balign 64
 wk_entry:
     .cfi_startproc
     .cfi_undefined rip
-    mov rcx, rsp
+    cmp dword ptr [rip + wk_special], 0
+    jne 8f
+1:  mov rcx, rsp
     mov rsp, fs:[wk_stack@tpoff]
     mov [rsp + 8*0], r8
     mov [rsp + 8*1], r9
@@ -119,9 +155,7 @@ wk_entry:
     movaps [rsp + {fp} + 400], xmm15
     mov qword ptr [rsp + {whole}], 0
     cld
-    cmp dword ptr [rip + wk_closed], 0
-    jne 8f
-1:    stmxcsr [rsp + {fp} + 24]
+    stmxcsr [rsp + {fp} + 24]
     mov eax, [rsp + {fp} + 24]
     and eax, 0xFFC0                     // Without the sticky flags.
     cmp eax, 0x1F80
@@ -129,11 +163,12 @@ wk_entry:
 2:  mov rdi, rsp
     call {call}
 
-    .balign 16
+    // A cache line of its own shows in the shortest calls.
+    .balign 64
 wk_leave:
     cmp byte ptr fs:[wk_poked@tpoff], 0
     jne wk_again
-    cmp dword ptr [rip + wk_closed], 0
+    cmp dword ptr [rip + wk_special], 0
     jne 9f
 4:  cmp qword ptr [rsp + {whole}], 0
     jne 6f
@@ -165,7 +200,13 @@ wk_ret:
     ret
 7:  ldmxcsr [rsp + {fp} + 24]
     jmp 3b
-9:  mov eax, [rip + wk_closed]
+9:  test dword ptr [rip + wk_special], {narrow}
+    jz 12f
+    mov rcx, gs:[{teb32}]
+    wrfsbase rcx                        // From here on without thread data.
+12: test dword ptr [rip + wk_special], {keys}
+    jz 4b
+    mov eax, [rip + wk_closed]
     xor ecx, ecx
     xor edx, edx
     wrpkru
@@ -176,10 +217,12 @@ wk_ret:
     mov rcx, [rsp + 8*17]
     mov rdx, [rsp + 8*15]
     mov [rsp + {iret}], rax
-    mov qword ptr [rsp + {iret} + 8], 0x33
+    movzx eax, word ptr [rsp + 8*18]    // CS and, last of the four, SS
+    mov [rsp + {iret} + 8], rax
+    movzx eax, word ptr [rsp + 8*18 + 6]
+    mov [rsp + {iret} + 32], rax
     mov [rsp + {iret} + 16], rcx
     mov [rsp + {iret} + 24], rdx
-    mov qword ptr [rsp + {iret} + 32], 0x2B
     mov r8, [rsp + 8*0]
     mov r9, [rsp + 8*1]
     mov r10, [rsp + 8*2]
@@ -201,10 +244,21 @@ wk_left:
 
 5:  ldmxcsr [rip + wk_mxcsr]
     jmp 2b
-8:  mov eax, [rip + wk_open]
+8:  test dword ptr [rip + wk_special], {keys}
+    jz 13f
+    movq xmm0, rax                      // Calls do not preserve these.
+    movq xmm1, rdx
+    mov eax, [rip + wk_open]
     xor ecx, ecx
     xor edx, edx
     wrpkru
+    movq rax, xmm0
+    movq rdx, xmm1
+13: test dword ptr [rip + wk_special], {narrow}
+    jz 1b
+wk_host_fs:
+    mov rcx, gs:[{host_fs}]
+    wrfsbase rcx
     jmp 1b
 
 wk_again:
@@ -231,7 +285,11 @@ wk_sigreturn:
 wk_sigleave:
     cmp byte ptr fs:[wk_poked@tpoff], 0
     jne wk_sigagain
-    mov rsp, rbx
+    test dword ptr [rip + wk_special], {narrow}
+    jz 1f
+    mov rax, gs:[{teb32}]
+    wrfsbase rax
+1:  mov rsp, rbx
     mov eax, 15
     syscall
 wk_sigleft:
@@ -244,18 +302,64 @@ wk_sigagain:
     call {sigagain}
     jmp wk_sigleave
     .cfi_endproc
+
+    // Signals come here first in a process with 32-bit code, and on a stack with a `Base` if
+    // they interrupt the guest. Whose FS it is tells its size: the C library's is high. The
+    // kernel goes on with the host's wherever it was: on the way in it is about to get it, and on
+    // the way out a poke starts again before the exchange.
+    .balign 16
+wk_signal:
+    .cfi_startproc
+    push rbx
+    .cfi_adjust_cfa_offset 8
+    mov rbx, rdx
+    rdfsbase rdx
+    mov rax, rdx
+    shr rax, {guest_bits}
+    jnz 1f
+    mov rax, rsp
+    and rax, {stack}
+    mov [rax + {guest_fs}], rdx
+    mov rcx, [rax + {own_fs}]
+    wrfsbase rcx
+    mov rcx, [rax + {teb}]              // Loading GS with a selector, which 32-bit code and
+    wrgsbase rcx                        // the way there do, has cleared its base.
+1:  mov rdx, rbx
+    lea rax, [rip + wk_handlers]
+    mov ecx, edi
+    call [rax + 8*rcx]
+    mov rdi, rbx
+    mov rax, [rbx + {pc}]
+    shr rax, {guest_bits}
+    jz wk_sigreturn
+    pop rbx
+    .cfi_adjust_cfa_offset -8
+    ret
+    .cfi_endproc
 "#,
     fp = const offset_of!(Entry, fp),
     whole = const offset_of!(Entry, whole),
     iret = const offset_of!(Entry, iret),
     call = sym call,
     again = sym again,
+    keys = const KEYS,
+    narrow = const NARROW,
+    teb32 = const TEB32,
+    host_fs = const HOST_FS,
+    pc = const offset_of!(ucontext_t, uc_mcontext) + offset_of!(mcontext_t, gregs) + 8 * REG_RIP as usize,
+    guest_bits = const GUEST_END.ilog2(),
+    stack = const -(STACK as i64),
+    guest_fs = const offset_of!(Base, guest_fs),
+    own_fs = const offset_of!(Base, host_fs),
+    teb = const offset_of!(Base, teb),
     sigagain = sym sigagain,
 );
 
 unsafe extern "C" {
     static wk_open: AtomicU32;
     static wk_closed: AtomicU32;
+    static wk_special: AtomicU32;
+    static wk_handlers: [AtomicUsize; 65];
     fn wk_entry();
     fn wk_leave();
     fn wk_ret();
@@ -265,6 +369,8 @@ unsafe extern "C" {
     fn wk_sigleave();
     fn wk_sigleft();
     fn wk_sigagain();
+    fn wk_signal();
+    fn wk_host_fs();
 }
 
 fn at(f: unsafe extern "C" fn()) -> u64 {
@@ -272,16 +378,21 @@ fn at(f: unsafe extern "C" fn()) -> u64 {
 }
 
 extern "C" fn call(e: *mut Entry) {
-    crate::nt::dispatch(&mut unsafe { super::Frame::entered(e) });
+    dispatch(&mut unsafe { super::Frame::entered(e) });
 }
 
 extern "C" fn again(e: *mut Entry) {
-    crate::nt::thread::check(&mut unsafe { super::Frame::entered(e) });
+    check(&mut unsafe { super::Frame::entered(e) });
 }
 
 extern "C" fn sigagain(uc: *mut c_void) {
-    crate::nt::thread::check(&mut unsafe { super::Frame::new(uc) });
+    check(&mut unsafe { super::Frame::new(uc) });
 }
+
+#[cfg(not(test))]
+use crate::nt::{dispatch, thread::check};
+#[cfg(test)]
+use tests::{check, dispatch};
 
 /// Returns from a signal handler to the guest, unless the thread is to stop.
 ///
@@ -289,7 +400,7 @@ extern "C" fn sigagain(uc: *mut c_void) {
 /// `uc` is the context argument of the innermost running handler, which holds nothing that
 /// has to be dropped.
 pub unsafe fn sigreturn(uc: *mut c_void) -> ! {
-    crate::nt::thread::check(&mut unsafe { super::Frame::new(uc) });
+    check(&mut unsafe { super::Frame::new(uc) });
     unsafe { wk_sigreturn(uc) }
 }
 
@@ -325,8 +436,64 @@ pub fn protect(mem: *mut c_void, size: usize) -> bool {
         asm!("rdpkru", in("ecx") 0, out("eax") pkru, out("edx") _, options(nostack));
         wk_open.store(pkru, Relaxed);
         wk_closed.store(pkru | 3 << (2 * key), Relaxed);
+        wk_special.fetch_or(KEYS, Relaxed);
     }
     true
+}
+
+/// Whether the processor and the host let 32-bit code run here. It takes instructions that set the
+/// base of FS: the host has no selector for a TEB, and a system call for it with every one of
+/// the guest's would be too slow.
+pub fn narrow_runs() -> bool {
+    // HWCAP2_FSGSBASE
+    unsafe { getauxval(AT_HWCAP2) & 2 != 0 }
+}
+/// Lets this process run 32-bit code as well. To be called before there are signal handlers and
+/// threads of the guest's.
+pub fn set_narrow() {
+    assert!(narrow_runs());
+    unsafe { wk_special.fetch_or(NARROW, Relaxed) };
+}
+pub fn is_narrow() -> bool {
+    unsafe { wk_special.load(Relaxed) & NARROW != 0 }
+}
+
+/// What the host is to call for a signal that `f` handles.
+pub fn handler(signal: i32, f: usize) -> usize {
+    if !is_narrow() {
+        return f;
+    }
+    unsafe { wk_handlers[signal as usize].store(f, Relaxed) };
+    wk_signal as *const () as usize
+}
+
+fn base() -> *mut Base {
+    let sp: usize;
+    unsafe { asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack)) };
+    (sp & !(STACK - 1)) as *mut Base
+}
+
+/// Prepares the calling host thread for guest code between which and ours FS changes. To be
+/// called on its stack for signals.
+pub fn share_fs(teb: u64) {
+    unsafe {
+        let fs: u64;
+        asm!("rdfsbase {}", out(reg) fs, options(nomem, nostack));
+        base().write(Base { host_fs: fs, teb, guest_fs: 0 });
+        ((teb + HOST_FS as u64) as *mut u64).write(fs);
+        // 32-bit code can only use a segment that has a selector, and the host's is 0. This is the
+        // one of its flat segment, and the base is nothing that the selector has to know.
+        asm!("mov fs, {0:e}", "wrfsbase {1}", in(reg) 0x2B, in(reg) fs, options(nostack));
+    }
+}
+
+/// Whether the guest ran without its FS: it has loaded the selector, which clears the base.
+/// Having been interrupted, it has it again.
+pub fn lost_fs() -> bool {
+    unsafe {
+        let b = &*base();
+        b.guest_fs != (b.teb as *const u64).read()
+    }
 }
 
 fn set_pkru(v: &AtomicU32) {
@@ -394,9 +561,239 @@ impl super::Frame {
             let e = unsafe { &*stack() };
             self.set_reg(REG_RIP, e.gregs[REG_RIP as usize] as u64);
             self.set_reg(REG_RSP, e.gregs[REG_RSP as usize] as u64);
+        } else if sig == SIGSEGV && pc == at(wk_host_fs) {
+            // The base of GS was lost. It is back.
         } else {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::{Frame, Start, handler, set_stack, set_teb};
+    use std::{cell::Cell, ptr::null_mut};
+
+    const CODE: usize = 0x1000_0000;
+    const TEB: usize = 0x1010_0000;
+    const TEB32_AT: usize = TEB + 0x2000;
+    const STACK_TOP: usize = 0x1020_0000;
+    const LOCKED: usize = 0x1030_0000;
+
+    // To 32-bit code and back in the way of wow64cpu.dll, looking on both sides whether the
+    // TEBs are where they should be, and then a system call.
+    global_asm!(
+        r#"
+    .text
+    .globl wk_test_code, wk_test_end
+    .hidden wk_test_code, wk_test_end
+    .balign 16
+wk_test_stub:
+    .byte 0x4C, 0x8B, 0xD1              // mov r10, rcx
+    mov eax, 7
+    test byte ptr [0x7FFE0308], 1
+    jne 1f
+    syscall
+    ret
+1:  int 0x2E
+    ret
+wk_test_code:
+    mov ecx, 0x2B
+    mov ds, ecx
+    mov es, ecx
+    mov gs, ecx
+    mov r8d, 0x53
+    mov fs, r8d
+    sub rsp, 16
+    lea rax, [rip + 2f]
+    mov [rsp], eax
+    mov dword ptr [rsp + 4], 0x23
+    jmp fword ptr [rsp]
+    .code32
+2:  mov ecx, 30
+3:  cmp dword ptr fs:[0x18], {teb32}
+    jne 9f
+    dec ecx
+    jnz 3b
+    push fs
+    pop fs
+    cmp dword ptr fs:[0x18], {teb32}
+    jne 9f
+    push gs
+    pop gs
+    push 0x33
+    .byte 0x68                          // push
+    .long {code} + 4f - wk_test_stub
+    retf
+    .code64
+4:  add rsp, 16
+    xor ecx, ecx
+    rdpkru
+    mov r8d, eax
+    call wk_test_stub
+    cmp eax, 8
+    jne 9f
+    cmp qword ptr gs:[0x30], {teb}
+    jne 9f
+    cmp dword ptr fs:[0x18], {teb32}
+    je wk_test_code
+9:  ud2
+wk_test_end:
+"#,
+        teb = const TEB,
+        teb32 = const TEB32_AT,
+        code = const CODE,
+    );
+    unsafe extern "C" {
+        fn wk_test_stub();
+        fn wk_test_code();
+        fn wk_test_end();
+    }
+
+    thread_local! {
+        static MARK: Cell<u64> = const { Cell::new(0) };
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static CHECKS: Cell<u32> = const { Cell::new(0) };
+        static POKES: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
+    }
+    const MARKED: u64 = 0x5EC4_E700_1234;
+
+    fn marked(code: i32) {
+        // What the lock is on stands for the kernel's heap.
+        if MARK.get() != MARKED || unsafe { (LOCKED as *const u64).read_volatile() } != MARKED {
+            unsafe { _exit(code) };
+        }
+    }
+    pub fn check(_: &mut Frame) {
+        marked(10);
+        CHECKS.set(CHECKS.get() + 1);
+    }
+    /// Stands in for the kernel's, until there was enough of everything.
+    pub fn dispatch(f: &mut Frame) {
+        marked(11);
+        let closed = unsafe { wk_closed.load(Relaxed) };
+        if f.syscall_number() != 7 || closed != 0 && f.arg(2) != u64::from(closed) {
+            unsafe { _exit(12) };
+        }
+        CALLS.set(CALLS.get() + 1);
+        if CALLS.get() % 2 == 0 {
+            // The other way out.
+            f.set_pc(f.pc());
+        }
+        f.set_ret(8);
+        let [guest, kernel] = POKES.get();
+        if CALLS.get() > 20_000 && guest > 5_000 && kernel > 5_000 && CHECKS.get() > guest {
+            unsafe { _exit(0) };
+        }
+    }
+    extern "C" fn on_start(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
+        open_kernel();
+        let start = Start {
+            pc: (CODE + wk_test_code as *const () as usize - wk_test_stub as *const () as usize) as u64,
+            sp: STACK_TOP as u64 - 64,
+            args: [0; 2],
+            teb: TEB as u64,
+        };
+        unsafe {
+            Frame::new(uc).start(&start);
+            sigreturn(uc)
+        }
+    }
+    extern "C" fn on_poke(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
+        open_kernel();
+        marked(13);
+        let (mut f, [guest, kernel]) = (unsafe { Frame::new(uc) }, POKES.get());
+        if f.pc() < GUEST_END {
+            POKES.set([guest + 1, kernel]);
+            unsafe { sigreturn(uc) }
+        }
+        POKES.set([guest, kernel + 1]);
+        f.poked();
+    }
+    extern "C" fn on_fault(sig: c_int, _: *mut siginfo_t, uc: *mut c_void) {
+        open_kernel();
+        marked(14);
+        let mut f = unsafe { Frame::new(uc) };
+        if f.pc() < GUEST_END && f.read_processor(sig) {
+            unsafe { sigreturn(uc) }
+        }
+        if !f.back_out(sig) {
+            unsafe { _exit(15) };
+        }
+    }
+
+    fn child(keys: bool) -> ! {
+        unsafe {
+            let map = |at: usize, size: usize| {
+                let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+                let m = mmap(at as *mut c_void, size, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
+                if m as usize != at {
+                    _exit(2);
+                }
+                at as *mut u64
+            };
+            let code = map(CODE, 4096).cast::<u8>();
+            let from = wk_test_stub as *const () as usize;
+            let len = wk_test_end as *const () as usize - from;
+            std::ptr::copy_nonoverlapping(from as *const u8, code, len);
+            if !rewrite(std::slice::from_raw_parts_mut(code, len.next_multiple_of(64)), &mut []) {
+                _exit(3);
+            }
+            map(ENTRY_SLOT as usize & !4095, 4096).add(511).write(entry());
+            let teb = map(TEB, 0x4000);
+            teb.write(TEB32_AT as u64);
+            teb.add(6).write(TEB as u64);
+            ((TEB32_AT + 0x18) as *mut u32).write(TEB32_AT as u32);
+            map(STACK_TOP - 0x10000, 0x10000);
+            map(LOCKED, 4096).write(MARKED);
+            MARK.set(MARKED);
+            if keys && !protect(LOCKED as *mut c_void, 4096) {
+                _exit(0);
+            }
+            set_narrow();
+            let mut sa: sigaction = std::mem::zeroed();
+            sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+            let all: [(c_int, extern "C" fn(c_int, *mut siginfo_t, *mut c_void)); 4] =
+                [(SIGUSR2, on_start), (SIGUSR1, on_poke), (SIGSEGV, on_fault), (SIGILL, on_fault)];
+            for (s, f) in all {
+                sa.sa_sigaction = handler(s, f as *const () as usize);
+                sigaction(s, &sa, null_mut());
+            }
+            let ss = stack_t { ss_sp: crate::trap::new_stack(), ss_flags: 0, ss_size: STACK };
+            sigaltstack(&ss, null_mut());
+            set_stack(crate::trap::new_stack() as usize + STACK);
+            set_teb(TEB as u64);
+            close_kernel();
+            syscall(SYS_tgkill, getpid(), getpid(), SIGUSR2);
+            _exit(4)
+        }
+    }
+
+    /// Signals at any time, in 32-bit code, in that of 64 bits around it and in the kernel: each
+    /// side always has its own thread data.
+    #[test]
+    fn both_sides_keep_fs() {
+        if !narrow_runs() {
+            return;
+        }
+        for keys in [false, true] {
+            let pid = unsafe { fork() };
+            if pid == 0 {
+                child(keys);
+            }
+            let (end, mut status) = (std::time::Instant::now() + std::time::Duration::from_secs(100), 0);
+            // Until it has its handlers, a signal would end it.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            while unsafe { waitpid(pid, &mut status, WNOHANG) } == 0 {
+                let late = std::time::Instant::now() > end;
+                unsafe { kill(pid, if late { SIGKILL } else { SIGUSR1 }) };
+                for _ in 0..500 {
+                    std::hint::spin_loop();
+                }
+            }
+            assert_eq!(status, 0, "keys: {keys}");
+        }
     }
 }

@@ -10,10 +10,17 @@ mod kmode;
 pub use access::*;
 pub use host::*;
 pub use kmode::*;
-pub use entry::{ENTRY_SLOT, call_on, close_kernel, entry, open_kernel, protect, rewrite, set_stack, sigreturn, stack};
-use entry::Entry;
+pub use entry::{
+    ENTRY_SLOT, call_on, close_kernel, entry, handler, is_narrow, open_kernel, protect, rewrite, set_stack, sigreturn,
+    stack,
+};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use entry::{narrow_runs, set_narrow};
+use entry::{Entry, SEGMENTS};
 
 pub const MACHINE: u16 = 0x8664;
+/// The machine of 32-bit programs, which the processor runs as well.
+pub const NARROW_MACHINE: Option<u16> = Some(0x14C);
 pub const AUDIT_ARCH: u32 = 0xC000_003E;
 /// PROCESSOR_ARCHITECTURE_AMD64
 pub const PROCESSOR_ARCHITECTURE: u16 = 9;
@@ -47,6 +54,32 @@ const REGS: [(usize, i32); 17] = [
     (0xF0, REG_R15),
     (0xF8, REG_RIP),
 ];
+
+/// The code segment of 32-bit code, with Windows as with the host.
+const NARROW_CS: u64 = 0x23;
+/// What Windows has in FS.
+const NT_FS: u16 = 0x53;
+
+/// The length of an instruction that loads FS from a register, otherwise 0.
+fn loads_fs(code: &[u8; 3]) -> u64 {
+    match *code {
+        [0x8E, 0xE0..=0xE7, _] => 2,
+        [0x40..=0x4F, 0x8E, 0xE0..=0xE7] => 3,
+        _ => 0,
+    }
+}
+
+/// Whether code is at an instruction that only the kernel may use.
+fn privileged(code: &[u8; 4]) -> bool {
+    let i = code.iter().position(|b| !matches!(b, 0x40..=0x4F | 0x66 | 0xF2 | 0xF3)).unwrap_or(0);
+    match code[i] {
+        // hlt, cli, sti, in, out, ins, outs
+        0xF4 | 0xFA | 0xFB | 0xE4..=0xE7 | 0xEC..=0xEF | 0x6C..=0x6F => true,
+        // lgdt and the like; clts, invd, wbinvd; control and debug registers; model-specific ones
+        0x0F => matches!(code.get(i + 1), Some(0x00 | 0x01 | 0x06 | 0x08 | 0x09 | 0x20..=0x23 | 0x30 | 0x32)),
+        _ => false,
+    }
+}
 
 /// The registers of a guest thread that is in the kernel, by a signal or by a call.
 pub struct Frame {
@@ -117,13 +150,51 @@ impl Frame {
     pub fn ret(&self) -> u64 {
         self.reg(REG_RAX)
     }
+    /// The next bytes of the code, and zeros for those on another page.
+    fn code<const N: usize>(&self) -> [u8; N] {
+        let pc = self.pc();
+        std::array::from_fn(|i| if (pc as usize & 0xFFF) + i < 0x1000 { unsafe { vm::read(pc + i as u64) } } else { 0 })
+    }
+    /// Whether this is 32-bit code.
+    pub fn is_narrow(&self) -> bool {
+        self.segments() & 0xFFFF == NARROW_CS
+    }
+    fn segments(&self) -> u64 {
+        self.reg(REG_CSGSFS)
+    }
+    fn set_narrow(&mut self, on: bool) {
+        self.set_reg(REG_CSGSFS, SEGMENTS as u64 & !0xFFFF | if on { NARROW_CS } else { SEGMENTS as u64 & 0xFFFF })
+    }
+    /// For a system call of 32-bit code, which no Windows serves: whether its pc is known, and is now
+    /// that of the instruction.
+    pub fn back_to_call(&mut self) -> bool {
+        // `int 0x80`. For `syscall` the host has its own pc here.
+        let known = self.pc() < vm::GUEST_END;
+        if known {
+            self.set_reg(REG_RIP, self.pc() - 2);
+        }
+        known
+    }
     /// The first arguments of a function that was just entered, for diagnostics.
     pub fn arguments(&self) -> String {
         [REG_RCX, REG_RDX, REG_R8, REG_R9].map(|r| format!("{:x}", self.reg(r))).join(", ")
     }
-    /// Programs read counters without our help.
-    pub fn read_processor(&mut self, _sig: i32) -> bool {
-        false
+    /// Programs read counters without our help. But the host has no selector for FS like Windows:
+    /// what is loaded there on the way to 32-bit code is there already, and remains.
+    pub fn read_processor(&mut self, sig: i32) -> bool {
+        if sig != SIGSEGV || !is_narrow() {
+            return false;
+        }
+        if self.reg(REG_TRAPNO) == 13 && self.reg(REG_ERR) == u64::from(NT_FS & !3) {
+            let n = loads_fs(&self.code());
+            self.set_reg(REG_RIP, self.pc() + n);
+            return n != 0;
+        }
+        self.is_narrow() && entry::lost_fs()
+    }
+    /// For general protection: whether only the kernel may use the instruction.
+    pub fn is_privileged(&self) -> Option<bool> {
+        (self.reg(REG_TRAPNO) == 13).then(|| privileged(&self.code()))
     }
     /// Makes the thread trap after each instruction.
     pub fn set_step(&mut self, on: bool) {
@@ -179,6 +250,7 @@ impl Frame {
     /// Continues elsewhere with another stack.
     pub fn redirect(&mut self, pc: u64, sp: u64) {
         self.whole();
+        self.set_narrow(false);
         self.set_reg(REG_RIP, pc);
         self.set_reg(REG_RSP, sp);
         // Not in single steps, nor with string instructions going down.
@@ -217,6 +289,9 @@ impl Frame {
             }
         }
         set_teb(s.teb);
+        if is_narrow() {
+            entry::share_fs(s.teb);
+        }
     }
 
     /// # Safety
@@ -229,7 +304,7 @@ impl Frame {
             for (off, r) in REGS {
                 (ctx.add(off) as *mut u64).write_unaligned(self.reg(r));
             }
-            (ctx.add(0x38) as *mut [u16; 6]).write_unaligned([0x33, 0x2B, 0x2B, 0x53, 0x2B, 0x2B]);
+            (ctx.add(0x38) as *mut [u16; 6]).write_unaligned([self.segments() as u16, 0x2B, 0x2B, NT_FS, 0x2B, 0x2B]);
             (ctx.add(0x44) as *mut u32).write_unaligned(self.reg(REG_EFL) as u32);
             let fp = self.fp;
             if !fp.is_null() {
@@ -253,6 +328,7 @@ impl Frame {
                 }
             }
             if flags & 1 != 0 {
+                self.set_narrow(is_narrow() && u64::from((ctx.add(0x38) as *const u16).read_unaligned()) == NARROW_CS);
                 let fl = (ctx.add(0x44) as *const u32).read_unaligned();
                 self.set_reg(REG_EFL, u64::from(fl & 0x0004_0DD5 | 0x202));
             }
@@ -275,11 +351,6 @@ impl Frame {
             .collect::<Vec<_>>()
             .join(" ")
     }
-}
-
-/// What the host is to call for a signal that `f` handles.
-pub fn handler(_signal: i32, f: usize) -> usize {
-    f
 }
 
 /// Where guest code and drivers find the TEB.
@@ -318,7 +389,7 @@ pub unsafe fn initial_context(ctx: *mut u8, pc: u64, sp: u64, args: [u64; 2]) {
         w64(0x88, args[1]);
         (ctx.add(CTX_FLAGS) as *mut u32).write_unaligned(CONTEXT_FULL);
         (ctx.add(0x34) as *mut u32).write_unaligned(0x1F80);
-        (ctx.add(0x38) as *mut [u16; 6]).write_unaligned([0x33, 0x2B, 0x2B, 0x53, 0x2B, 0x2B]);
+        (ctx.add(0x38) as *mut [u16; 6]).write_unaligned([0x33, 0x2B, 0x2B, NT_FS, 0x2B, 0x2B]);
         (ctx.add(0x44) as *mut u32).write_unaligned(0x202);
         (ctx.add(CTX_FLTSAVE) as *mut u16).write_unaligned(0x27F);
         (ctx.add(CTX_FLTSAVE + 24) as *mut u32).write_unaligned(0x1F80);
@@ -394,7 +465,7 @@ pub fn follows_call(pc: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{features, signature};
+    use super::{features, loads_fs, privileged, signature};
 
     #[test]
     fn families_and_models() {
@@ -403,6 +474,16 @@ mod tests {
         assert_eq!(signature(0x00A1_0F11), (25, 0x1101));
         assert_eq!(signature(0x0000_0F29), (15, 0x0209));
         assert_eq!(signature(0x00F1_0543), (5, 0x0403));
+    }
+
+    #[test]
+    fn instructions_by_their_bytes() {
+        // mov fs, r8d; mov fs, eax; mov gs, eax; mov fs, [rax]
+        assert_eq!([[0x41, 0x8E, 0xE0], [0x8E, 0xE0, 0xF4], [0x8E, 0xE8, 0], [0x8E, 0x20, 0]].map(|c| loads_fs(&c)), [3, 2, 0, 0]);
+        // hlt; in ax, dx; mov rax, cr0; mov r8, cr8
+        assert!([[0xF4, 0, 0, 0], [0x66, 0xED, 0, 0], [0x0F, 0x20, 0xC0, 0], [0x44, 0x0F, 0x20, 0xC0]].iter().all(privileged));
+        // mov eax, [rcx]; int 0x2e; movups xmm0, [rcx]
+        assert!(![[0x8B, 0x01, 0, 0], [0xCD, 0x2E, 0, 0], [0x0F, 0x10, 0x01, 0]].iter().any(privileged));
     }
 
     #[test]
