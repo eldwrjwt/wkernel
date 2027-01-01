@@ -96,6 +96,9 @@ pub const TABLE: &[(&str, Handler)] = &[
             5 => {
                 let h: u64 = cx.at(2)?;
                 let token = if h == 0 { None } else { Some(super::token::get(h)?) };
+                if token.as_ref().is_some_and(|t| t.kind != 2) {
+                    return Err(BAD_TOKEN_TYPE);
+                }
                 target(cx.a(0))?.impersonate(token);
             }
             // Base priority, relative to that of the process. The host schedules all alike.

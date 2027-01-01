@@ -8,7 +8,12 @@
 //!
 //! Lock order: the object tables come before a port's state, and no two states are held at
 //! the same time.
-use super::{Attributes, Blob, Cx, Handler, put, reply, sync::deadline, ustr};
+use super::{
+    Attributes, Blob, Cx, Handler, put, reply,
+    sync::deadline,
+    token::{Token, effective},
+    ustr,
+};
 use crate::{
     kernel::{self, Thread, me, thread},
     lock::Mutex,
@@ -68,6 +73,10 @@ const REFUSED: Status = 0xC000_0041;
 const MISMATCH: Status = 0xC000_021F;
 const INVALID_MESSAGE: Status = 0xC000_0702;
 const MESSAGE_TOO_LONG: Status = 0xC000_002F;
+/// SecurityImpersonation: a server may do all on this machine that the client may.
+const IMPERSONATION: u32 = 2;
+/// In place of the number of a security context: who the sender is now.
+const SENDER_NOW: u64 = -2i64 as u64;
 
 /// What of the kernel listens on a port.
 #[derive(Clone, Copy, PartialEq)]
@@ -119,6 +128,45 @@ struct State {
     /// and access.
     handles: HashMap<u32, Vec<[u32; 3]>>,
     next: u64,
+    /// The client as the server may take its place.
+    client: Client,
+    /// Clients of messages that name them, by number.
+    contexts: HashMap<u64, Arc<Token>>,
+}
+
+/// Who a server acts as when it takes the place of its client, and how far that goes.
+struct Client {
+    level: u32,
+    /// Who the client was when it connected, if the server does not see later changes.
+    token: Option<Arc<Token>>,
+}
+impl Default for Client {
+    fn default() -> Self {
+        Client { level: IMPERSONATION, token: None }
+    }
+}
+impl Client {
+    /// As SECURITY_QUALITY_OF_SERVICE says: length, level, whether changes are seen.
+    fn new(quality: u64) -> Client {
+        if quality == 0 {
+            return Client::default();
+        }
+        let (level, dynamic) = unsafe { (vm::read::<u32>(quality + 4), vm::read::<u8>(quality + 8) != 0) };
+        Client { level, token: (!dynamic).then(|| acting(&effective(), level)) }
+    }
+}
+/// Who this thread acts as, for a server as ALPC_SECURITY_ATTR says: flags, quality of service and
+/// the number of the context.
+fn security_context(a: u64) -> Arc<Token> {
+    let level = match unsafe { vm::read::<u64>(a + 8) } {
+        0 => IMPERSONATION,
+        quality => unsafe { vm::read(quality + 4) },
+    };
+    acting(&effective(), level)
+}
+/// A token for a thread that takes the place of who has `token`, with no more than `level`.
+fn acting(token: &Arc<Token>, level: u32) -> Arc<Token> {
+    if token.kind == 2 && token.level <= level { token.clone() } else { token.copy(2, level).into() }
 }
 
 #[derive(Clone)]
@@ -145,7 +193,9 @@ struct Message {
     /// Where the receiver has the view.
     remote: AtomicU64,
     handles: Mutex<Vec<Handle>>,
-    token: Arc<super::token::Token>,
+    token: Arc<Token>,
+    /// How far the receiver may go in the sender's place.
+    level: u32,
     /// What counts the messages of the port this one is for, and its number there, which it gets
     /// when it is taken from the queue.
     count: Arc<AtomicU32>,
@@ -328,7 +378,7 @@ fn join(server: &Arc<Port>, client: &Arc<Port>) -> Result<()> {
         kernel::kernel().ports.lock().push(own);
         return Ok(());
     }
-    let (back, m, _) = connect(r"\SeLsaCommandPort", 0x200, vec![0; 0x18], Cargo::default(), false, None)?;
+    let (back, m, _) = connect(r"\SeLsaCommandPort", 0x200, 0, vec![0; 0x18], Cargo::default(), false, None)?;
     note!("the reference monitor asks for a connection, message {}", m.id);
     // Ends only know each other weakly, and these have no handles.
     kernel::kernel().ports.lock().extend([own, back]);
@@ -418,7 +468,8 @@ pub fn closed(t: &mut Tables, p: &Arc<Port>) {
         view: None,
         remote: AtomicU64::new(0),
         handles: Mutex::default(),
-        token: Arc::new(super::token::Token::system()),
+        token: Arc::new(Token::system()),
+        level: IMPERSONATION,
         count: peer.received.clone(),
         number: AtomicU32::new(0),
     });
@@ -542,11 +593,20 @@ struct Cargo {
     context: u64,
     view: Option<View>,
     handles: Vec<Handle>,
+    /// Whose message it is, if not the sender's own.
+    token: Option<Arc<Token>>,
 }
 fn cargo(p: &Arc<Port>, attrs: u64) -> Result<Cargo> {
     let mut c = Cargo::default();
     if let Some(a) = sent(attrs, ATTR_CONTEXT) {
         c.context = unsafe { vm::read(a + 8) };
+    }
+    if let Some(a) = sent(attrs, ATTR_SECURITY) {
+        let n: u64 = unsafe { vm::read(a + 0x10) };
+        c.token = if n == SENDER_NOW { Some(security_context(a)) } else { p.state.lock().contexts.get(&n).cloned() };
+        if c.token.is_none() {
+            gap!("ALPC security context {n:#x} is not one of the port's");
+        }
     }
     if let Some(a) = sent(attrs, ATTR_VIEW) {
         let base: u64 = unsafe { vm::read(a + 0x10) };
@@ -630,7 +690,7 @@ fn deliver(
     context: (u64, u64, u32, u32),
     view: Option<&View>,
     handles: Vec<Handle>,
-    token: Option<&super::token::Token>,
+    token: Option<&Token>,
 ) -> Result<u64> {
     let mut remote = 0;
     let mut valid = 0;
@@ -677,6 +737,11 @@ fn deliver(
 
 fn new_message(p: &Arc<Port>, kind: u16, data: Vec<u8>, c: Cargo, wait: bool) -> Arc<Message> {
     let t = thread();
+    let (level, always) = {
+        let s = p.state.lock();
+        (s.client.level, s.client.token.clone())
+    };
+    let level = c.token.as_ref().map_or(level, |t| t.level);
     Arc::new(Message {
         id: message_id(),
         kind: if crate::km::is_guest() { kind } else { kind | FROM_KERNEL },
@@ -690,7 +755,8 @@ fn new_message(p: &Arc<Port>, kind: u16, data: Vec<u8>, c: Cargo, wait: bool) ->
         view: c.view,
         remote: AtomicU64::new(0),
         handles: Mutex::new(c.handles),
-        token: super::token::effective(),
+        token: c.token.or(always).unwrap_or_else(effective),
+        level,
         count: p.counter(),
         number: AtomicU32::new(0),
     })
@@ -746,7 +812,8 @@ fn respond(p: &Arc<Port>, raw: Raw, c: Cargo) -> Result<()> {
         view: c.view,
         remote: AtomicU64::new(0),
         handles: Mutex::new(c.handles),
-        token: super::token::effective(),
+        token: effective(),
+        level: IMPERSONATION,
         count: m.port.received.clone(),
         number: AtomicU32::new(0),
     });
@@ -925,7 +992,7 @@ fn transact(cx: &mut Cx) -> Result<Status> {
 
 /// Connects to a named port. Returns the client port and the request, which is answered or
 /// will be.
-fn connect(name: &str, max: u64, data: Vec<u8>, c: Cargo, wait: bool, until: Option<Instant>) -> Result<(Arc<Port>, Arc<Message>, Option<Answer>)> {
+fn connect(name: &str, max: u64, quality: u64, data: Vec<u8>, c: Cargo, wait: bool, until: Option<Instant>) -> Result<(Arc<Port>, Arc<Message>, Option<Answer>)> {
     note!("connect to {name}");
     let server = {
         let mut t = tables();
@@ -937,6 +1004,7 @@ fn connect(name: &str, max: u64, data: Vec<u8>, c: Cargo, wait: bool, until: Opt
         }
     };
     let p = Port::new(max as usize, None);
+    p.state.lock().client = Client::new(quality);
     if server.kernel.is_some() {
         join(&server, &p)?;
         let m = new_message(&p, CONNECTION_REQUEST, vec![], Cargo::default(), false);
@@ -976,7 +1044,8 @@ fn accept(cx: &mut Cx, server: &Arc<Port>, request: u64, context: Option<u64>, y
                 view: None,
                 remote: AtomicU64::new(0),
                 handles: Mutex::default(),
-                token: super::token::effective(),
+                token: effective(),
+                level: IMPERSONATION,
                 count: m.port.received.clone(),
                 number: AtomicU32::new(0),
             }));
@@ -1012,7 +1081,7 @@ fn alpc_connect(cx: &mut Cx, name: String, attrs: u64) -> Result<Status> {
         None => Cargo::default(),
     };
     let wait = flags & SYNC_REQUEST != 0;
-    let (p, m, a) = connect(&name, max, data, c, wait, until)?;
+    let (p, m, a) = connect(&name, max, if attrs == 0 { 0 } else { attrs + 4 }, data, c, wait, until)?;
     p.set(attrs);
     if let Some(a) = a {
         let n = write_message(msg, room.filter(|_| msg != 0), m.id, a.kind, a.from, &a.data)?;
@@ -1046,7 +1115,7 @@ fn lpc_connect(cx: &mut Cx, server_view: usize) -> Result<Status> {
     if sv != 0 {
         put(sv + 8, [0u64, 0]);
     }
-    let (p, m, a) = connect(&name, 0x1000, data, c, true, None)?;
+    let (p, m, a) = connect(&name, 0x1000, cx.a(2), data, c, true, None)?;
     if cv != 0 {
         put(cv + 0x20, [base, m.remote.load(Acquire)]);
     }
@@ -1179,7 +1248,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             3 => {
                 let peer = port(cx.a(0))?.state.lock().peer.upgrade().ok_or(INVALID_PARAMETER)?;
                 let user = if peer.kernel.is_some() {
-                    super::token::Token::system().user
+                    Token::system().user
                 } else {
                     let process = tables().processes.get(&peer.pid).cloned().ok_or(INVALID_PARAMETER)?;
                     process.token.lock().user.clone()
@@ -1275,14 +1344,24 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtAlpcDeleteResourceReserve", |_| Ok(SUCCESS)),
     ("NtAlpcCreateSecurityContext", |cx| {
-        put(cx.a(2) + 0x10, 1u64);
+        let (p, a) = (port(cx.a(0))?, cx.a(2));
+        let new = security_context(a);
+        let mut s = p.state.lock();
+        s.next += 0x10;
+        let n = s.next;
+        s.contexts.insert(n, new);
+        drop(s);
+        put(a + 0x10, n);
         Ok(SUCCESS)
     }),
-    ("NtAlpcDeleteSecurityContext", |_| Ok(SUCCESS)),
+    ("NtAlpcDeleteSecurityContext", |cx| {
+        let old = port(cx.a(0))?.state.lock().contexts.remove(&cx.a(2));
+        old.map(|_| SUCCESS).ok_or(INVALID_PARAMETER)
+    }),
     ("NtAlpcRevokeSecurityContext", |_| Ok(SUCCESS)),
     ("NtAlpcImpersonateClientOfPort", |cx| {
         let m = held(&port(cx.a(0))?, cx.a(1))?;
-        thread().impersonate(Some(m.token.clone()));
+        thread().impersonate(Some(acting(&m.token, m.level)));
         Ok(SUCCESS)
     }),
     ("NtAlpcOpenSenderProcess", |cx| {
@@ -1334,7 +1413,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtReplyWaitReceivePortEx", |cx| lpc_receive(cx, deadline(cx.a(4)))),
     ("NtImpersonateClientOfPort", |cx| {
         let m = held(&port(cx.a(0))?, cx.a(1))?;
-        thread().impersonate(Some(m.token.clone()));
+        thread().impersonate(Some(acting(&m.token, m.level)));
         Ok(SUCCESS)
     }),
 ];
@@ -1374,7 +1453,8 @@ mod tests {
                 view: None,
                 remote: AtomicU64::new(0),
                 handles: Mutex::default(),
-                token: Arc::new(super::super::token::Token::system()),
+                token: Arc::new(Token::system()),
+                level: IMPERSONATION,
                 count: to.received.clone(),
                 number: AtomicU32::new(0),
             })

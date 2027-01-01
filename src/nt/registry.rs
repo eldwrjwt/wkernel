@@ -599,7 +599,7 @@ pub fn spelling(key: &str) -> Option<String> {
 }
 
 /// What a value of text says, up to its end.
-fn units_of(data: &[u8]) -> String {
+pub(super) fn units_of(data: &[u8]) -> String {
     let w: Vec<u16> = data.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|c| *c != 0).collect();
     String::from_utf16_lossy(&w)
 }

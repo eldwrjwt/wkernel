@@ -285,6 +285,20 @@ impl Token {
             marks: 0,
         }
     }
+    /// Whoever did not say who he is: in no group, not even that of everyone.
+    fn anonymous(session: u32) -> Token {
+        let user = sid(5, &[7]);
+        let state = State {
+            groups: vec![],
+            privileges: vec![],
+            integrity: 0,
+            session,
+            dacl: acl(&[(&user, 0x1000_0000)]),
+            owner: user.clone(),
+            group: user.clone(),
+        };
+        Token { logon: 0x3E6, user, state: Mutex::new(state), kind: 2, level: 2, ..Token::system() }
+    }
     pub fn copy(&self, kind: u32, level: u32) -> Token {
         Token {
             id: new_luid(),
@@ -731,7 +745,16 @@ pub const TABLE: &[(&str, Handler)] = &[
         cx.put(2, u8::from(same));
         Ok(SUCCESS)
     }),
-    ("NtImpersonateAnonymousToken", |_| Ok(SUCCESS)),
+    ("NtImpersonateAnonymousToken", |cx| {
+        let t = super::thread::target(cx.a(0))?;
+        // Who is confined does not get out of it this way.
+        if !effective().restricted.is_empty() {
+            return Err(ACCESS_DENIED);
+        }
+        let session = me().token.lock().state.lock().session;
+        t.impersonate(Some(Token::anonymous(session).into()));
+        Ok(SUCCESS)
+    }),
     ("NtAllocateLocallyUniqueId", |cx| {
         cx.put(0, new_luid());
         Ok(SUCCESS)
