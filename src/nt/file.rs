@@ -3,18 +3,20 @@
 use super::{
     Attributes, Blob, Cx, Handler, afd, condrv, devquery,
     input,
-    io::{self, Call},
+    io::{self, Call, Device, Request},
     memory::Landing,
     pipe, put, put_status, redirector, reparse, reply, ustr, watch,
 };
 use crate::{
     fs,
+    kernel::kernel,
     lock::Mutex,
     ob::{self, File, Object},
     status::*,
     vm,
 };
 use std::{
+    collections::HashMap,
     ffi::CString,
     fs::Metadata,
     os::{
@@ -22,7 +24,10 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::{Acquire, Relaxed, Release}},
+    },
 };
 
 const ATTR_DIRECTORY: u32 = 0x10;
@@ -34,12 +39,12 @@ pub const TABLE: &[(&str, Handler)] = &[
         Some(s) => Ok(s),
         None => match afd::open(cx, cx.d(8), (cx.a(9), cx.d(10)))? {
             Some(s) => Ok(s),
-            None => open(cx, cx.d(7), cx.d(8)),
+            None => open(cx, cx.d(6), cx.d(7), cx.d(8)),
         },
     }),
     ("NtOpenFile", |cx| match condrv::open(cx, cx.d(5), cx.d(4), (0, 0))? {
         Some(s) => Ok(s),
-        None => open(cx, 1, cx.d(5)),
+        None => open(cx, cx.d(4), 1, cx.d(5)),
     }),
     ("NtReadFile", |cx| transfer(cx, false)),
     ("NtWriteFile", |cx| transfer(cx, true)),
@@ -48,8 +53,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtCopyFileChunk", copy),
     ("NtFlushBuffersFile", |cx| flush(cx, 1)),
     ("NtFlushBuffersFileEx", |cx| flush(cx, 4)),
-    ("NtLockFile", |cx| io::at_once(cx, |cx| done(cx.a(4), 0))),
-    ("NtUnlockFile", |cx| done(cx.a(1), 0)),
+    ("NtLockFile", lock_file),
+    ("NtUnlockFile", unlock_file),
     ("NtQueryInformationFile", query),
     ("NtSetInformationFile", set),
     ("NtQueryVolumeInformationFile", volume),
@@ -182,7 +187,109 @@ const OPEN_REPARSE_POINT: u32 = 0x20_0000;
 /// so there are no entries.
 const REPARSE_INDEX: &str = r"$Extend\$Reparse:$R:$INDEX_ALLOCATION";
 
-fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
+type Key = (u64, u64);
+
+#[derive(Default)]
+struct ShareEntry {
+    open: u32,
+    readers: u32,
+    writers: u32,
+    deleters: u32,
+    shared_read: u32,
+    shared_write: u32,
+    shared_delete: u32,
+}
+
+/// Active NT share-access counts keyed by host `(dev, ino)`.
+#[derive(Default)]
+pub struct Shares(HashMap<Key, ShareEntry>);
+
+#[derive(Clone, Copy)]
+struct ShareMask {
+    read: bool,
+    write: bool,
+    delete: bool,
+    sr: bool,
+    sw: bool,
+    sd: bool,
+}
+
+impl ShareMask {
+    fn from(access: u32, share: u32) -> Option<Self> {
+        let read = access & 0xB000_0021 != 0;
+        let write = access & 0x5000_0006 != 0;
+        let delete = access & 0x1001_0000 != 0;
+        if !(read || write || delete) {
+            return None;
+        }
+        Some(Self {
+            read,
+            write,
+            delete,
+            sr: share & 1 != 0,
+            sw: share & 2 != 0,
+            sd: share & 4 != 0,
+        })
+    }
+}
+
+/// Held while a file handle stays open; dropping it removes its share counts.
+pub struct Share {
+    shares: &'static Mutex<Shares>,
+    key: Key,
+    mask: ShareMask,
+}
+
+impl Share {
+    fn is_for(&self, m: &Metadata) -> bool {
+        self.key == (m.dev(), m.ino())
+    }
+
+    fn acquire(shares: &'static Mutex<Shares>, m: &Metadata, mask: ShareMask) -> Result<Share> {
+        let key = (m.dev(), m.ino());
+        let mut all = shares.lock();
+        if let Some(e) = all.0.get(&key)
+            && e.open > 0
+            && ((mask.read && e.shared_read < e.open)
+                || (mask.write && e.shared_write < e.open)
+                || (mask.delete && e.shared_delete < e.open)
+                || (!mask.sr && e.readers > 0)
+                || (!mask.sw && e.writers > 0)
+                || (!mask.sd && e.deleters > 0))
+        {
+            return Err(SHARING_VIOLATION);
+        }
+        let e = all.0.entry(key).or_default();
+        e.open += 1;
+        e.readers += u32::from(mask.read);
+        e.writers += u32::from(mask.write);
+        e.deleters += u32::from(mask.delete);
+        e.shared_read += u32::from(mask.sr);
+        e.shared_write += u32::from(mask.sw);
+        e.shared_delete += u32::from(mask.sd);
+        Ok(Share { shares, key, mask })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut all = self.shares.lock();
+        if let Some(e) = all.0.get_mut(&self.key) {
+            e.open -= 1;
+            e.readers -= u32::from(self.mask.read);
+            e.writers -= u32::from(self.mask.write);
+            e.deleters -= u32::from(self.mask.delete);
+            e.shared_read -= u32::from(self.mask.sr);
+            e.shared_write -= u32::from(self.mask.sw);
+            e.shared_delete -= u32::from(self.mask.sd);
+            if e.open == 0 {
+                all.0.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn open(cx: &mut Cx, share_access: u32, disposition: u32, options: u32) -> Result<Status> {
     if let Some(s) = pipe::open(cx, disposition, options)? {
         return Ok(s);
     }
@@ -228,9 +335,15 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
     if dir && before.is_none() {
         std::fs::create_dir(&host).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
     }
-    let read = access & 0x9000_0021 != 0;
+    let read = access & 0xB000_0021 != 0;
     let write = access & 0x5000_0006 != 0;
     let maximum = access & 0x0200_0000 != 0;
+    let share_bits = access | if options & 0x1000 != 0 { 0x1_0000 } else { 0 };
+    let mask = dev.is_none().then(|| ShareMask::from(share_bits, share_access)).flatten();
+    let mut share_guard = None;
+    if let (Some(m), Some(mask)) = (before.as_ref(), mask) {
+        share_guard = Some(Share::acquire(&kernel().shares, m, mask)?);
+    }
     let mut flags = match () {
         _ if dir => libc::O_RDONLY | libc::O_DIRECTORY,
         _ if write || maximum => libc::O_RDWR,
@@ -274,6 +387,13 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
         return Err(host_error());
     }
     let fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    if let Some(mask) = mask {
+        let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
+        if share_guard.as_ref().is_none_or(|s| !s.is_for(&m)) {
+            drop(share_guard.take());
+            share_guard = Some(Share::acquire(&kernel().shares, &m, mask)?);
+        }
+    }
     if writes(flags) {
         // It may be new, and an overlay makes another file of one that is written to.
         let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
@@ -293,6 +413,7 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
         watcher: Mutex::new(None),
         doomed: (if options & 0x1000 != 0 && dev.is_none() { ON_CLOSE } else { 0 }).into(),
         writer: writer.map(Arc::new),
+        share: Mutex::new(share_guard),
         io: io::Io::new(options),
     };
     if dev.is_none() {
@@ -442,8 +563,176 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
     Ok((SUCCESS, n as u64))
 }
 
+#[derive(Clone, Copy)]
+struct ByteLock {
+    owner: usize,
+    key: u32,
+    start: u64,
+    end: u64,
+    exclusive: bool,
+}
+impl ByteLock {
+    fn new(owner: usize, key: u32, start: u64, len: u64, exclusive: bool) -> ByteLock {
+        ByteLock { owner, key, start, end: start.saturating_add(len), exclusive }
+    }
+}
+
+/// The byte-range locks of one file, and the calls that wait for one, in their order.
+#[derive(Default)]
+struct Locked {
+    held: Vec<ByteLock>,
+    waiting: Vec<(Arc<Request>, ByteLock)>,
+}
+impl Locked {
+    fn grant(&mut self, l: ByteLock) -> bool {
+        // An empty range is in nobody's way.
+        let free = l.start == l.end
+            || !self.held.iter().any(|h| (l.exclusive || h.exclusive) && l.start < h.end && h.start < l.end);
+        if free && l.start != l.end {
+            self.held.push(l);
+        }
+        free
+    }
+    /// Gives those that wait what they can have now.
+    fn serve(&mut self) -> Vec<Arc<Request>> {
+        let mut done = vec![];
+        for (r, l) in std::mem::take(&mut self.waiting) {
+            if self.grant(l) {
+                r.settle(SUCCESS, 0, &[]);
+                done.push(r);
+            } else {
+                self.waiting.push((r, l));
+            }
+        }
+        done
+    }
+    fn is_idle(&self) -> bool {
+        self.held.is_empty() && self.waiting.is_empty()
+    }
+}
+
+/// Active NT byte-range file locks keyed by host `(dev, ino)`.
+#[derive(Default)]
+pub struct FileLocks {
+    /// The number of files in the map, for a look without the lock.
+    files: AtomicU32,
+    map: Mutex<HashMap<Key, Locked>>,
+}
+
+impl FileLocks {
+    /// With `r`, a call that cannot have the lock yet is kept, and PENDING returned.
+    fn lock(&self, file: Key, l: ByteLock, at_once: bool, r: Option<&Arc<Request>>) -> Result<()> {
+        let mut map = self.map.lock();
+        let all = map.entry(file).or_default();
+        let result = if all.grant(l) {
+            Ok(())
+        } else if at_once {
+            Err(LOCK_NOT_GRANTED)
+        } else {
+            all.waiting.extend(r.map(|r| (r.clone(), l)));
+            Err(PENDING)
+        };
+        if all.is_idle() {
+            map.remove(&file);
+        }
+        self.files.store(map.len() as u32, Release);
+        result
+    }
+
+    /// Returns the calls that have their lock because of this, to be given to `finish`.
+    fn unlock(&self, file: Key, owner: usize, key: u32, start: u64, len: u64) -> Result<Vec<Arc<Request>>> {
+        if len == 0 {
+            return Ok(vec![]);
+        }
+        let end = start.saturating_add(len);
+        let mut map = self.map.lock();
+        let all = map.get_mut(&file).ok_or(RANGE_NOT_LOCKED)?;
+        let same = |l: &ByteLock| l.owner == owner && l.key == key && l.start == start && l.end == end;
+        let i = all.held.iter().position(same).ok_or(RANGE_NOT_LOCKED)?;
+        all.held.swap_remove(i);
+        let done = all.serve();
+        if all.is_idle() {
+            map.remove(&file);
+        }
+        self.files.store(map.len() as u32, Release);
+        Ok(done)
+    }
+
+    /// Takes all locks from a file object whose last handle is gone, and ends its waiting calls.
+    fn unlock_all(&self, owner: usize) -> Vec<Arc<Request>> {
+        let mut done = vec![];
+        if self.files.load(Acquire) == 0 {
+            return done;
+        }
+        let mut map = self.map.lock();
+        map.retain(|_, all| {
+            let before = all.held.len() + all.waiting.len();
+            all.held.retain(|l| l.owner != owner);
+            all.waiting.retain(|(r, l)| {
+                let other = l.owner != owner;
+                if !other {
+                    r.settle(RANGE_NOT_LOCKED, 0, &[]);
+                    done.push(r.clone());
+                }
+                other
+            });
+            if before != all.held.len() + all.waiting.len() {
+                done.extend(all.serve());
+            }
+            !all.is_idle()
+        });
+        self.files.store(map.len() as u32, Release);
+        done
+    }
+}
+
+impl Device for FileLocks {
+    fn withdraw(&self, r: &Arc<Request>, status: Status) -> Vec<Arc<Request>> {
+        let mut map = self.map.lock();
+        let mut found = false;
+        map.retain(|_, all| {
+            let before = all.waiting.len();
+            all.waiting.retain(|w| !Arc::ptr_eq(&w.0, r));
+            found |= before != all.waiting.len();
+            !all.is_idle()
+        });
+        self.files.store(map.len() as u32, Release);
+        if !found {
+            return vec![];
+        }
+        r.settle(status, 0, &[]);
+        vec![r.clone()]
+    }
+}
+
+fn lock_file(cx: &mut Cx) -> Result<Status> {
+    let (start, len): (u64, u64) = (cx.at(5)?, cx.at(6)?);
+    let (key, at_once, exclusive) = (cx.d(7), cx.d(8) & 0xFF != 0, cx.d(9) & 0xFF != 0);
+    let c = io::begin(cx)?;
+    let Object::File(f) = c.object.clone() else { return Err(INVALID_DEVICE_REQUEST) };
+    let m = stat(&f)?;
+    let l = ByteLock::new(Arc::as_ptr(&f) as usize, key, start, len, exclusive);
+    let locks = &kernel().file_locks;
+    c.run(cx, locks.clone(), (0, 0), (None, false), |r| {
+        locks.lock((m.dev(), m.ino()), l, at_once, r).map(|()| (SUCCESS, 0))
+    })
+}
+
+fn unlock_file(cx: &mut Cx) -> Result<Status> {
+    let f = ob::file(cx.a(0))?;
+    let start: u64 = cx.at(2)?;
+    let len: u64 = cx.at(3)?;
+    let key = cx.d(4);
+    let m = stat(&f)?;
+    io::finish(kernel().file_locks.unlock((m.dev(), m.ino()), Arc::as_ptr(&f) as usize, key, start, len)?);
+    done(cx.a(1), 0)
+}
+
 /// Called with the last handle.
 pub fn closed(t: &mut ob::Tables, f: &File) {
+    let done = kernel().file_locks.unlock_all(f as *const File as usize);
+    done.iter().for_each(|r| io::finish_in(t, r));
+    f.share.lock().take();
     watch::closed(t, f);
     if f.doomed.load(Relaxed) != 0 && let Ok(name) = remove(f) {
         let done = watch::changed(watch::REMOVED, f.dir, &name);
@@ -999,7 +1288,8 @@ fn control(cx: &mut Cx) -> Result<Status> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ASKED, ON_CLOSE, doom, fits, is_volume, pages};
+    use super::{ASKED, ByteLock, FileLocks, ON_CLOSE, Share, ShareMask, Shares, doom, fits, is_volume, pages};
+    use crate::{lock::Mutex, status::{LOCK_NOT_GRANTED, PENDING, RANGE_NOT_LOCKED, SHARING_VIOLATION}};
     #[test]
     fn a_deletion_is_taken_back_by_the_way_it_was_asked_for() {
         assert_eq!(doom(0, 1), Ok(ASKED));
@@ -1011,6 +1301,88 @@ mod tests {
         assert_eq!(doom(0, ON_CLOSE | 1), Err(crate::status::NOT_SUPPORTED));
     }
 
+    #[test]
+    fn byte_range_locks() {
+        let locks = FileLocks::default();
+        let fk = (1u64, 42u64);
+        let lock = |owner, key, start, len, at_once, exclusive| {
+            locks.lock(fk, ByteLock::new(owner, key, start, len, exclusive), at_once, None)
+        };
+
+        // Overlapping shared locks succeed across distinct handles.
+        lock(1, 0, 128, 1, true, false).unwrap();
+        lock(2, 0, 128, 1, true, false).unwrap();
+
+        // Exclusive lock fails immediately while another handle holds a shared lock (SQLite WIN_SHM_DMS).
+        assert_eq!(lock(2, 0, 128, 1, true, true).err(), Some(LOCK_NOT_GRANTED));
+
+        // Disjoint ranges do not conflict.
+        lock(2, 0, 129, 1, true, true).unwrap();
+
+        // Unlocking non-existent lock returns RANGE_NOT_LOCKED.
+        assert_eq!(locks.unlock(fk, 1, 0, 200, 1).err(), Some(RANGE_NOT_LOCKED));
+
+        // Unlocking owner 1's shared lock and owner 2's shared lock allows owner 2 to acquire exclusive.
+        locks.unlock(fk, 1, 0, 128, 1).unwrap();
+        assert_eq!(lock(2, 0, 128, 1, true, true).err(), Some(LOCK_NOT_GRANTED));
+        locks.unlock(fk, 2, 0, 128, 1).unwrap();
+        lock(2, 0, 128, 1, true, true).unwrap();
+
+        // Who does not want an answer at once waits.
+        assert_eq!(lock(1, 0, 128, 1, false, false).err(), Some(PENDING));
+
+        // unlock_all releases all locks held by that owner.
+        locks.unlock_all(2);
+        lock(1, 0, 128, 2, true, true).unwrap();
+        locks.unlock_all(1);
+        assert!(locks.map.lock().is_empty());
+    }
+    #[test]
+    fn share_access_rules() {
+        let shares: &'static Mutex<Shares> = Box::leak(Box::default());
+        let path = std::env::temp_dir().join(format!("wkernel-share-test-{}", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        let m = f.metadata().unwrap();
+        let rw_excl = ShareMask::from(0xC000_0000, 0).unwrap();
+        let del_all = ShareMask::from(0x1_0000, 7).unwrap();
+        let r_only = ShareMask::from(0x8000_0000, 1).unwrap();
+        let w_sr = ShareMask::from(0x4000_0000, 1).unwrap();
+        let r_sd = ShareMask::from(0x8000_0000, 4).unwrap();
+        let r_srd = ShareMask::from(0x8000_0000, 5).unwrap();
+
+        // Metadata/attribute-only opens neither check nor record share access.
+        assert!(ShareMask::from(0x80, 0).is_none());
+
+        // Exclusive RW (share=0) blocks DELETE (share=7) and concurrent read/write.
+        let s = Share::acquire(shares, &m, rw_excl).unwrap();
+        assert_eq!(Share::acquire(shares, &m, del_all).err(), Some(SHARING_VIOLATION));
+        assert_eq!(Share::acquire(shares, &m, r_only).err(), Some(SHARING_VIOLATION));
+        assert_eq!(Share::acquire(shares, &m, w_sr).err(), Some(SHARING_VIOLATION));
+        drop(s);
+        assert!(shares.lock().0.is_empty());
+
+        // Dropping Share allows subsequent exclusive/delete opens and cleans up the entry.
+        let d = Share::acquire(shares, &m, del_all).unwrap();
+        drop(d);
+        assert!(shares.lock().0.is_empty());
+
+        // FILE_SHARE_READ allows concurrent readers and blocks writers/deleters.
+        let r1 = Share::acquire(shares, &m, r_only).unwrap();
+        let r2 = Share::acquire(shares, &m, r_only).unwrap();
+        assert_eq!(Share::acquire(shares, &m, w_sr).err(), Some(SHARING_VIOLATION));
+        assert_eq!(Share::acquire(shares, &m, del_all).err(), Some(SHARING_VIOLATION));
+        drop((r1, r2));
+        assert!(shares.lock().0.is_empty());
+
+        // FILE_SHARE_DELETE allows deleter when existing handles share delete and deleter shares read.
+        let r = Share::acquire(shares, &m, r_srd).unwrap();
+        assert_eq!(Share::acquire(shares, &m, r_sd).err(), Some(SHARING_VIOLATION));
+        let d = Share::acquire(shares, &m, del_all).unwrap();
+        drop((r, d));
+        assert!(shares.lock().0.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
     #[test]
     fn page_lists() {
         let sizes = |n| pages(n, |i| i).iter().map(|p| (p.iov_base as u64, p.iov_len)).collect::<Vec<_>>();

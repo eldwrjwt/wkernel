@@ -50,6 +50,8 @@ pub struct Kernel {
     pub logons: Mutex<Vec<crate::nt::token::Linked>>,
     pub names: Mutex<crate::fs::Names>,
     pub images: Mutex<crate::nt::section::Images>,
+    pub shares: Mutex<crate::nt::file::Shares>,
+    pub file_locks: Arc<crate::nt::file::FileLocks>,
     /// Images are placed from here down, at one address for all processes.
     pub next_image: AtomicU64,
     /// The same for images that are to have 32-bit addresses.
@@ -674,6 +676,8 @@ fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
             crate::gpu::owned::ours();
             unsafe {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // Let sibling guest processes copy directly between each other's memory under Yama.
+                libc::prctl(libc::PR_SET_PTRACER, parent as libc::c_ulong);
                 // The first process answers this for the whole system, and the others go with it.
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
                 if libc::getppid() != parent {
@@ -824,6 +828,8 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         logons: Mutex::default(),
         names: Mutex::default(),
         images: Mutex::default(),
+        shares: Mutex::default(),
+        file_locks: Default::default(),
         next_image: AtomicU64::new(0x3E_0000_0000),
         next_narrow: AtomicU64::new(0x7000_0000),
         next_timer: AtomicU64::new(u64::MAX),

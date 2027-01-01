@@ -133,6 +133,7 @@ fn std_handles() -> Result<()> {
             watcher: Default::default(),
             doomed: 0.into(),
             writer: None,
+            share: Default::default(),
             io: Default::default(),
         };
         ob::create(Object::File(f.into()), None, 0x12_019F);

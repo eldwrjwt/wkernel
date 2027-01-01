@@ -715,6 +715,7 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
         watcher: Default::default(),
         doomed: 0.into(),
         writer: None,
+        share: Default::default(),
         io: Default::default(),
     });
     let s = Section {
