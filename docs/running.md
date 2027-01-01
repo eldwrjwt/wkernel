@@ -88,8 +88,9 @@ The script also builds DXVK and the driver's core for Linux. There the core alre
     guest/d3d11/test.sh DIR LIBVULKAN
     guest/d3d11/test.sh DIR LIBVULKAN bench
 
-compares a triangle through the driver's functions with the same through DXVK's Direct3D, and
-measures what the driver's functions cost. `LIBVULKAN` is the path of the host's `libvulkan.so.1`.
+draws several scenes through the driver's functions and through DXVK's Direct3D, compares them, and
+checks that long runs do not use up the process's mappings. `bench` measures what the driver's
+functions cost. `LIBVULKAN` is the path of the host's `libvulkan.so.1`.
 
 `guest/vulkan/test/run.sh` runs the tests of the bridge itself.
 

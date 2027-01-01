@@ -21,7 +21,7 @@ mkdir -p "$dir/out/dxvk"
 for f in d3d11 dxgi; do x86_64-w64-mingw32-strip -o "$dir/out/dxvk/$f.dll" "$dir/build/src/$f/$f.dll"; done
 x86_64-w64-mingw32-g++ -O1 -Wall -static -s "$here/triangle.cpp" -o "$dir/out/triangle.exe" -lgdi32 -luser32
 # The driver. Its core sees Direct3D as DXVK declares it for systems that are not Windows.
-warn="-std=c++17 -O2 -Wall -Wextra"
+warn="-std=c++20 -O2 -Wall -Wextra"
 api="-isystem $dir/src/include/native/windows -isystem $dir/src/include/native/directx"
 for f in core shader; do x86_64-w64-mingw32-g++ $warn -flto $api -c "$here/$f.cpp" -o "$dir/out/$f.obj"; done
 x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/core.obj" "$dir/out/shader.obj" "$here/windows.cpp" \

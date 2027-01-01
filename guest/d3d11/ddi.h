@@ -90,17 +90,25 @@ static_assert(offsetof(CreateDevice, core_callbacks) == 64 && sizeof(CreateDevic
 struct Resource;
 struct RenderTargetView;
 struct DepthStencilView;
+struct ShaderResourceView;
 struct UnorderedAccessView;
 struct ElementLayout;
+struct BlendState;
+struct DepthStencilState;
+struct RasterizerState;
+struct Sampler;
 struct Shader;
 template <class T> using Destroy = void(Device *, T *);
 template <class Desc, class T> using Create = void(Device *, const Desc *, T *, void *runtime);
 using PrivateSize = size_t(Device *, const void *desc);
 
 // D3D10DDIRESOURCE_TYPE, observed.
-enum Dimension : uint32_t { BUFFER = 1, TEXTURE1D, TEXTURE2D, TEXTURE3D, TEXTURECUBE };
+enum Dimension : uint32_t { BUFFER = 1, TEXTURE1D, TEXTURE2D, TEXTURE3D, TEXTURECUBE, RAW_BUFFER };
 // Binding and mapping of a resource, observed. Other bits for binding are those of Direct3D 11.
 constexpr uint32_t BIND_PRESENT = 0x80, BIND_UNORDERED_ACCESS = 0x100, MAP_WRITE = 1, MAP_READ = 2;
+// Observed: what a resource is for besides, with the numbers of D3D11_RESOURCE_MISC_FLAG. A cube has
+// a dimension of its own instead.
+constexpr uint32_t MISC_GENERATE_MIPS = 1, MISC_INDIRECT = 0x10, MISC_RAW = 0x20, MISC_STRUCTURED = 0x40;
 
 struct MipInfo {
   uint32_t width, height, depth, physical_width, physical_height, physical_depth;
@@ -117,7 +125,43 @@ struct CreateRenderTargetView {
   Resource *resource;
   uint32_t format;
   Dimension dimension;
-  uint32_t mip, first, count; // elements of a buffer, slices of an array or of a volume
+  union {
+    struct { uint32_t mip, first, count; } texture; // slices of an array or of a volume
+    struct { uint32_t first, count; } buffer;       // elements
+  };
+};
+struct CreateDepthStencilView {
+  Resource *resource;
+  uint32_t format;
+  Dimension dimension;
+  uint32_t flags, mip, first, count; // flags: as D3D11_DSV_FLAG, observed
+};
+struct CreateShaderResourceView {
+  Resource *resource;
+  uint32_t format;
+  Dimension dimension;
+  union {
+    struct { uint32_t first, count, flags; } buffer; // flags: of a RAW_BUFFER only
+    struct { uint32_t mip, first, mips, count; } texture; // 1D and 2D
+    struct { uint32_t mip, mips; } volume;
+    struct { uint32_t mip, mips, first, count; } cube; // first is a face, count is of cubes
+  };
+};
+struct StencilOp {
+  uint32_t fail, depth_fail, pass, function;
+};
+// Of the descriptions of states only this one is not as in Direct3D 11. The others, observed:
+// D3D11_BLEND_DESC1, D3D11_RASTERIZER_DESC1, D3D11_SAMPLER_DESC.
+struct DepthStencilDesc {
+  uint32_t depth, depth_write, depth_function, stencil, front_enabled, back_enabled;
+  uint8_t read_mask, write_mask;
+  StencilOp front, back;
+};
+struct Rect {
+  int32_t left, top, right, bottom;
+};
+struct Box {
+  int32_t left, top, front, right, bottom, back;
 };
 struct InputElement {
   uint32_t slot, offset, format, per_instance, step_rate, input_register;
@@ -146,40 +190,65 @@ struct Viewport {
   float x, y, width, height, min_depth, max_depth;
 };
 static_assert(offsetof(CreateResource, primary) == 56 && offsetof(CreateResource, layout) == 72);
-static_assert(offsetof(CreateRenderTargetView, mip) == 16 && sizeof(SignatureEntry) == 20);
+static_assert(offsetof(CreateDepthStencilView, mip) == 20 && offsetof(CreateShaderResourceView, cube) == 16);
+static_assert(offsetof(DepthStencilDesc, front) == 28 && sizeof(DepthStencilDesc) == 60);
+static_assert(offsetof(CreateRenderTargetView, texture) == 16 && sizeof(SignatureEntry) == 20);
 
 using PrivateShaderSize = size_t(Device *, const uint32_t *tokens, const Signatures *);
 using CreateShader = void(Device *, const uint32_t *tokens, Shader *, void *runtime, const Signatures *);
 using DestroyDevice = void(Device *);
 using Draw = void(Device *, uint32_t count, uint32_t first);
+using DrawIndexed = void(Device *, uint32_t count, uint32_t first, int32_t base);
+using DrawInstanced = void(Device *, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance);
+using DrawIndexedInstanced = void(Device *, uint32_t count, uint32_t instances, uint32_t first, int32_t base,
+                                  uint32_t first_instance);
 // `kind` is a D3D11_MAP. What the runtime has different functions for is the same to us.
 using Map = void(Device *, Resource *, uint32_t index, uint32_t kind, uint32_t flags, Mapped *);
 using Unmap = void(Device *, Resource *, uint32_t index);
 using SetConstantBuffers = void(Device *, uint32_t start, uint32_t count, Resource *const *,
                                 const uint32_t *first, const uint32_t *constants);
 using SetShader = void(Device *, Shader *);
+using SetShaderResources = void(Device *, uint32_t start, uint32_t count, ShaderResourceView *const *);
+using SetSamplers = void(Device *, uint32_t start, uint32_t count, Sampler *const *);
 using SetInputLayout = void(Device *, ElementLayout *);
 using SetVertexBuffers = void(Device *, uint32_t start, uint32_t count, Resource *const *,
                               const uint32_t *strides, const uint32_t *offsets);
+using SetIndexBuffer = void(Device *, Resource *, uint32_t format, uint32_t offset);
 using SetTopology = void(Device *, uint32_t); // a D3D11_PRIMITIVE_TOPOLOGY
 using SetRenderTargets = void(Device *, RenderTargetView *const *, uint32_t count, uint32_t cleared,
                               DepthStencilView *, UnorderedAccessView *const *, const uint32_t *counters,
                               uint32_t first_uav, uint32_t uav_count, uint32_t range_start, uint32_t range_size);
+using SetBlendState = void(Device *, BlendState *, const float *factor, uint32_t samples);
+using SetDepthStencilState = void(Device *, DepthStencilState *, uint32_t reference);
+using SetRasterizerState = void(Device *, RasterizerState *);
+using SetScissorRects = void(Device *, uint32_t count, uint32_t cleared, const Rect *);
 using SetViewports = void(Device *, uint32_t count, uint32_t cleared, const Viewport *);
 using ClearRenderTargetView = void(Device *, RenderTargetView *, const float *color);
+// `what` is of D3D11_CLEAR_FLAG, observed: the documentation has these two the other way round in its text.
+using ClearDepthStencilView = void(Device *, DepthStencilView *, uint32_t what, float depth, uint8_t stencil);
 using ResourceCopy = void(Device *, Resource *to, Resource *from);
+// `flags` are of D3D11_COPY_FLAGS.
+using ResourceCopyRegion = void(Device *, Resource *to, uint32_t to_index, uint32_t x, uint32_t y, uint32_t z,
+                                Resource *from, uint32_t from_index, const Box *, uint32_t flags);
+using UpdateSubresource = void(Device *, Resource *, uint32_t index, const Box *, const void *data,
+                               uint32_t row_pitch, uint32_t depth_pitch, uint32_t flags);
+using ResolveSubresource = void(Device *, Resource *to, uint32_t to_index, Resource *from, uint32_t from_index,
+                                uint32_t format);
+using GenMips = void(Device *, ShaderResourceView *);
+using ResourceHazard = void(Device *, Resource *);
+using ViewHazard = void(Device *, ShaderResourceView *, Resource *);
 using Flush = int32_t(Device *, uint32_t flags);
 using Missing = size_t(Device *); // not written yet
 
 // D3DWDDM2_2DDI_DEVICEFUNCS
 struct DeviceTable {
-  Missing *default_constant_buffer_update_subresource_up;
+  UpdateSubresource *default_constant_buffer_update_subresource_up;
   SetConstantBuffers *vs_set_constant_buffers;
-  Missing *ps_set_shader_resources;
+  SetShaderResources *ps_set_shader_resources;
   SetShader *ps_set_shader;
-  Missing *ps_set_samplers;
+  SetSamplers *ps_set_samplers;
   SetShader *vs_set_shader;
-  Missing *draw_indexed;
+  DrawIndexed *draw_indexed;
   Draw *draw;
   Map *dynamic_ia_buffer_map_no_overwrite;
   Unmap *dynamic_ia_buffer_unmap;
@@ -189,26 +258,39 @@ struct DeviceTable {
   SetConstantBuffers *ps_set_constant_buffers;
   SetInputLayout *ia_set_input_layout;
   SetVertexBuffers *ia_set_vertex_buffers;
-  Missing *ia_set_index_buffer, *draw_indexed_instanced, *draw_instanced;
+  SetIndexBuffer *ia_set_index_buffer;
+  DrawIndexedInstanced *draw_indexed_instanced;
+  DrawInstanced *draw_instanced;
   Map *dynamic_resource_map_discard;
   Unmap *dynamic_resource_unmap;
-  Missing *gs_set_constant_buffers, *gs_set_shader;
+  SetConstantBuffers *gs_set_constant_buffers;
+  SetShader *gs_set_shader;
   SetTopology *ia_set_topology;
   Map *staging_resource_map;
   Unmap *staging_resource_unmap;
-  Missing *vs_set_shader_resources, *vs_set_samplers, *gs_set_shader_resources, *gs_set_samplers;
+  SetShaderResources *vs_set_shader_resources;
+  SetSamplers *vs_set_samplers;
+  SetShaderResources *gs_set_shader_resources;
+  SetSamplers *gs_set_samplers;
   SetRenderTargets *set_render_targets;
-  Missing *shader_resource_view_read_after_write_hazard, *resource_read_after_write_hazard,
-      *set_blend_state, *set_depth_stencil_state, *set_rasterizer_state, *query_end, *query_begin,
-      *resource_copy_region, *resource_update_subresource_up, *so_set_targets, *draw_auto;
+  ViewHazard *shader_resource_view_read_after_write_hazard;
+  ResourceHazard *resource_read_after_write_hazard;
+  SetBlendState *set_blend_state;
+  SetDepthStencilState *set_depth_stencil_state;
+  SetRasterizerState *set_rasterizer_state;
+  Missing *query_end, *query_begin;
+  ResourceCopyRegion *resource_copy_region;
+  UpdateSubresource *resource_update_subresource_up;
+  Missing *so_set_targets, *draw_auto;
   SetViewports *set_viewports;
-  Missing *set_scissor_rects;
+  SetScissorRects *set_scissor_rects;
   ClearRenderTargetView *clear_render_target_view;
-  Missing *clear_depth_stencil_view, *set_predication, *query_get_data;
+  ClearDepthStencilView *clear_depth_stencil_view;
+  Missing *set_predication, *query_get_data;
   Flush *flush;
-  Missing *gen_mips;
+  GenMips *gen_mips;
   ResourceCopy *resource_copy;
-  Missing *resource_resolve_subresource;
+  ResolveSubresource *resource_resolve_subresource;
   Map *resource_map;
   Unmap *resource_unmap;
   Missing *resource_is_staging_busy, *relocate_device_funcs;
@@ -217,20 +299,27 @@ struct DeviceTable {
   Create<CreateResource, Resource> *create_resource;
   Missing *open_resource;
   Destroy<Resource> *destroy_resource;
-  Missing *calc_private_shader_resource_view_size, *create_shader_resource_view,
-      *destroy_shader_resource_view;
+  PrivateSize *calc_private_shader_resource_view_size;
+  Create<CreateShaderResourceView, ShaderResourceView> *create_shader_resource_view;
+  Destroy<ShaderResourceView> *destroy_shader_resource_view;
   PrivateSize *calc_private_render_target_view_size;
   Create<CreateRenderTargetView, RenderTargetView> *create_render_target_view;
   Destroy<RenderTargetView> *destroy_render_target_view;
-  Missing *calc_private_depth_stencil_view_size, *create_depth_stencil_view,
-      *destroy_depth_stencil_view;
+  PrivateSize *calc_private_depth_stencil_view_size;
+  Create<CreateDepthStencilView, DepthStencilView> *create_depth_stencil_view;
+  Destroy<DepthStencilView> *destroy_depth_stencil_view;
   PrivateSize *calc_private_element_layout_size;
   Create<CreateElementLayout, ElementLayout> *create_element_layout;
   Destroy<ElementLayout> *destroy_element_layout;
-  Missing *calc_private_blend_state_size, *create_blend_state, *destroy_blend_state,
-      *calc_private_depth_stencil_state_size, *create_depth_stencil_state,
-      *destroy_depth_stencil_state, *calc_private_rasterizer_state_size, *create_rasterizer_state,
-      *destroy_rasterizer_state;
+  PrivateSize *calc_private_blend_state_size;
+  Create<void, BlendState> *create_blend_state;
+  Destroy<BlendState> *destroy_blend_state;
+  PrivateSize *calc_private_depth_stencil_state_size;
+  Create<DepthStencilDesc, DepthStencilState> *create_depth_stencil_state;
+  Destroy<DepthStencilState> *destroy_depth_stencil_state;
+  PrivateSize *calc_private_rasterizer_state_size;
+  Create<void, RasterizerState> *create_rasterizer_state;
+  Destroy<RasterizerState> *destroy_rasterizer_state;
   PrivateShaderSize *calc_private_shader_size;
   CreateShader *create_vertex_shader;
   Missing *create_geometry_shader;
@@ -238,28 +327,41 @@ struct DeviceTable {
   Missing *calc_private_geometry_shader_with_stream_output,
       *create_geometry_shader_with_stream_output;
   Destroy<Shader> *destroy_shader;
-  Missing *calc_private_sampler_size, *create_sampler, *destroy_sampler, *calc_private_query_size,
-      *create_query, *destroy_query, *check_format_support, *check_multisample_quality_levels,
-      *check_counter_info, *check_counter;
+  PrivateSize *calc_private_sampler_size;
+  Create<void, Sampler> *create_sampler;
+  Destroy<Sampler> *destroy_sampler;
+  Missing *calc_private_query_size, *create_query, *destroy_query, *check_format_support,
+      *check_multisample_quality_levels, *check_counter_info, *check_counter;
   DestroyDevice *destroy_device;
-  Missing *set_text_filter_size, *resource_convert, *resource_convert_region,
-      *draw_indexed_instanced_indirect, *draw_instanced_indirect, *command_list_execute,
-      *hs_set_shader_resources, *hs_set_shader, *hs_set_samplers, *hs_set_constant_buffers,
-      *ds_set_shader_resources, *ds_set_shader, *ds_set_samplers, *ds_set_constant_buffers,
-      *create_hull_shader, *create_domain_shader, *check_deferred_context_handle_sizes,
+  Missing *set_text_filter_size;
+  ResourceCopy *resource_convert;
+  ResourceCopyRegion *resource_convert_region;
+  Missing *draw_indexed_instanced_indirect, *draw_instanced_indirect, *command_list_execute;
+  SetShaderResources *hs_set_shader_resources;
+  SetShader *hs_set_shader;
+  SetSamplers *hs_set_samplers;
+  SetConstantBuffers *hs_set_constant_buffers;
+  SetShaderResources *ds_set_shader_resources;
+  SetShader *ds_set_shader;
+  SetSamplers *ds_set_samplers;
+  SetConstantBuffers *ds_set_constant_buffers;
+  Missing *create_hull_shader, *create_domain_shader, *check_deferred_context_handle_sizes,
       *calc_deferred_context_handle_size, *calc_private_deferred_context_size,
       *create_deferred_context, *abandon_command_list, *calc_private_command_list_size,
       *create_command_list, *destroy_command_list, *calc_private_tessellation_shader_size,
       *ps_set_shader_with_ifaces, *vs_set_shader_with_ifaces, *gs_set_shader_with_ifaces,
       *hs_set_shader_with_ifaces, *ds_set_shader_with_ifaces, *cs_set_shader_with_ifaces,
-      *create_compute_shader, *cs_set_shader, *cs_set_shader_resources, *cs_set_samplers,
-      *cs_set_constant_buffers, *calc_private_unordered_access_view_size,
-      *create_unordered_access_view, *destroy_unordered_access_view,
-      *clear_unordered_access_view_uint, *clear_unordered_access_view_float,
-      *cs_set_unordered_access_views, *dispatch, *dispatch_indirect, *set_resource_min_lod,
-      *copy_structure_count, *recycle_command_list, *recycle_create_command_list,
-      *recycle_create_deferred_context, *recycle_destroy_command_list, *discard,
-      *assign_debug_binary;
+      *create_compute_shader;
+  SetShader *cs_set_shader;
+  SetShaderResources *cs_set_shader_resources;
+  SetSamplers *cs_set_samplers;
+  SetConstantBuffers *cs_set_constant_buffers;
+  Missing *calc_private_unordered_access_view_size, *create_unordered_access_view,
+      *destroy_unordered_access_view, *clear_unordered_access_view_uint,
+      *clear_unordered_access_view_float, *cs_set_unordered_access_views, *dispatch,
+      *dispatch_indirect, *set_resource_min_lod, *copy_structure_count, *recycle_command_list,
+      *recycle_create_command_list, *recycle_create_deferred_context, *recycle_destroy_command_list,
+      *discard, *assign_debug_binary;
   Map *dynamic_constant_buffer_map_no_overwrite;
   Missing *check_direct_flip_support, *clear_view, *update_tile_mappings, *copy_tile_mappings,
       *copy_tiles, *update_tiles, *tiled_resource_barrier, *get_mip_packing, *resize_tile_pool,

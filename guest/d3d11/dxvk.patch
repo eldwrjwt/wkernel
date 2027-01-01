@@ -1,4 +1,6 @@
 Lets DXVK start where Vulkan has neither surfaces nor swapchains: it can draw then, but not present.
+And lets Flush end a frame: only then, or after some 100,000 more, does DXVK use descriptor sets again,
+and only its own swapchain says so otherwise. Without one a program would run out of them.
 
 diff --git a/src/dxvk/dxvk_extensions.h b/src/dxvk/dxvk_extensions.h
 index 875e143..b8941cb 100644
@@ -35,3 +37,13 @@ index 03bf40a..a18595a 100644
    }
  
    static bool createWin32WsiDriver(WsiDriver **driver) {
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -163,5 +163,6 @@ namespace dxvk {
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = "Explicit Flush";
+ 
++    EndFrame(nullptr);
+     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+   }
