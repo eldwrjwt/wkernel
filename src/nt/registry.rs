@@ -4,7 +4,7 @@
 use super::{
     Attributes, Blob, Cx, Handler, apphive,
     keywatch::{self, Transaction, Undo},
-    put, ustr,
+    put, token, ustr,
 };
 use crate::{
     fs,
@@ -457,9 +457,14 @@ pub(super) fn begin(file: &std::path::Path) -> Result<()> {
 
 /// NtSaveKeyEx(key, file, format): writes a key with all below it as a hive to an open file.
 fn save(cx: &mut Cx, format: u32) -> Result<Status> {
+    /// SeBackupPrivilege
+    const BACKUP: u32 = 17;
     // Standard, latest, and no compression.
     if !matches!(format, 1 | 2 | 4) {
         return Err(INVALID_PARAMETER);
+    }
+    if !token::effective().has(BACKUP) {
+        return Err(PRIVILEGE_NOT_HELD);
     }
     let Object::File(f) = ob::get(cx.a(1))? else { return Err(OBJECT_TYPE_MISMATCH) };
     let k = key(cx.a(0))?;

@@ -4,7 +4,7 @@ use super::{
     Attributes, Blob, Cx, Handler, afd, condrv, devquery,
     input,
     io::{self, Call},
-    pipe, put, reply, ustr, watch,
+    pipe, put, reparse, reply, ustr, watch,
 };
 use crate::{
     fs,
@@ -27,6 +27,7 @@ use std::{
 
 const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_ARCHIVE: u32 = 0x20;
+const ATTR_REPARSE_POINT: u32 = 0x400;
 
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateFile", |cx| match condrv::open(cx, cx.d(8), cx.d(6), (cx.a(9), cx.d(10)))? {
@@ -88,10 +89,10 @@ pub const TABLE: &[(&str, Handler)] = &[
         if let Object::Pipe(e) = c.object.clone() {
             return pipe::control(cx, c, &e);
         }
-        const GET_REPARSE_POINT: u32 = 0x9_00A8;
-        // Links of the host are followed, so nothing opened is one.
-        if cx.d(5) == GET_REPARSE_POINT && matches!(&c.object, Object::File(_)) {
-            return Err(NOT_A_REPARSE_POINT);
+        if let Object::File(f) = c.object.clone()
+            && let Some(result) = reparse::control(cx, &f)
+        {
+            return c.end(cx, result);
         }
         Err(INVALID_DEVICE_REQUEST)
     }),
@@ -128,7 +129,7 @@ fn device(path: &str) -> Option<&'static str> {
     }
 }
 
-fn metadata(host: &Path) -> Result<Metadata> {
+pub(super) fn metadata(host: &Path) -> Result<Metadata> {
     host.metadata().map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
 }
 
@@ -146,8 +147,11 @@ fn is_volume(path: &str) -> bool {
     name.is_some_and(|n| matches!(n.as_bytes(), [b'a'..=b'z', b':']) || n == "harddiskvolume1")
 }
 
+const OPEN_REPARSE_POINT: u32 = 0x20_0000;
+
 /// What NTFS keeps of the reparse points of a volume, in its root directory. Links of the
-/// host are followed and do not show as reparse points, so there are no entries.
+/// host are followed and do not show as reparse points, and those of files are not listed here,
+/// so there are no entries.
 const REPARSE_INDEX: &str = r"$Extend\$Reparse:$R:$INDEX_ALLOCATION";
 
 fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
@@ -177,6 +181,10 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
             _ if trailing => return Err(OBJECT_NAME_INVALID),
             None if matches!(disposition, 1 | 4) => return Err(OBJECT_NAME_NOT_FOUND),
             Some(_) if disposition == 2 => return Err(OBJECT_NAME_COLLISION),
+            // Who can make something of its data opens the point itself.
+            Some(m) if options & OPEN_REPARSE_POINT == 0 && reparse::is_one(m) => {
+                return Err(IO_REPARSE_TAG_NOT_HANDLED);
+            }
             Some(m) if options & 1 != 0 && !m.is_dir() => return Err(NOT_A_DIRECTORY),
             Some(m) if options & 0x40 != 0 && m.is_dir() && !is_volume(&path) => {
                 return Err(FILE_IS_A_DIRECTORY);
@@ -439,7 +447,8 @@ fn copy(cx: &mut Cx) -> Result<Status> {
 
 fn attributes(m: &Metadata) -> u32 {
     let ro = u32::from(m.mode() & 0o222 == 0);
-    ro | if m.is_dir() { ATTR_DIRECTORY } else { ATTR_ARCHIVE }
+    let point = if reparse::is_one(m) { ATTR_REPARSE_POINT } else { 0 };
+    ro | point | if m.is_dir() { ATTR_DIRECTORY } else { ATTR_ARCHIVE }
 }
 
 fn times(m: &Metadata) -> [u64; 4] {
@@ -512,7 +521,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
             (named(b.q(m.ino()).d(0).d(0x1F_01FF).q(*pos).d(0x20).d(0)), true)
         }
         34 => (network(&m), false),
-        35 => (b.d(attributes(&m)).d(0), false),
+        35 => (b.d(attributes(&m)).d(reparse::tag(&f.host, &m)), false),
         // No streams but the unnamed one.
         22 => {
             let (alloc, size) = sizes(&m);
@@ -737,14 +746,16 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
         } else {
             let b = times(&m).into_iter().fold(b, Blob::q);
             let b = b.q(size).q(alloc).d(attributes(&m)).d(n);
+            // In place of the size of extended attributes, of which there are none.
+            let tag = reparse::tag(&f.host.join(name), &m);
             match class {
                 1 => b,
-                2 => b.d(0),
-                3 => b.d(0).zero(26),
-                37 => b.d(0).zero(28).q(m.ino()),
-                38 => b.d(0).d(0).q(m.ino()),
-                60 => b.d(0).d(0).q(m.ino()).q(0),
-                63 => b.d(0).d(0).q(m.ino()).q(0).zero(26),
+                2 => b.d(tag),
+                3 => b.d(tag).zero(26),
+                37 => b.d(tag).zero(28).q(m.ino()),
+                38 => b.d(tag).d(0).q(m.ino()),
+                60 => b.d(0).d(tag).q(m.ino()).q(0),
+                63 => b.d(0).d(tag).q(m.ino()).q(0).zero(26),
                 c => {
                     gap!("NtQueryDirectoryFile class {c}");
                     return Err(INVALID_INFO_CLASS);

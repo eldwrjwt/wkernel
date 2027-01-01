@@ -34,6 +34,7 @@ pub mod pool;
 mod power;
 pub mod process;
 pub mod registry;
+mod reparse;
 pub mod section;
 mod sync;
 pub use sync::deadline;
