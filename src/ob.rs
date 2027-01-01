@@ -1008,8 +1008,10 @@ pub fn wait_for(mut t: Guard<'static, Tables>, ids: &[ObjId], until: Option<Inst
         let slept = thread.sleep(count, until);
         t = tables();
         if !slept {
-            // It may have been signaled at the last moment.
-            if until.is_none_or(|u| u > Instant::now()) || ids.iter().all(|i| !t.signaled(*i, thread.tid)) {
+            // What ends the wait may have come at the last moment.
+            let signaled = |i: &ObjId| t.signaled(*i, thread.tid);
+            let ends = if all { ids.iter().all(signaled) } else { ids.iter().any(signaled) };
+            if until.is_none_or(|u| u > Instant::now()) || ids.is_empty() || !ends {
                 break Ok(TIMEOUT);
             }
         }
