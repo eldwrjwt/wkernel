@@ -92,7 +92,12 @@ pub const TABLE: &[(&str, Handler)] = &[
                 };
                 let n = name.encode_utf16().count() as u16 * 2;
                 let p = if n == 0 { 0 } else { buf + 16 };
-                reply(buf, len, ret, &Blob::default().w(n).w(n + 2).d(0).q(p).wide(&name).w(0).0)
+                let r = reply(buf, len, ret, &Blob::default().w(n).w(n + 2).d(0).q(p).wide(&name).w(0).0);
+                // For files it is the file system that answers, which says it in its own way.
+                match o {
+                    Some(Object::File(_)) if r == Err(INFO_LENGTH_MISMATCH) && len >= 16 => Ok(BUFFER_OVERFLOW),
+                    _ => r,
+                }
             }
             // Handle flags: inherit, protect from close.
             4 => {
