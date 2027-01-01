@@ -128,6 +128,7 @@ const PROBLEM: Key = (STATE, 3);
 const PARENT: Key = (STATE, 8);
 /// Has its driver and has started, and was not found by a bus.
 const WORKS: u32 = 0x0180_000B;
+const FOUND_BY_NONE: u32 = 1;
 
 /// The device with this name, or which offers the interface with it, and its driver.
 fn by_name(name: &str) -> Result<(String, String)> {
@@ -211,7 +212,8 @@ fn container(name: &str) -> [u8; 16] {
 }
 /// The state of a device and what is wrong with it.
 fn condition(name: &str) -> (u32, u32) {
-    swdevice::with(name, |d| d.condition()).unwrap_or((WORKS, 0))
+    let works = if below(name, "PCI") { WORKS & !FOUND_BY_NONE } else { WORKS };
+    swdevice::with(name, |d| d.condition()).unwrap_or((works, 0))
 }
 /// The keys that a device can have properties for.
 pub fn keys() -> impl Iterator<Item = Key> {

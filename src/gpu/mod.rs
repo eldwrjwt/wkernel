@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod host;
 pub mod owned;
 mod table;
 use table::{CALLS_BACK, CHECK, EXTENSIONS, FUNCTIONS, TAKES_DESCRIPTOR};
@@ -78,6 +79,18 @@ static LOOKUP: AtomicU64 = AtomicU64::new(0);
 pub fn want(file: String) {
     let _ = LIBRARY.set(CString::new(file).unwrap_or_default());
     owned::prepare();
+}
+
+/// The user-mode driver for Direct3D.
+pub const DRIVER: &str = r"C:\Windows\System32\wkgpu.dll";
+/// Asks what GPU the library has, if guests have a driver for it. Without one an adapter would only
+/// be in the way: programs would take it and fail.
+pub fn look() {
+    if let Some(file) = LIBRARY.get().and_then(|f| f.to_str().ok())
+        && crate::fs::resolve(&format!(r"\??\{DRIVER}")).is_ok_and(|f| f.exists())
+    {
+        host::ask(file);
+    }
 }
 
 /// Fifteen whole numbers and then three floats: a function finds its own in the same registers

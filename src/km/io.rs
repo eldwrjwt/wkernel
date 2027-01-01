@@ -283,9 +283,19 @@ fn find(name: &str) -> Option<u64> {
     }
 }
 
+/// Asks another driver's device for something that only drivers can have, without input.
+pub fn internal_control(device: u64, code: u32, output: u64, room: u32) -> Status {
+    let device = top(device);
+    request(device, 15, |s| {
+        set(s, stack::OUT_LENGTH, room);
+        set(s, stack::CODE, code);
+    }, output)
+}
+
 /// Makes a request and carries it out.
-fn request(device: u64, major: u8, fill: impl FnOnce(u64)) -> Status {
+fn request(device: u64, major: u8, fill: impl FnOnce(u64), output: u64) -> Status {
     let p = new_irp(device);
+    set(p, irp::USER_BUFFER, output);
     let s = next(p);
     set(s, stack::MAJOR, major);
     let block = [0u64; 2];
@@ -349,7 +359,7 @@ exports! { TABLE:
             // IRP_MJ_CREATE has a security context.
             set(s, 8, ex::zeroed(0x40));
             set(s, stack::FILE, f);
-        })
+        }, 0)
     }
     IoGetRelatedDeviceObject(file: u64) -> u64 { get(file, 8) }
     IoGetAttachedDeviceReference(d: u64) -> u64 { let d = top(d); obj::ObfReferenceObject(d); d }

@@ -14,6 +14,7 @@ mod heap;
 mod io;
 mod ke;
 mod lpc;
+mod miniport;
 pub mod mm;
 mod obj;
 pub mod pnp;
@@ -175,6 +176,7 @@ pub struct State {
     pub work: work::Work,
     callbacks: callback::All,
     pnp: pnp::Pnp,
+    miniport: miniport::State,
     tls: crate::lock::Mutex<Vec<bool>>,
     /// There are news of objects that no guest's thread will tell.
     orphans: AtomicU32,
@@ -394,6 +396,13 @@ pub fn start(path: &str) -> Result<Status> {
             state().started.lock().push(d);
             ke::as_system(|| begin(d).map(|_| pnp::start()))?;
         }
+    }
+    if crate::gpu::host::device().is_some() && !state().started.lock().contains(&"gpu") {
+        state().started.lock().push("gpu");
+        ke::as_system(|| {
+            miniport::add();
+            pnp::start();
+        });
     }
     if !state().started.lock().contains(&"input") {
         state().started.lock().push("input");

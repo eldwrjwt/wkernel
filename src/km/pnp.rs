@@ -1,7 +1,7 @@
 //! Devices that nobody plugs in: drivers report them, get them started, and tell others of
 //! what can be done with them. Also the screen, a part of memory that we say is the one the
 //! firmware has set up.
-use super::{Out as _, ex, exports, image, io, mm, obj, state, work};
+use super::{Out as _, ex, exports, image, io, miniport, mm, obj, state, work};
 use crate::{
     kernel::kernel,
     lock::Mutex,
@@ -41,13 +41,16 @@ struct Listener {
 struct Node {
     device: u64,
     driver: u64,
+    /// The driver's name.
     name: String,
+    /// Its place among all devices: what reports it, what it is, and which one of those.
+    instance: String,
     class: Class,
     started: bool,
 }
 /// A class of devices for setup: its name and its GUID.
 pub type Class = (&'static str, &'static str);
-const DISPLAY: Class = ("Display", "{4d36e968-e325-11ce-bfc1-08002be10318}");
+pub const DISPLAY: Class = ("Display", "{4d36e968-e325-11ce-bfc1-08002be10318}");
 const KEYBOARD: Class = ("Keyboard", "{4d36e96b-e325-11ce-bfc1-08002be10318}");
 const MOUSE: Class = ("Mouse", "{4d36e96f-e325-11ce-bfc1-08002be10318}");
 #[derive(Default)]
@@ -67,19 +70,18 @@ pub struct Pnp {
 }
 /// Devices by instance, each with the name of its driver, if it has one.
 pub fn devices() -> Vec<(String, String)> {
-    let of = |n: &Node| (format!(r"ROOT\{}\0000", n.name.to_uppercase()), n.name.clone());
+    let of = |n: &Node| (n.instance.to_uppercase(), n.name.clone());
     let mut all: Vec<_> = pnp().nodes.lock().iter().map(of).collect();
     all.extend(pnp().software.lock().iter().map(|d| (d.name.clone(), String::new())));
     all
 }
 /// The class of a device by its instance.
 pub fn class_of(name: &str) -> Option<Class> {
-    let node = name.strip_prefix(r"ROOT\")?.split('\\').next()?;
-    pnp().nodes.lock().iter().find(|n| n.name.eq_ignore_ascii_case(node)).map(|n| n.class)
+    pnp().nodes.lock().iter().find(|n| n.instance.eq_ignore_ascii_case(name)).map(|n| n.class)
 }
 /// What the setup of a device has called it.
-fn description(name: &str) -> Option<String> {
-    let text = registry::text(&format!(r"\Registry\Machine\System\CurrentControlSet\Enum\ROOT\{name}\0000"), "DeviceDesc")?;
+fn description(instance: &str) -> Option<String> {
+    let text = registry::text(&format!(r"\Registry\Machine\System\CurrentControlSet\Enum\{instance}"), "DeviceDesc")?;
     Some(readable(&text).into())
 }
 /// The text itself in `@file,%name%;text`.
@@ -117,8 +119,12 @@ const SCREEN_SIZE: u64 = WIDTH as u64 * HEIGHT as u64 * 4;
 const PNP: u8 = 0x1B;
 const START_DEVICE: u8 = 0;
 const QUERY_RELATIONS: u8 = 7;
+const QUERY_INTERFACE: u8 = 8;
 const QUERY_CAPABILITIES: u8 = 9;
 const DEVICE_CONTROL: u8 = 14;
+
+/// GUID_BUS_TYPE_PCI
+const PCI: [u8; 16] = [0xB0, 0xDF, 0xEB, 0xC8, 0x10, 0xB5, 0xD0, 0x11, 0x80, 0xE5, 0, 0xA0, 0xC9, 0x25, 0x42, 0xE3];
 
 fn guid(p: u64) -> [u8; 16] {
     unsafe { vm::read(p) }
@@ -130,7 +136,7 @@ pub fn braces(g: &[u8; 16]) -> String {
 }
 
 /// Requests to the device under all others, which only exists.
-extern "efiapi" fn root(_device: u64, p: u64) -> Status {
+extern "efiapi" fn root(device: u64, p: u64) -> Status {
     let (major, minor, args) = io::current(p);
     let status = match (major, minor) {
         (PNP, START_DEVICE | 1..=6 | 0x17) => SUCCESS,
@@ -140,6 +146,7 @@ extern "efiapi" fn root(_device: u64, p: u64) -> Status {
             unsafe { vm::write(c + 4, 0x60u32) };
             SUCCESS
         }
+        (PNP, QUERY_INTERFACE) if on_pci(device) => miniport::interface(args).unwrap_or_else(|| io::status(p)),
         (PNP | 0x17, _) => io::status(p),
         _ => SUCCESS,
     };
@@ -174,16 +181,48 @@ pub fn start() {
     }
 }
 
+/// Adds a display adapter, to be started.
+fn add(driver: u64, name: &str, instance: String) -> Result<u64> {
+    if pnp().root.load(Acquire) == 0 {
+        pnp().root.store(io::plain_driver("PnpManager", root), Release);
+    }
+    let (mut device, mut at) = (0, [0u64; 2]);
+    let n = pnp().nodes.lock().len();
+    io::string(at.as_mut_ptr() as u64, &format!(r"\Device\{n:08x}"));
+    let r = io::IoCreateDevice(pnp().root.load(Acquire), 0, at.as_ptr() as u64, 4, 0x80, 0, &mut device);
+    if r != SUCCESS {
+        return Err(r);
+    }
+    pnp().nodes.lock().push(Node { device, driver, name: name.into(), instance, class: DISPLAY, started: false });
+    Ok(device)
+}
+/// The same on a PCI bus; the name of its driver's key among those of classes.
+pub fn add_display(driver: u64, name: &str, instance: &str) -> Result<String> {
+    let device = add(driver, name, instance.into())?;
+    class_key(&pnp().nodes.lock(), device).ok_or(NOT_FOUND)
+}
+/// A device on no bus.
+fn in_root(name: &str) -> String {
+    format!(r"ROOT\{name}\0000")
+}
+fn on_pci(device: u64) -> bool {
+    pnp().nodes.lock().iter().any(|n| n.device == device && n.instance.starts_with(r"PCI\"))
+}
+fn class_key(nodes: &[Node], device: u64) -> Option<String> {
+    let n = nodes.iter().find(|n| n.device == device)?;
+    let place = nodes.iter().filter(|m| m.class == n.class).position(|m| m.device == device)?;
+    Some(format!(r"{}\{place:04}", n.class.1))
+}
+
 /// The key that keeps settings of a device, or of its driver.
 fn key_of(device: u64, software: bool) -> Option<String> {
     let nodes = pnp().nodes.lock();
     let n = nodes.iter().find(|n| n.device == device)?;
     let set = r"\Registry\Machine\SYSTEM\CurrentControlSet";
     Some(if software {
-        let place = nodes.iter().filter(|m| m.class == n.class).position(|m| m.device == device)?;
-        format!(r"{set}\Control\Class\{}\{place:04}", n.class.1)
+        format!(r"{set}\Control\Class\{}", class_key(&nodes, device)?)
     } else {
-        format!(r"{set}\Enum\ROOT\{}\0000\Device Parameters", n.name)
+        format!(r"{set}\Enum\{}\Device Parameters", n.instance)
     })
 }
 
@@ -209,8 +248,8 @@ fn announce(l: &Listener, link: &str, later: bool) {
 
 /// Notes what a device offers, which is not in use yet; its link.
 fn interface(device: u64, class: [u8; 16], reference: &str) -> Option<String> {
-    let name = pnp().nodes.lock().iter().find(|n| n.device == device)?.name.to_uppercase();
-    let mut path = format!(r"\??\ROOT#{name}#0000#{}", braces(&class));
+    let name = pnp().nodes.lock().iter().find(|n| n.device == device)?.instance.to_uppercase().replace('\\', "#");
+    let mut path = format!(r"\??\{name}#{}", braces(&class));
     if !reference.is_empty() {
         path = format!(r"{path}\{reference}");
     }
@@ -265,7 +304,7 @@ pub fn add_input() {
             continue;
         }
         kernel().input.objects[kind as usize].store(device, Release);
-        pnp().nodes.lock().push(Node { device, driver, name: name.into(), class, started: true });
+        pnp().nodes.lock().push(Node { device, driver, name: name.into(), instance: in_root(name), class, started: true });
         if let Some(link) = interface(device, with(head), "") {
             switch(&link, true);
         }
@@ -328,20 +367,10 @@ fn map_io(at: u64, size: u64) -> u64 {
 
 exports! { TABLE:
     IoReportRootDevice(driver: u64) -> Status {
-        if pnp().root.load(Acquire) == 0 {
-            pnp().root.store(io::plain_driver("PnpManager", root), Release);
-        }
         let path = ustr(driver + io::driver::NAME);
         let name = path.rsplit('\\').next().unwrap_or_default().to_owned();
-        let mut device = 0;
-        let mut at = [0u64; 2];
-        let n = pnp().nodes.lock().len();
-        io::string(at.as_mut_ptr() as u64, &format!(r"\Device\{n:08x}"));
-        let r = io::IoCreateDevice(pnp().root.load(Acquire), 0, at.as_ptr() as u64, 4, 0x80, 0, &mut device);
-        if r != SUCCESS { return r }
         note!("driver {name} reports a device");
-        pnp().nodes.lock().push(Node { device, driver, name, class: DISPLAY, started: false });
-        SUCCESS
+        add(driver, &name, in_root(&name)).err().unwrap_or(SUCCESS)
     }
     IoAttachDeviceToDeviceStack(new: u64, under: u64) -> u64 { io::attach(new, under) }
     IoDetachDevice(under: u64) { io::detach(under) }
@@ -409,17 +438,32 @@ exports! { TABLE:
     IoGetDeviceProperty(device: u64, property: u32, len: u32, buf: u64, used: *mut u32) -> Status {
         let node = pnp().nodes.lock().iter().find(|n| n.device == device).cloned();
         let Some(n) = node else { return INVALID_DEVICE_REQUEST };
+        let bus = crate::gpu::host::device().filter(|_| n.instance.starts_with(r"PCI\"));
+        // PCI's kind of bus, by its GUID; number 0; and the first place on it, with the function in
+        // the lower half.
+        let plain = match (bus, property) {
+            (Some(_), 0xC) => Some(PCI.to_vec()),
+            (Some(_), 0xE) => Some(vec![0; 4]),
+            (Some(_), 0x10) => Some(vec![0, 0, 1, 0]),
+            _ => None,
+        };
+        if let Some(data) = plain {
+            unsafe { used.put(data.len() as u32) };
+            if (len as usize) < data.len() { return BUFFER_TOO_SMALL }
+            unsafe { vm::store(buf, &data) };
+            return SUCCESS;
+        }
         let text = match property {
             // Description, hardware ID, class and its GUID, physical device object, enumerator
-            1 => format!("ROOT\\{}\0", n.name),
+            1 => bus.map_or_else(|| format!("ROOT\\{}\0", n.name), |d| miniport::hardware(d).join("\0") + "\0"),
             5 => n.class.0.into(),
             6 => n.class.1.into(),
-            0 => description(&n.name).unwrap_or_else(|| n.name.clone()),
+            0 => description(&n.instance).unwrap_or_else(|| n.name.clone()),
             0xB => {
                 let mut t = tables();
                 t.by_body(device).map(|d| t.name_of(d)).unwrap_or_default()
             }
-            0xF => "ROOT".into(),
+            0xF => n.instance.split('\\').next().unwrap_or_default().into(),
             // There is no bus, so it has neither a kind nor a number, and no address on it.
             0xC | 0xE | 0x10 => {
                 unsafe { used.put(0) };

@@ -39,11 +39,13 @@ pub fn ntdll_export(name: &str) -> Option<u64> {
 
 /// What is needed before there is a process: the system call table and the shared page.
 pub fn prepare() -> Result<()> {
+    crate::gpu::look();
     let image = section::image(&fs::resolve(NTDLL)?)?;
     let file = std::fs::read(fs::resolve(NTDLL)?).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
     let mem = image.pe.layout(&file, image.pe.base)?;
     nt::init(&image.pe, &mem)?;
     crate::win32k::init()?;
+    crate::gpu::host::answer();
     crate::km::init()?;
     let _ = SYSTEM.set((image.clone(), image.pe.exports(&mem)?.into_iter().collect()));
     shared_data()?;

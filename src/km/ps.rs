@@ -309,6 +309,12 @@ fn start_thread(process: u64, f: u64, arg: u64) -> Result<Arc<Thread>> {
 exports! { TABLE:
     PsGetCurrentProcess() -> u64 { current_process() }
     IoGetCurrentProcess() -> u64 { current_process() }
+    // A device of ours uses the memory of a process as it is, where the process sees it. The
+    // number by which it would know the process (PASID) is the process's own.
+    ExShareAddressSpaceWithDevice(_device: u64, out: *mut u32) -> Status {
+        unsafe { out.put(get(current_process(), field::PID) as u32) };
+        SUCCESS
+    }
     PsGetCurrentProcessId() -> u64 { get(current_process(), field::PID) }
     PsGetCurrentProcessSessionId() -> u32 { get(current_process(), field::SESSION) as u32 }
     PsGetCurrentProcessWin32Process() -> u64 { get(current_process(), field::WIN32) }

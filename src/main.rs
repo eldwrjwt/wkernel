@@ -157,6 +157,7 @@ fn main() {
             "--kill" => o.kill = it.next(),
             "--net" => o.net = true,
             "--vulkan" => gpu::want(it.next().unwrap_or_default()),
+            gpu::host::OPTION => return gpu::host::tell(&it.next().unwrap_or_default()),
             "--input" => o.input = it.next(),
             "--vnc" => o.vnc = it.next(),
             "--bare" => o.bare = true,
