@@ -2,6 +2,7 @@
 use crate::status::*;
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     mem::{ManuallyDrop, MaybeUninit},
 };
 
@@ -40,6 +41,9 @@ pub struct Region {
     pages: Vec<u32>,
     /// NT path of the mapped file.
     pub file: Option<String>,
+    /// What has to exist as long as there is a view: an image, whose file stays as it is, or
+    /// the one who writes to a file.
+    holds: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 pub struct Info {
@@ -167,7 +171,7 @@ impl Vm {
             }
         };
         let pages = vec![0; (size / PAGE) as usize];
-        self.regions.insert(base, Region { size, protect, kind, pages, file: None });
+        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None });
         Ok(base)
     }
 
@@ -258,6 +262,7 @@ impl Vm {
             kind: r.kind,
             pages,
             file,
+            holds: r.holds.clone(),
         };
         if !tail.is_empty() {
             self.regions.insert(addr + size, part(tail, r.file.clone()));
@@ -290,6 +295,11 @@ impl Vm {
     pub fn set_file(&mut self, base: u64, path: String) {
         if let Some(r) = self.regions.get_mut(&base) {
             r.file = Some(path);
+        }
+    }
+    pub fn hold(&mut self, base: u64, what: Arc<dyn std::any::Any + Send + Sync>) {
+        if let Some(r) = self.regions.get_mut(&base) {
+            r.holds = Some(what);
         }
     }
 

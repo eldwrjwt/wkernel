@@ -221,10 +221,10 @@ pub fn decode_stub(code: &[u8]) -> Option<u32> {
 /// Makes the system call stubs in a code section jump into the kernel. `rest` is what follows
 /// up to the end of the section's last page. Compilers align functions to 16 bytes, and what is
 /// not found here still works through seccomp.
-pub fn rewrite(code: &mut [u8], rest: &mut [u8]) {
+pub fn rewrite(code: &mut [u8], rest: &mut [u8]) -> bool {
     let door = code.len().next_multiple_of(4);
     let skip = door - code.len();
-    let Some(free) = rest.get_mut(skip..skip + 12).filter(|r| r.iter().all(|b| *b == 0)) else { return };
+    let Some(free) = rest.get_mut(skip..skip + 12).filter(|r| r.iter().all(|b| *b == 0)) else { return false };
     let mut found = false;
     for (i, stub) in code.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let old = u128::from_le_bytes(*stub);
@@ -242,6 +242,7 @@ pub fn rewrite(code: &mut [u8], rest: &mut [u8]) {
             *to = i.to_le_bytes();
         }
     }
+    found
 }
 
 impl Frame {

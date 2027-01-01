@@ -1,6 +1,8 @@
 //! PE32+ headers: just what the kernel side of image loading needs.
 use crate::status::{INVALID_IMAGE_FORMAT, Result};
 
+const PAGE: usize = crate::vm::PAGE as usize;
+
 #[derive(Clone, Debug)]
 pub struct Section {
     pub name: String,
@@ -105,34 +107,39 @@ impl Pe {
     /// The image as it lies in memory at `base`, relocated.
     pub fn layout(&self, file: &[u8], base: u64) -> Result<Vec<u8>> {
         let mut m = vec![0u8; self.image_size as usize];
-        let mut put = |rva: u32, raw: u32, len: u32| -> Result<()> {
-            let (rva, raw) = (rva as usize, raw as usize);
-            // Raw data past the end of the file or of the image is not an error to Windows.
-            let len = (len as usize)
-                .min(file.len().saturating_sub(raw))
-                .min(m.len().saturating_sub(rva));
-            if len > 0 {
-                m[rva..rva + len].copy_from_slice(&file[raw..raw + len]);
-            }
-            Ok(())
-        };
-        put(0, 0, self.headers_size)?;
-        for s in &self.sections {
-            let len = if s.vsize == 0 { s.raw_size } else { s.raw_size.min(s.vsize) };
-            put(s.rva, s.raw, len)?;
+        for (rva, raw, len) in self.parts(file.len()) {
+            m[rva..rva + len].copy_from_slice(&file[raw..raw + len]);
         }
-        let delta = base.wrapping_sub(self.base);
-        if delta != 0 {
-            self.relocate(&mut m, delta)?;
-            m[self.base_field..self.base_field + 8].copy_from_slice(&base.to_le_bytes());
-        }
+        self.relocate(&mut m, base)?;
         Ok(m)
     }
 
-    fn relocate(&self, m: &mut [u8], delta: u64) -> Result<()> {
+    /// What of a file of this length goes where: offsets in the image and in the file, and
+    /// lengths. The first is for the headers, then there is one for each section.
+    pub fn parts(&self, file: usize) -> Vec<(usize, usize, usize)> {
+        let sections = self.sections.iter().map(|s| (s.rva, s.raw, if s.vsize == 0 { s.raw_size } else { s.raw_size.min(s.vsize) }));
+        let all = [(0, 0, self.headers_size)].into_iter().chain(sections);
+        all.map(|(rva, raw, len)| {
+            let (rva, raw) = ((rva as usize).min(self.image_size as usize), (raw as usize).min(file));
+            // Raw data past the end of the file or of the image is not an error to Windows.
+            let room = (file - raw).min(self.image_size as usize - rva);
+            (rva, raw, (len as usize).min(room))
+        })
+        .collect()
+    }
+
+    /// Makes an image laid out in memory one for `base`. Which pages have changed, by number,
+    /// some of them more than once.
+    pub fn relocate(&self, m: &mut [u8], base: u64) -> Result<Vec<usize>> {
+        let delta = base.wrapping_sub(self.base);
+        if delta == 0 {
+            return Ok(vec![]);
+        }
+        m[self.base_field..self.base_field + 8].copy_from_slice(&base.to_le_bytes());
+        let mut changed = vec![self.base_field / PAGE];
         let Some(&(rva, size)) = self.dirs.get(5).filter(|d| d.1 != 0) else {
             // IMAGE_FILE_RELOCS_STRIPPED
-            return if self.characteristics & 1 != 0 { Err(INVALID_IMAGE_FORMAT) } else { Ok(()) };
+            return if self.characteristics & 1 != 0 { Err(INVALID_IMAGE_FORMAT) } else { Ok(changed) };
         };
         let (mut p, end) = (rva as usize, rva as usize + size as usize);
         while p + 8 <= end {
@@ -141,6 +148,8 @@ impl Pe {
             if len < 8 {
                 break;
             }
+            // The last one may reach into the next page.
+            changed.extend([page / PAGE, page / PAGE + 1]);
             for e in (p + 8..p + len).step_by(2) {
                 let v = r16(m, e)?;
                 let at = page + (v & 0xFFF) as usize;
@@ -159,7 +168,7 @@ impl Pe {
             }
             p += len;
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Where a resource of an image laid out in memory lies, and its size, in the first language

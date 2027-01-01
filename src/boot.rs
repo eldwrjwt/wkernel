@@ -123,6 +123,7 @@ fn std_handles() -> Result<()> {
             listing: Default::default(),
             watcher: Default::default(),
             doomed: false,
+            writer: None,
             io: Default::default(),
         };
         ob::create(Object::File(f.into()), None, 0x12_019F);
@@ -359,7 +360,7 @@ pub fn populate(plan: Plan) -> Result<(arch::Start, u64)> {
         let teb = thread::new_teb(0, (0, 0, 0))?;
         return Ok((arch::Start { pc: 0, sp: 0, args: [0; 2], teb }, 0));
     }
-    let (image, _) = section::map_image(&*section::image(&plan.host)?, &plan.path, 0)?;
+    let (image, _) = section::map_image(&section::image(&plan.host)?, &plan.path, 0)?;
     let system = &SYSTEM.get().ok_or(UNSUCCESSFUL)?.0;
     let (ntdll, _) = section::map_image(system, NTDLL, 0)?;
     p.image.store(image, Release);

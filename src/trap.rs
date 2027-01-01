@@ -26,20 +26,24 @@ pub fn set_slow() {
     SLOW.store(true, Relaxed)
 }
 
-/// Prepares the code of an image that is laid out in memory.
-pub fn rewrite(pe: &crate::pe::Pe, image: &mut [u8]) {
+/// Prepares the code of an image that is laid out in memory. Which sections have changed.
+pub fn rewrite(pe: &crate::pe::Pe, image: &mut [u8]) -> Vec<usize> {
+    let mut changed = vec![];
     if SLOW.load(Relaxed) || pe.machine != arch::MACHINE {
-        return;
+        return changed;
     }
     // IMAGE_SCN_MEM_EXECUTE
-    for s in pe.sections.iter().filter(|s| s.flags & 0x2000_0000 != 0) {
+    for (i, s) in pe.sections.iter().enumerate().filter(|s| s.1.flags & 0x2000_0000 != 0) {
         let len = if s.vsize == 0 { s.raw_size } else { s.vsize } as usize;
         // Its last page is code to the end.
         let end = (s.rva as usize + len).next_multiple_of(4096).min(image.len());
         if let Some((code, rest)) = image.get_mut(s.rva as usize..end).and_then(|i| i.split_at_mut_checked(len)) {
-            arch::rewrite(code, rest);
+            if arch::rewrite(code, rest) {
+                changed.push(i);
+            }
         }
     }
+    changed
 }
 
 /// Allows host system calls and traps guest ones, by where the instruction is.

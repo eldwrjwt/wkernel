@@ -350,7 +350,8 @@ pub fn entry() -> u64 {
 
 /// Makes the system call stubs in a code section jump into the kernel. Compilers align
 /// functions to 16 bytes, and what is not found here still works through seccomp.
-pub fn rewrite(code: &mut [u8], _: &mut [u8]) {
+pub fn rewrite(code: &mut [u8], _: &mut [u8]) -> bool {
+    let mut found = false;
     const TAIL: [u8; 16] = [
         0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3,
     ];
@@ -359,8 +360,10 @@ pub fn rewrite(code: &mut [u8], _: &mut [u8]) {
     for at in (0..code.len().saturating_sub(23)).step_by(16) {
         if code[at..].starts_with(&[0x4C, 0x8B, 0xD1, 0xB8]) && code[at + 8..at + 24] == TAIL {
             code[at + 8..at + 16].copy_from_slice(&call);
+            found = true;
         }
     }
+    found
 }
 
 impl super::Frame {

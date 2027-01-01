@@ -22,6 +22,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::Path,
+    sync::Arc,
 };
 
 const ATTR_DIRECTORY: u32 = 0x10;
@@ -208,16 +209,35 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
         };
     }
     let name = CString::new(host.as_os_str().as_bytes()).map_err(|_| OBJECT_NAME_INVALID)?;
+    let writes = |flags| !dir && dev.is_none() && flags & libc::O_PATH == 0 && flags & (libc::O_RDWR | libc::O_TRUNC) != 0;
+    let mut writer = None;
+    if let Some(m) = before.as_ref().filter(|_| writes(flags)) {
+        match super::section::writer(m) {
+            Ok(w) => writer = Some(w),
+            Err(e) if write || flags & libc::O_TRUNC != 0 => return Err(e),
+            Err(_) => flags &= !libc::O_ACCMODE,
+        }
+    }
     let sys = |f| unsafe { libc::open(name.as_ptr(), f | libc::O_CLOEXEC, 0o644) };
     let mut fd = sys(flags);
     if fd < 0 && maximum && !write {
-        fd = sys(flags & !libc::O_ACCMODE | libc::O_RDONLY);
+        flags &= !libc::O_ACCMODE;
+        writer = None;
+        fd = sys(flags);
     }
     if fd < 0 {
         return Err(host_error());
     }
+    let fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    if writes(flags) {
+        // It may be new, and an overlay makes another file of one that is written to.
+        let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
+        if writer.as_ref().is_none_or(|w| !w.is_for(&m)) {
+            writer = Some(super::section::writer(&m)?);
+        }
+    }
     let file = File {
-        fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        fd: fd.into(),
         path,
         host,
         dir,
@@ -226,6 +246,7 @@ fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Status> {
         listing: Mutex::new(None),
         watcher: Mutex::new(None),
         doomed: options & 0x1000 != 0 && dev.is_none(),
+        writer: writer.map(Arc::new),
         io: io::Io::new(options),
     };
     if dev.is_none() {

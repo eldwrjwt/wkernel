@@ -3,12 +3,14 @@ use super::{Blob, Cx, Handler, put, reply};
 use crate::{
     arch,
     kernel::{self, kernel},
+    lock::Mutex,
     ob::{self, Object, Section},
     pe::Pe,
     status::*,
     vm::{self, *},
 };
 use std::{
+    collections::{HashMap, hash_map::Entry},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::MetadataExt,
@@ -172,7 +174,7 @@ impl Section {
     /// What to map for a data section, or for an image that nobody runs. Descriptors are the same in all processes.
     pub fn descriptor(&self) -> Option<i32> {
         if let Some(i) = &self.image {
-            return Some(i.fd.as_raw_fd());
+            return i.whole().ok();
         }
         let file = self.file.as_ref().map(|f| f.fd.as_raw_fd());
         file.or_else(|| self.memfd.as_ref().map(|m| m.as_raw_fd()))
@@ -198,6 +200,9 @@ pub fn map_view(s: &Section, want: u64, offset: u64, size: u64, prot: u32) -> Re
     }
     if let Some(f) = &s.file {
         vm.set_file(base, f.path.clone());
+        if let Some(w) = f.writer.as_ref().filter(|_| matches!(prot & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) {
+            vm.hold(base, w.clone());
+        }
     }
     Ok(base)
 }
@@ -208,19 +213,119 @@ const INVALID_VIEW_SIZE: Status = 0xC000_001F;
 pub struct Image {
     pub pe: Arc<Pe>,
     base: u64,
-    fd: OwnedFd,
+    file: std::fs::File,
+    /// Sections that are in the file as they are in memory: where, how long, and where in the
+    /// file. The rest is in `own`, which has nothing in their place.
+    same: Vec<(u64, u64, u64)>,
+    /// Made while somebody had the file open for writing.
+    copy: bool,
+    own: OwnedFd,
+    /// All of it in one file, for the few that want that.
+    whole: Mutex<Option<OwnedFd>>,
     host: std::path::PathBuf,
+}
+
+/// A file, by what the host calls it: device and number.
+type Key = (u64, u64);
+fn key(m: &std::fs::Metadata) -> Key {
+    (m.dev(), m.ino())
+}
+
+/// The images there are, and who keeps files from being used as they are.
+#[derive(Default)]
+pub struct Images {
+    /// Each with the time of the last change to its file.
+    all: HashMap<Key, ((i64, i64), Arc<Image>)>,
+    /// How many are laying out an image of a file.
+    making: HashMap<Key, usize>,
+    /// How many have a file open for writing.
+    writers: HashMap<Key, usize>,
+}
+
+impl Images {
+    /// The image of a file that was last changed at this time. One made while somebody wrote to
+    /// the file is only good for as long as it is in use: times are too coarse to tell more.
+    fn find(&self, key: &Key, time: (i64, i64)) -> Option<Arc<Image>> {
+        let (t, i) = self.all.get(key)?;
+        (*t == time && (!i.copy || Arc::strong_count(i) > 1)).then(|| i.clone())
+    }
+}
+
+/// One that is counted in a table of `Images`.
+struct Count {
+    images: &'static Mutex<Images>,
+    table: fn(&mut Images) -> &mut HashMap<Key, usize>,
+    key: Key,
+}
+impl Count {
+    fn new(images: &'static Mutex<Images>, all: &mut Images, table: fn(&mut Images) -> &mut HashMap<Key, usize>, key: Key) -> Count {
+        *table(all).entry(key).or_default() += 1;
+        Count { images, table, key }
+    }
+}
+impl Drop for Count {
+    fn drop(&mut self) {
+        let mut all = self.images.lock();
+        if let Entry::Occupied(mut n) = (self.table)(&mut all).entry(self.key) {
+            *n.get_mut() -= 1;
+            if *n.get() == 0 {
+                n.remove();
+            }
+        }
+    }
+}
+
+/// Exists while a file is open for writing or has a view that can be written to.
+pub struct Writer(Count);
+impl Writer {
+    pub fn is_for(&self, m: &std::fs::Metadata) -> bool {
+        self.0.key == key(m)
+    }
+    /// Not possible while the file is in use as an image.
+    fn new(images: &'static Mutex<Images>, m: &std::fs::Metadata) -> Result<Writer> {
+        let (mut all, key) = (images.lock(), key(m));
+        if all.making.contains_key(&key) || all.all.get(&key).is_some_and(|(_, i)| Arc::strong_count(i) > 1) {
+            return Err(SHARING_VIOLATION);
+        }
+        all.all.remove(&key);
+        Ok(Writer(Count::new(images, &mut all, |a| &mut a.writers, key)))
+    }
+}
+/// To be had before a file is opened for writing.
+pub fn writer(m: &std::fs::Metadata) -> Result<Writer> {
+    Writer::new(&kernel().images, m)
 }
 
 /// The shared copy of an image file, which is made if this is its first use.
 pub fn image(host: &Path) -> Result<Arc<Image>> {
-    let m = host.metadata().map_err(|_| OBJECT_NAME_NOT_FOUND)?;
-    let key = (m.dev(), m.ino(), m.mtime() * 1_000_000_000 + m.mtime_nsec());
-    if let Some(i) = kernel().images.lock().get(&key) {
-        return Ok(i.clone());
-    }
-    let file = std::fs::read(host).map_err(|_| ACCESS_DENIED)?;
-    let pe = Pe::parse(&file)?;
+    image_of(&kernel().images, host)
+}
+fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
+    let file = std::fs::File::open(host).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => OBJECT_NAME_NOT_FOUND,
+        _ => ACCESS_DENIED,
+    })?;
+    let m = file.metadata().map_err(|_| ACCESS_DENIED)?;
+    let (key, time) = (key(&m), (m.mtime(), m.mtime_nsec()));
+    // From here on nobody can begin to write to it. Somebody may be at it already; then this is
+    // a copy of how it is now.
+    let (_making, written) = {
+        let mut all = images.lock();
+        if let Some(i) = all.find(&key, time) {
+            return Ok(i);
+        }
+        let written = all.writers.contains_key(&key);
+        (Count::new(images, &mut all, |a| &mut a.making, key), written)
+    };
+    let (view, copy);
+    let data = if written {
+        copy = contents(&file)?;
+        &copy
+    } else {
+        view = View::of(&file, m.len() as usize)?;
+        view.bytes()
+    };
+    let pe = Pe::parse(data)?;
     let size = align_up(pe.image_size.into(), GRAIN);
     let movable = pe.dirs.get(5).is_some_and(|d| d.1 != 0) && pe.dll_characteristics & 0x40 != 0;
     let base = if movable {
@@ -228,12 +333,110 @@ pub fn image(host: &Path) -> Result<Arc<Image>> {
     } else {
         pe.base
     };
-    let data = lay_out(&pe, &file, base)?;
-    let fd = memfd(align_up(pe.image_size.into(), PAGE))?;
-    write_all(&fd, &data)?;
-    let i = Arc::new(Image { pe: pe.into(), base, fd, host: host.into() });
+    let (own, same) = share(&pe, (!written).then_some(&file), data, base)?;
+    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, whole: Mutex::new(None), host: host.into() });
+    let mut all = images.lock();
     // Another process may have been faster; then its copy is the one.
-    Ok(kernel().images.lock().entry(key).or_insert(i).clone())
+    if let Some(i) = all.find(&key, time) {
+        return Ok(i);
+    }
+    all.all.insert(key, (time, i.clone()));
+    Ok(i)
+}
+
+fn contents(file: &std::fs::File) -> Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata().map_err(|_| ACCESS_DENIED)?.len();
+    let mut data = vec![0; len as usize];
+    // It may have become shorter meanwhile, which leaves zeros.
+    let mut at = 0;
+    while at < data.len() {
+        match file.read_at(&mut data[at..], at as u64) {
+            Ok(0) => break,
+            Ok(n) => at += n,
+            Err(_) => return Err(ACCESS_DENIED),
+        }
+    }
+    Ok(data)
+}
+
+/// Memory of the host's that is mapped for a while.
+struct View(*mut libc::c_void, usize);
+impl View {
+    fn map(len: usize, prot: i32, flags: i32, fd: i32) -> Result<View> {
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_PRIVATE | flags, fd, 0) };
+        if at == libc::MAP_FAILED { Err(host_error()) } else { Ok(View(at, len)) }
+    }
+    fn of(file: &std::fs::File, len: usize) -> Result<View> {
+        if len == 0 {
+            return Err(INVALID_IMAGE_FORMAT);
+        }
+        View::map(len, libc::PROT_READ, 0, file.as_raw_fd())
+    }
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.0.cast(), self.1) }
+    }
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
+
+/// Lays an image out. Sections that need no change stay in its file, if there is one to map
+/// from, and are not even read; the others go into memory of their own.
+fn share(pe: &Pe, file: Option<&std::fs::File>, data: &[u8], base: u64) -> Result<(OwnedFd, Vec<(u64, u64, u64)>)> {
+    const P: usize = PAGE as usize;
+    let size = align_up(pe.image_size.into(), PAGE) as usize;
+    let rw = libc::PROT_READ | libc::PROT_WRITE;
+    let v = View::map(size, rw, libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1)?;
+    let image = unsafe { std::slice::from_raw_parts_mut(v.0.cast::<u8>(), pe.image_size as usize) };
+    // Nothing in a file system that is mounted noexec can be mapped as code.
+    let code = libc::PROT_READ | libc::PROT_EXEC;
+    let file = file.filter(|f| View::map(P, code, 0, f.as_raw_fd()).is_ok());
+    let parts = pe.parts(data.len());
+    let mut same = vec![];
+    for (i, &(rva, raw, len)) in parts.iter().enumerate() {
+        let end = (raw + len).next_multiple_of(P).min(data.len());
+        // IMAGE_SCN_MEM_SHARED: these are written to for all.
+        let shared = i != 0 && pe.sections[i - 1].flags & 0x1000_0000 != 0;
+        let fits = i != 0 && len != 0 && rva % P == 0 && raw % P == 0 && data[raw + len..end].iter().all(|b| *b == 0);
+        if let Some(file) = file.filter(|_| fits && !shared) {
+            let flags = libc::MAP_PRIVATE | libc::MAP_FIXED;
+            let at = unsafe { libc::mmap(v.0.byte_add(rva), len, rw, flags, file.as_raw_fd(), raw as i64) };
+            if at == libc::MAP_FAILED {
+                return Err(host_error());
+            }
+            same.push((i - 1, rva, raw, len));
+        } else {
+            image[rva..rva + len].copy_from_slice(&data[raw..raw + len]);
+        }
+    }
+    let pages = pe.relocate(image, base)?;
+    let code = crate::trap::rewrite(pe, image);
+    same.retain(|&(i, rva, _, len)| !code.contains(&i) && !pages.iter().any(|p| (rva..rva + len).contains(&(p * P))));
+    let own = memfd(size as u64)?;
+    for &(rva, _, len) in parts.iter().filter(|p| !same.iter().any(|s| s.1 == p.0)) {
+        write_all(&own, &image[rva..(rva + len).next_multiple_of(P).min(image.len())], rva)?;
+    }
+    Ok((own, same.iter().map(|s| (s.1 as u64, align_up(s.3 as u64, PAGE), s.2 as u64)).collect()))
+}
+
+impl Image {
+    /// A file that has all of it.
+    fn whole(&self) -> Result<i32> {
+        if self.same.is_empty() {
+            return Ok(self.own.as_raw_fd());
+        }
+        let mut w = self.whole.lock();
+        if w.is_none() {
+            let file = contents(&self.file)?;
+            let fd = memfd(align_up(self.pe.image_size.into(), PAGE))?;
+            write_all(&fd, &lay_out(&self.pe, &file, self.base)?, 0)?;
+            *w = Some(fd);
+        }
+        Ok(w.as_ref().unwrap().as_raw_fd())
+    }
 }
 
 fn lay_out(pe: &Pe, file: &[u8], base: u64) -> Result<Vec<u8>> {
@@ -242,8 +445,8 @@ fn lay_out(pe: &Pe, file: &[u8], base: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn write_all(fd: &OwnedFd, mut data: &[u8]) -> Result<()> {
-    let mut at = 0;
+fn write_all(fd: &OwnedFd, mut data: &[u8], at: usize) -> Result<()> {
+    let mut at = at as i64;
     while !data.is_empty() {
         let n = unsafe { libc::pwrite(fd.as_raw_fd(), data.as_ptr().cast(), data.len(), at) };
         if n <= 0 {
@@ -257,7 +460,7 @@ fn write_all(fd: &OwnedFd, mut data: &[u8]) -> Result<()> {
 
 /// Maps an image into the calling process. The base in its header is the one it has, so
 /// that the loader has nothing left to do.
-pub fn map_image(i: &Image, nt: &str, want: u64) -> Result<(u64, Status)> {
+pub fn map_image(i: &Arc<Image>, nt: &str, want: u64) -> Result<(u64, Status)> {
     let pe = &i.pe;
     let size = align_up(pe.image_size.into(), PAGE);
     let mut vm = kernel::vm();
@@ -266,16 +469,17 @@ pub fn map_image(i: &Image, nt: &str, want: u64) -> Result<(u64, Status)> {
         0 => reserve(i.base).or_else(|_| reserve(0))?,
         w => reserve(w)?,
     };
-    if base == i.base {
-        vm.map_file(base, size, i.fd.as_raw_fd(), 0, PAGE_WRITECOPY)?;
+    let shared = base == i.base;
+    if shared {
+        vm.map_file(base, size, i.own.as_raw_fd(), 0, PAGE_READONLY)?;
     } else {
         // Its place is taken, by a second view for example: this one gets a private copy.
-        let file = std::fs::read(&i.host).map_err(|_| ACCESS_DENIED)?;
+        let file = contents(&i.file)?;
         let data = lay_out(pe, &file, base).inspect_err(|_| _ = vm.release(base, 0))?;
         vm.commit(base, size, PAGE_READWRITE)?;
         unsafe { vm::store(base, &data) };
+        vm.protect(base, size, PAGE_READONLY)?;
     }
-    vm.protect(base, size, PAGE_READONLY)?;
     for s in &pe.sections {
         let start = u64::from(s.rva);
         let len = align_up(u64::from(if s.vsize == 0 { s.raw_size } else { s.vsize }), PAGE);
@@ -292,13 +496,22 @@ pub fn map_image(i: &Image, nt: &str, want: u64) -> Result<(u64, Status)> {
             continue;
         }
         // IMAGE_SCN_MEM_SHARED: all processes see each other's changes.
-        if s.flags & 0x1000_0000 != 0 && p == PAGE_WRITECOPY && base == i.base {
-            vm.map_file(base + start, len, i.fd.as_raw_fd(), start, PAGE_READWRITE)?;
-        } else {
-            vm.protect(base + start, len, p)?;
+        if s.flags & 0x1000_0000 != 0 && p == PAGE_WRITECOPY && shared {
+            vm.map_file(base + start, len, i.own.as_raw_fd(), start, PAGE_READWRITE)?;
+            continue;
+        }
+        // What is in the image's file as it is comes from there.
+        let same = i.same.iter().find(|s| shared && s.0 == start);
+        let done = same.map_or(0, |s| s.1.min(len));
+        if let Some(s) = same {
+            vm.map_file(base + start, done, i.file.as_raw_fd(), s.2, p)?;
+        }
+        if done < len && p != PAGE_READONLY {
+            vm.protect(base + start + done, len - done, p)?;
         }
     }
     vm.set_file(base, nt.into());
+    vm.hold(base, i.clone());
     note!("image {nt} at {base:#x}+{size:#x}");
     drop(vm);
     crate::km::debug::mapped(nt, base);
@@ -319,6 +532,7 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
         listing: Default::default(),
         watcher: Default::default(),
         doomed: false,
+        writer: None,
         io: Default::default(),
     });
     let s = Section {
@@ -340,4 +554,100 @@ fn unmap(cx: &mut Cx) -> Result<Status> {
         vm.release(r.ok_or(NOT_MAPPED_VIEW)?, 0)
     })?;
     Ok(SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    /// With five sections and relocations for the second.
+    fn program() -> Vec<u8> {
+        let mut f = vec![0u8; 0x5000];
+        let mut put = |at: usize, b: &[u8]| f[at..at + b.len()].copy_from_slice(b);
+        put(0, b"MZ");
+        put(0x3C, &[0x40]);
+        put(0x40, b"PE");
+        put(0x46, &[5]);
+        put(0x54, &[0xF0]);
+        put(0x58, &[0x0B, 2]);
+        put(0x58 + 24, &0x1_4000_0000u64.to_le_bytes());
+        put(0x58 + 56, &[0x6000u32.to_le_bytes(), 0x400u32.to_le_bytes()].concat());
+        put(0x58 + 108, &[16]);
+        // The relocations are in the first section and concern the second.
+        put(0x58 + 112 + 40, &[0x1000u32.to_le_bytes(), 12u32.to_le_bytes()].concat());
+        put(0x1000, &[0, 0x20, 0, 0, 12, 0, 0, 0, 8, 0xA0, 0, 0]);
+        put(0x2008, &0x1_4000_1234u64.to_le_bytes());
+        // Where it is in memory, its size there, where it is in the file, its size there.
+        let sections = [
+            [0x1000u32, 0x1000, 0x1000, 0x1000],
+            [0x2000, 0x1000, 0x2000, 0x1000],
+            [0x3000, 0x800, 0x3200, 0x800],
+            [0x4000, 0x10, 0x4000, 0x200],
+            [0x5000, 0x1000, 0x9000, 0x200],
+        ];
+        for (i, [rva, size, raw, raw_size]) in sections.into_iter().enumerate() {
+            put(0x148 + 40 * i + 8, &[size, rva, raw_size, raw].map(u32::to_le_bytes).concat());
+        }
+        put(0x3200, b"not at a page");
+        put(0x4000, b"0123456789abcdefthis is past its end");
+        f
+    }
+
+    /// What is mapped from the file and what is not make up the image.
+    #[test]
+    fn images_are_shared_with_their_files() {
+        let f = program();
+        let file = std::fs::File::from(memfd(f.len() as u64).unwrap());
+        file.write_all_at(&f, 0).unwrap();
+
+        let pe = Pe::parse(&f).unwrap();
+        let base = 0x3000_0000;
+        let (own, same) = share(&pe, Some(&file), &f, base).unwrap();
+        assert_eq!(same, [(0x1000, 0x1000, 0x1000)]);
+        // Without a file to map from, all of it is a copy.
+        let (all, none) = share(&pe, None, &f, base).unwrap();
+        assert!(none.is_empty() && contents(&all.into()).unwrap() == pe.layout(&f, base).unwrap());
+        let mut m = contents(&own.into()).unwrap();
+        assert!(m[0x1000..0x2000].iter().all(|b| *b == 0));
+        m[0x1000..0x2000].copy_from_slice(&f[0x1000..0x2000]);
+        assert!(m == pe.layout(&f, base).unwrap());
+        assert_eq!(m[0x2008..0x2010], (base + 0x1234).to_le_bytes());
+        assert_eq!(&m[0x4000..0x4012], b"0123456789abcdef\0\0");
+    }
+    #[test]
+    fn a_file_is_either_written_to_or_an_image() {
+        let images: &'static Mutex<Images> = Box::leak(Box::default());
+        let path = std::env::temp_dir().join(format!("wkernel-image-{}", std::process::id()));
+        let mut f = program();
+        // Without relocations it goes where it says.
+        f[0x58 + 112 + 44] = 0;
+        std::fs::write(&path, &f).unwrap();
+        let m = path.metadata().unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+
+        // Who writes already may go on, and the image stays as it was.
+        let w = Writer::new(images, &m).unwrap();
+        assert!(w.is_for(&m));
+        let i = image_of(images, &path).unwrap();
+        assert!(i.same.is_empty() && images.lock().making.is_empty());
+        file.write_all_at(b"changed", 0x1100).unwrap();
+        file.set_len(0x1800).unwrap();
+        let all = std::fs::File::from(i.own.try_clone().unwrap());
+        assert!(contents(&all).unwrap() == i.pe.layout(&f, i.pe.base).unwrap());
+        // Nobody else may begin to.
+        assert_eq!(Writer::new(images, &m).err(), Some(SHARING_VIOLATION));
+        drop((i, w));
+
+        // It is mapped from the file when nobody writes any more.
+        file.write_all_at(&f, 0).unwrap();
+        let i = image_of(images, &path).unwrap();
+        assert_eq!(i.same.len(), 2);
+        assert!(Arc::ptr_eq(&i, &image_of(images, &path).unwrap()));
+        assert_eq!(Writer::new(images, &m).err(), Some(SHARING_VIOLATION));
+        drop(i);
+        drop(Writer::new(images, &m).unwrap());
+        assert!(images.lock().all.is_empty() && images.lock().writers.is_empty());
+        std::fs::remove_file(&path).unwrap();
+    }
 }

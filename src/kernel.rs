@@ -44,7 +44,7 @@ pub struct Kernel {
     /// package is its place, from one.
     pub packages: Mutex<Vec<(crate::nt::token::Sid, Vec<ObjId>)>>,
     pub names: Mutex<HashMap<PathBuf, crate::fs::Index>>,
-    pub images: Mutex<HashMap<(u64, u64, i64), Arc<crate::nt::section::Image>>>,
+    pub images: Mutex<crate::nt::section::Images>,
     /// Images are placed from here down, at one address for all processes.
     pub next_image: AtomicU64,
     /// Uptime at which the next timer is due.
@@ -648,6 +648,8 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     p.exit.store(code.into(), SeqCst);
     // A thread that had its stack elsewhere may have got it back in the meantime.
     crate::stack::reclaim(host);
+    // What it had mapped may be written to now.
+    *p.vm.lock() = Vm::default();
     p.visits.free();
     for (body, th) in gone.iter().filter(|g| g.1.away.load(SeqCst) == 0) {
         th.held.release(th.tid, *body);

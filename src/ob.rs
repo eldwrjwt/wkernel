@@ -120,6 +120,8 @@ pub struct File {
     pub watcher: crate::lock::Mutex<Option<Arc<crate::nt::watch::Watcher>>>,
     /// To be deleted with the last handle.
     pub doomed: bool,
+    /// Set if it is open for writing.
+    pub writer: Option<Arc<crate::nt::section::Writer>>,
     pub io: Io,
 }
 
