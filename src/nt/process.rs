@@ -196,9 +196,14 @@ pub const TABLE: &[(&str, Handler)] = &[
         let p = target(cx.a(0))?;
         match cx.d(1) {
             // Access token: token and thread handles.
-            9 => *p.token.lock() = super::token::get(cx.at(2)?)?.of_process(p.protection),
+            9 => {
+                let t = super::token::get(cx.at(2)?)?;
+                super::token::assignable(&t, false)?;
+                *p.token.lock() = t.of_process(p.protection);
+            }
             0x23 => return thread_data(cx, &p),
             24 => {
+                super::token::demand_system()?;
                 p.session.store(cx.at(2)?, Release);
                 crate::km::session_changed(&p);
             }
@@ -492,7 +497,10 @@ fn create(cx: &mut Cx) -> Result<Status> {
             let [attr, size, value, _] = unsafe { read::<[u64; 4]>(at) };
             match attr & 0xFFFF {
                 0 => parent = target(value)?,
-                2 => token = super::token::get(value)?,
+                2 => {
+                    token = super::token::get(value)?;
+                    super::token::assignable(&token, true)?;
+                }
                 3 => client = value,
                 4 => teb_out = value,
                 5 => {

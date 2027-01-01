@@ -1,0 +1,138 @@
+// Who may be whom: what makes a token or takes one of somebody else is for those who hold the
+// privilege. The first process, which is the system, tries it as a plain user, and then starts a
+// process that is one.
+typedef void *H;
+typedef unsigned int U32;
+typedef unsigned short W;
+typedef unsigned long long U64;
+typedef int NT;
+typedef struct { W len, max; const W *s; } USTR;
+typedef struct { U64 a, b; } IOSB;
+typedef struct { void *sid; U64 attributes; } WHO;
+typedef struct { U32 len, level; char tracking, effective; } QOS;
+typedef struct { U64 len; H root; void *name; U64 flags; void *sd; QOS *qos; } OA;
+typedef struct { U32 n; struct { U32 id, high, attributes; } p[3]; } RIGHTS;
+typedef struct { char pad[0x20]; H in, out, err; char p2[0x60 - 0x38]; USTR image, cmd; } PARAMS;
+typedef struct { char pad[0x20]; PARAMS *params; } PEB;
+typedef struct { U64 len; H process, thread; U64 cid[2]; char image[0x80]; } MADE;
+#define API __declspec(dllimport)
+API NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
+API NT NtCreateToken(H *, U32, OA *, U32, U64 *, U64 *, WHO *, void *, void *, void *, void *, void *, void *);
+API NT NtOpenProcess(H *, U32, OA *, U64 *);
+API NT NtOpenProcessToken(H, U32, H *);
+API NT NtOpenThreadToken(H, U32, U32, H *);
+API NT NtDuplicateToken(H, U32, OA *, U32, U32, H *);
+API NT NtFilterToken(H, U32, void *, void *, void *, H *);
+API NT NtAdjustPrivilegesToken(H, U32, void *, U32, void *, U32 *);
+API NT NtSetInformationToken(H, U32, void *, U32);
+API NT NtQueryInformationToken(H, U32, void *, U32, U32 *);
+API NT NtSetInformationThread(H, U32, void *, U32);
+API NT NtImpersonateThread(H, H, QOS *);
+API NT NtSetInformationProcess(H, U32, void *, U32);
+API NT NtQueryInformationProcess(H, U32, void *, U32, U32 *);
+API NT NtWaitForSingleObject(H, U32, long long *);
+API NT NtResumeThread(H, void *);
+API NT NtTerminateProcess(H, NT);
+API NT NtClose(H);
+API NT RtlCreateProcessParametersEx(void **, USTR *, USTR *, USTR *, USTR *, void *, USTR *, USTR *, USTR *, USTR *, U32);
+API NT RtlCreateUserProcess(USTR *, U32, void *, void *, void *, H, U32, H, H, MADE *);
+API PEB *RtlGetCurrentPeb(void);
+API int _snprintf(char *, U64, const char *, ...);
+
+#define ME ((H)-1)
+#define HERE ((H)-2)
+#define ALL 0xF01FF
+enum { REFUSED = 0xC0000061, BAD_TYPE = 0xC00000A8, BAD_LEVEL = 0xC00000A5, MISSING = 0x106 };
+enum { LEVEL = 9, SESSION = 12, ORIGIN = 17, UI_ACCESS = 26, INTEGRITY = 25 };
+static H out; static PEB *peb; static int bad;
+static void say(const char *f, U64 a, U64 b, U64 c) {
+  char s[200]; IOSB io; int n = _snprintf(s, sizeof s, f, a, b, c);
+  NtWriteFile(out, 0, 0, 0, &io, s, n, 0, 0);
+}
+static void check(int line, U64 got, U64 want) { if (got != want) { bad++; say("line %llu: %llx, not %llx\n", line, got, want); } }
+#define IS(a, b) check(__LINE__, (U32)(a), (U32)(b))
+
+static U32 system[] = {0x101, 0x05000000, 18}, user[] = {0x501, 0x05000000, 21, 1, 2, 3, 1001}, everyone[] = {0x101, 0x01000000, 0};
+static U32 medium[] = {0x101, 0x10000000, 0x2000}, high[] = {0x101, 0x10000000, 0x3000}, low[] = {0x101, 0x10000000, 0x1000};
+static QOS full = {12, 2, 0, 0}; static OA plain = {48, 0, 0, 0, 0, &full};
+
+static NT make(H *token, U32 kind, U32 *sid, U64 logon) {
+  static struct { U64 n; WHO who[2]; } groups = {2, {{everyone, 7}, {medium, 0x60}}};
+  static RIGHTS rights = {1, {{23, 0, 3}}}; static char source[16] = "test";
+  WHO who = {sid, 0}; void *owner = sid, *acl = 0; U64 never = ~0ull >> 1;
+  return NtCreateToken(token, ALL, &plain, kind, &logon, &never, &who, &groups, &rights, &owner, &owner, &acl, source);
+}
+static NT act(H token) { return NtSetInformationThread(HERE, 5, &token, 8); }
+static NT integrity(H token, U32 *sid) { WHO w = {sid, 0x60}; return NtSetInformationToken(token, INTEGRITY, &w, 16); }
+static U32 level(void) {
+  H t; U32 v = ~0u, n; IS(NtOpenThreadToken(HERE, 8, 1, &t), 0);
+  IS(NtQueryInformationToken(t, LEVEL, &v, 4, &n), 0); NtClose(t); return v;
+}
+static NT child(H token, MADE *m) {
+  static const W path[] = L"\\??\\C:\\tokens.exe", line[] = L"tokens.exe child"; void *params = 0;
+  USTR image = {sizeof path - 2, sizeof path, path}, dos = {sizeof path - 10, sizeof path - 8, path + 4}, cmd = {sizeof line - 2, sizeof line, line};
+  m->len = sizeof *m;
+  IS(RtlCreateProcessParametersEx(&params, &dos, 0, 0, &cmd, 0, 0, 0, 0, 0, 1), 0);
+  ((PARAMS *)params)->out = out;
+  return RtlCreateUserProcess(&image, 0x40, params, 0, 0, 0, 1, 0, token, m);
+}
+// What whoever holds no privilege is refused, whatever he has got hold of.
+static void plainly(H mine) {
+  H t; U32 v = 1; U64 w = 1; struct { H token, thread; } p = {mine, 0};
+  IS(make(&t, 1, system, 0x3E7), REFUSED); IS(make(&t, 2, user, 0x3E7), REFUSED);
+  IS(NtSetInformationToken(mine, SESSION, &v, 4), REFUSED);
+  IS(NtSetInformationToken(mine, ORIGIN, &w, 8), REFUSED);
+  IS(NtSetInformationToken(mine, UI_ACCESS, &v, 4), REFUSED);
+  IS(integrity(mine, high), REFUSED); IS(integrity(mine, medium), 0);
+  IS(NtSetInformationProcess(ME, 24, &v, 4), REFUSED);
+}
+
+// As a plain user from the start, with the process of the system that has started this one.
+static void as_user(void) {
+  U64 basic[6], id[2] = {0, 0}; U32 n; H parent, its, mine, as, t; MADE m;
+  OA none = {48}; QOS q = {12, 2, 0, 0};
+  IS(NtQueryInformationProcess(ME, 0, basic, 48, &n), 0); id[0] = basic[5];
+  IS(NtOpenProcess(&parent, 0x1FFFFF, &none, id), 0);
+  IS(NtOpenProcessToken(parent, ALL, &its), 0); IS(NtOpenProcessToken(ME, ALL, &mine), 0);
+  plainly(mine);
+  // The token of the system is only good to look at, and no process gets it.
+  IS(NtDuplicateToken(its, ALL, &plain, 0, 2, &as), 0);
+  IS(act(as), 0); IS(level(), 1); plainly(mine);
+  IS(NtOpenThreadToken(HERE, ALL, 1, &t), 0);
+  IS(NtDuplicateToken(t, ALL, &plain, 0, 2, &as), BAD_LEVEL); IS(NtDuplicateToken(t, ALL, &plain, 0, 1, &as), BAD_LEVEL);
+  IS(act(0), 0);
+  struct { H token, thread; } p = {its, 0};
+  IS(NtSetInformationProcess(ME, 9, &p, 16), REFUSED); IS(child(its, &m), REFUSED);
+  // It may act as itself, and give others its own with fewer rights, but not with more.
+  IS(NtImpersonateThread(HERE, HERE, &q), 0); IS(level(), 2); IS(act(0), 0);
+  IS(NtFilterToken(mine, 1, 0, 0, 0, &t), 0); IS(integrity(t, low), 0); IS(integrity(t, medium), REFUSED);
+  IS(child(t, &m), 0); IS(NtTerminateProcess(m.process, 0), 0);
+}
+
+void start(void) {
+  peb = RtlGetCurrentPeb();
+  out = peb->params->out;
+  if (peb->params->cmd.len == sizeof L"tokens.exe child" - 2) { as_user(); NtTerminateProcess(ME, bad); }
+  H as, primary, mine, t; MADE m; U64 now[6] = {0}; U32 n; RIGHTS r = {1, {{35, 0, 4}}};
+  IS(make(&as, 3, user, 77), BAD_TYPE);
+  IS(make(&as, 2, user, 77), 0); IS(make(&primary, 1, user, 77), 0);
+  IS(act(primary), BAD_TYPE); IS(act(as), 0); IS(level(), 2);
+  plainly(as);
+  // The service manager makes processes that way; one that runs gets no token from him.
+  IS(child(primary, &m), 0); IS(NtTerminateProcess(m.process, 0), 0);
+  IS(NtSetInformationProcess(ME, 9, (H[]){primary, 0}, 16), REFUSED);
+  IS(act(0), 0);
+  IS(NtSetInformationProcess(ME, 9, (H[]){as, 0}, 16), BAD_TYPE); IS(child(as, &m), BAD_TYPE);
+  // The system may do all that, and is told by the privilege alone.
+  IS(NtOpenProcessToken(ME, ALL, &mine), 0);
+  IS(NtSetInformationToken(primary, SESSION, &(U32){0}, 4), 0); IS(integrity(primary, high), 0); IS(integrity(primary, medium), 0);
+  IS(NtSetInformationToken(primary, ORIGIN, &(U64){0x3E7}, 8), 0); IS(NtQueryInformationToken(primary, ORIGIN, now, 8, &n), 0); IS(now[0], 0x3E7);
+  // A privilege that was removed does not come back.
+  IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), 0); r.p[0].attributes = 2;
+  IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), MISSING);
+  IS(child(primary, &m), 0);
+  IS(NtResumeThread(m.thread, 0), 0); IS(NtWaitForSingleObject(m.process, 0, 0), 0);
+  IS(NtQueryInformationProcess(m.process, 0, now, 48, &n), 0); IS(now[0], 0);
+  say(bad ? "FAILED\n" : "all passed\n", 0, 0, 0);
+  NtTerminateProcess(ME, bad);
+}

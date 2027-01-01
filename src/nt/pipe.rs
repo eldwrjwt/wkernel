@@ -478,7 +478,7 @@ fn connect(i: &Arc<Instance>, a: &Attributes, access: &mut u32, done: &mut Done)
         q => unsafe { (vm::read::<u32>(q + 4), vm::read::<u8>(q + 8) != 0) },
     };
     let own = effective();
-    s.token = (!dynamic).then(|| own.copy(2, level).into());
+    s.token = (!dynamic).then(|| own.copy(2, own.at_most(level)).into());
     s.follows = dynamic.then_some((own, level));
     s.phase = CONNECTED;
     s.turn += 1;
@@ -670,7 +670,7 @@ impl Link {
             if self.side == CLIENT && let Some((from, level)) = &mut s.follows {
                 let own = effective();
                 if s.token.is_none() || !Arc::ptr_eq(&own, from) {
-                    s.token = Some(own.copy(2, *level).into());
+                    s.token = Some(own.copy(2, own.at_most(*level)).into());
                     *from = own;
                 }
             }

@@ -303,19 +303,21 @@ impl Thread {
         let t = tables();
         t.processes.get(&self.pid).map_or(0, |p| p.host.load(Acquire))
     }
-    /// Has the thread act for somebody else, or for its process again.
+    /// Has the thread act for somebody else, as far as its process may, or for its process again.
     pub fn impersonate(&self, token: Option<Arc<crate::nt::token::Token>>) {
         /// IsImpersonating in the TEB, which libraries read instead of asking.
         const FLAG: u64 = 0x179C;
         let flag = u32::from(token.is_some());
-        *self.token.lock() = token;
+        let other = if me().pid == self.pid { None } else { tables().processes.get(&self.pid).cloned() };
+        let own = other.as_deref().unwrap_or(me()).token.lock().clone();
+        *self.token.lock() = token.map(|t| t.lent(&own));
         if self.teb == 0 {
             return;
         }
         let at = self.teb + FLAG;
         if me().pid == self.pid {
             unsafe { crate::vm::write(at, flag) };
-        } else if let Some(p) = { tables().processes.get(&self.pid).cloned() } {
+        } else if let Some(p) = other {
             p.later(move || unsafe { crate::vm::write(at, flag) });
         }
     }

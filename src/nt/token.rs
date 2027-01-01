@@ -1,4 +1,5 @@
-//! Access tokens. They describe who a process is; the kernel denies nothing on their account yet.
+//! Access tokens. They describe who a process is. Nobody gets to be somebody else without the
+//! privilege for it; objects are opened without asking who wants them yet.
 use super::{Attributes, Blob, Cx, Handler, put, reply};
 use crate::{
     kernel::{Process, kernel, me, thread},
@@ -31,6 +32,10 @@ pub struct Token {
     pub restricted: Vec<(Sid, u32)>,
     /// What was done to it, see `filter`.
     pub marks: u32,
+    /// The token it was filtered from, or 0.
+    pub parent: u64,
+    /// The logon session of who asked for the logon, if he was told of it.
+    pub origin: AtomicU64,
 }
 /// The two tokens of an administrator who approves what needs rights, each of a logon of its
 /// own. They are never freed: nothing tells when the last token of a logon is gone.
@@ -47,7 +52,12 @@ const FILTERED: u32 = 0x800;
 /// The user counts only where something is denied.
 const USER_DENIED: u32 = 0x1_0000;
 
+const SE_CREATE_TOKEN: u32 = 2;
+const SE_ASSIGN_PRIMARY: u32 = 3;
 const SE_TCB: u32 = 7;
+const SE_IMPERSONATE: u32 = 29;
+/// The level from which on a token is good for more than to look at it.
+const IMPERSONATION: u32 = 2;
 const DENY_ONLY: u32 = 0x10;
 /// The privileges that make a token an elevated one, by number.
 const ELEVATING: u64 = 0x11_2016_0684;
@@ -95,8 +105,41 @@ pub struct State {
 }
 
 impl Token {
-    /// Whether a privilege is there and enabled.
+    /// Whether who acts with it may make use of a privilege.
     pub fn has(&self, privilege: u32) -> bool {
+        (self.kind == 1 || self.level >= IMPERSONATION) && self.enabled(privilege)
+    }
+    /// The level for another token of the same, if `level` is asked for.
+    pub fn at_most(&self, level: u32) -> u32 {
+        if self.kind == 2 { level.min(self.level) } else { level }
+    }
+    /// Whether a process with the token `own` may start others with this one without a privilege:
+    /// it is its own with fewer rights, or both are the same one's.
+    fn is_kin(&self, own: &Token) -> bool {
+        self.parent == own.id || self.parent == own.parent && self.logon == own.logon
+    }
+    /// Whether threads of a process with the token `own` may act as this one.
+    fn suits(&self, own: &Token) -> bool {
+        const ANONYMOUS: u64 = 0x3E6;
+        let integrity = |t: &Token| t.state.lock().integrity;
+        let confined = |t: &Token| t.package.as_ref().map(|p| p.sid.clone());
+        self.level < IMPERSONATION
+            || self.logon == ANONYMOUS
+            || own.has(SE_IMPERSONATE)
+            || self.origin.load(Relaxed) == own.logon
+            || self.user == own.user
+                && integrity(self) <= integrity(own)
+                && (!own.is_restricted() || self.is_restricted())
+                && (own.package.is_none() || confined(own) == confined(self))
+    }
+    /// What a thread of a process with the token `own` gets that is to act as this one: if it
+    /// may not, a token that only tells who that is.
+    pub fn lent(self: Arc<Token>, own: &Token) -> Arc<Token> {
+        const IDENTIFICATION: u32 = 1;
+        if self.suits(own) { self } else { self.copy(2, IDENTIFICATION).into() }
+    }
+    /// Whether a privilege is there and enabled.
+    fn enabled(&self, privilege: u32) -> bool {
         self.state.lock().privileges.iter().any(|x| x.0 == privilege && x.1 & 2 != 0)
     }
     /// The attributes of the user.
@@ -167,6 +210,7 @@ impl Token {
             new.marks |= FILTERED | RESTRICTED;
         }
         new.state = Mutex::new(s);
+        new.parent = self.id;
         Ok(new)
     }
 
@@ -283,6 +327,8 @@ impl Token {
             package: None,
             restricted: vec![],
             marks: 0,
+            parent: 0,
+            origin: AtomicU64::new(0),
         }
     }
     /// Whoever did not say who he is: in no group, not even that of everyone.
@@ -312,6 +358,8 @@ impl Token {
             package: self.package.clone(),
             restricted: self.restricted.clone(),
             marks: self.marks,
+            parent: self.parent,
+            origin: AtomicU64::new(self.origin.load(Relaxed)),
         }
     }
     /// The same for a process with this protection, which may need one of its own.
@@ -326,6 +374,29 @@ impl Token {
 /// The token a thread acts with.
 pub fn effective() -> Arc<Token> {
     thread().token.lock().clone().unwrap_or_else(|| me().token.lock().clone())
+}
+
+/// Whether the caller may do what takes a privilege. The kernel's own code may.
+pub fn demand(privilege: u32) -> Result<()> {
+    if crate::km::is_caller() || effective().has(privilege) {
+        Ok(())
+    } else {
+        Err(PRIVILEGE_NOT_HELD)
+    }
+}
+/// To say who somebody is takes being part of the system.
+pub fn demand_system() -> Result<()> {
+    demand(SE_TCB)
+}
+/// Whether the caller may give `t` to a process that runs, or to one it makes. To make one it need
+/// not hold the privilege itself: the service manager does it as the user of the service, to
+/// open the program as he would.
+pub fn assignable(t: &Token, new: bool) -> Result<()> {
+    if t.kind != 1 {
+        return Err(BAD_TOKEN_TYPE);
+    }
+    let own = me().token.lock().clone();
+    if t.is_kin(&own) || new && own.has(SE_ASSIGN_PRIMARY) { Ok(()) } else { demand(SE_ASSIGN_PRIMARY) }
 }
 
 /// A token by handle or pseudo-handle.
@@ -448,7 +519,7 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
         // Virtualisation, UI access.
         23 | 24 | 26 | 42 | 46..=48 => b.d(0),
         40 => b.d(t.is_restricted().into()),
-        17 => b.q(0),
+        17 => b.q(t.origin.load(Relaxed)),
         // Elevation type: the only token of the user, the one with all rights, the limited one.
         18 => b.d(t.linked().map_or(1, |(_, full)| if full { 3 } else { 2 })),
         20 => b.d(t.is_elevated().into()),
@@ -513,6 +584,10 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
     // handle, access, attributes, type, authentication id, expiration, user, groups,
     // privileges, and for the longer call: user attributes, device attributes, device groups,
     // mandatory policy
+    demand(SE_CREATE_TOKEN)?;
+    if !(1..=2).contains(&cx.d(3)) {
+        return Err(BAD_TOKEN_TYPE);
+    }
     let user = unsafe { read_sid(vm::read(cx.a(6))) };
     let p = cx.a(8);
     let privileges = if p == 0 {
@@ -552,6 +627,8 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
         package: None,
         restricted: vec![],
         marks: 0,
+        parent: 0,
+        origin: AtomicU64::new(0),
     };
     cx.put(0, ob::create(Object::Token(t.into()), None, cx.d(1)).0);
     Ok(SUCCESS)
@@ -609,6 +686,11 @@ pub const TABLE: &[(&str, Handler)] = &[
             4..8 => u64::from(cx.at::<u32>(2)?),
             _ => cx.at(2)?,
         };
+        // The session, the audit policy, the origin, the linked token, access to the windows of
+        // others, the policy for integrity.
+        if matches!(cx.d(1), 12 | 14 | 17 | 19 | 26 | 27) {
+            demand_system()?;
+        }
         match cx.d(1) {
             4..=6 | 25 if v == 0 => return Err(INFO_LENGTH_MISMATCH),
             4 => t.state.lock().owner = read_sid(v),
@@ -620,11 +702,13 @@ pub const TABLE: &[(&str, Handler)] = &[
             12 => t.state.lock().session = v as u32,
             25 => {
                 let s = read_sid(v);
-                if let Some(l) = s.last_chunk::<4>() {
-                    t.state.lock().integrity = u32::from_le_bytes(*l);
+                let level = u32::from_le_bytes(*s.last_chunk::<4>().ok_or(INVALID_PARAMETER)?);
+                if level > t.state.lock().integrity {
+                    demand_system()?;
                 }
+                t.state.lock().integrity = level;
             }
-            19 if !effective().has(SE_TCB) => return Err(PRIVILEGE_NOT_HELD),
+            17 => t.origin.store(v, Relaxed),
             19 if v == 0 => return Err(INFO_LENGTH_MISMATCH),
             19 => t.link(&*get(v)?)?,
             c => note!("token class {c} is ignored"),
@@ -639,6 +723,8 @@ pub const TABLE: &[(&str, Handler)] = &[
         reply(cx.a(3), cx.d(4), cx.a(5), &Blob::default().w(1).w(0).d(0).q(0).0).map_err(|_| BUFFER_TOO_SMALL)
     }),
     ("NtAdjustPrivilegesToken", |cx| {
+        const ENABLED: u32 = 2;
+        const REMOVED: u32 = 4;
         let t = get(cx.a(0))?;
         let mut s = t.state.lock();
         let (all_off, new, prev, ret) = (cx.d(1) & 0xFF != 0, cx.a(2), cx.a(4), cx.a(5));
@@ -654,14 +740,17 @@ pub const TABLE: &[(&str, Handler)] = &[
         let mut old = vec![];
         let mut missing = false;
         for (p, a) in changes {
-            match s.privileges.iter_mut().find(|x| x.0 == p) {
-                Some(x) => {
-                    if (x.1 ^ a) & 2 != 0 {
+            match s.privileges.iter().position(|x| x.0 == p) {
+                // For good.
+                Some(i) if a & REMOVED != 0 => _ = s.privileges.remove(i),
+                Some(i) => {
+                    let x = &mut s.privileges[i];
+                    if (x.1 ^ a) & ENABLED != 0 {
                         old.push(*x);
                     }
-                    x.1 = x.1 & !2 | a & 2;
+                    x.1 = x.1 & !ENABLED | a & ENABLED;
                 }
-                None => missing = true,
+                None => missing = a & REMOVED == 0 || missing,
             }
         }
         if prev != 0 {
@@ -683,6 +772,10 @@ pub const TABLE: &[(&str, Handler)] = &[
             read_groups(cx.a(2))
         };
         let (mut old, mut missing) = (vec![], false);
+        let denies = |x: &(Sid, u32)| s.groups.iter().any(|g| g.0 == x.0 && g.1 & DENY_ONLY != 0);
+        if changes.iter().any(|x| x.1 & ENABLED != 0 && denies(x)) {
+            return Err(CANT_ENABLE_DENY_ONLY);
+        }
         for (sid, a) in changes {
             match s.groups.iter_mut().find(|g| g.0 == sid) {
                 Some(g) if (g.1 ^ a) & ENABLED != 0 && g.1 & MANDATORY == 0 => {
@@ -702,7 +795,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtPrivilegeCheck", |cx| {
         let t = get(cx.a(0))?;
         let (n, _all): (u32, u32) = cx.at(1)?;
-        let ok = (0..u64::from(n)).all(|i| t.has(unsafe { vm::read(cx.a(1) + 8 + 12 * i) }));
+        let ok = (0..u64::from(n)).all(|i| t.enabled(unsafe { vm::read(cx.a(1) + 8 + 12 * i) }));
         cx.put(2, u8::from(ok));
         Ok(SUCCESS)
     }),
@@ -712,6 +805,13 @@ pub const TABLE: &[(&str, Handler)] = &[
         // The impersonation level is in the security quality of service.
         let qos: u64 = if cx.a(2) == 0 { 0 } else { unsafe { vm::read(cx.a(2) + 40) } };
         let level = if qos == 0 { t.level } else { unsafe { vm::read(qos + 4) } };
+        // From one to impersonate with comes none that is good for more.
+        let least = if kind == 1 { IMPERSONATION } else { level };
+        match kind {
+            1 | 2 if level > 3 || t.at_most(least) < least => return Err(BAD_IMPERSONATION_LEVEL),
+            1 | 2 => {}
+            _ => return Err(INVALID_PARAMETER),
+        }
         let flags = Attributes::read(cx.a(2)).flags;
         let new = t.copy(kind, level);
         cx.put(5, ob::create_as(Object::Token(new.into()), None, cx.d(1), flags & 0x202)?.0);
@@ -723,7 +823,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let level: u32 = unsafe { vm::read(cx.a(2) + 4) };
         let token = client.token.lock().clone();
         let token = match token {
-            Some(t) => t.copy(2, t.level.min(level)),
+            Some(t) => t.copy(2, t.at_most(level)),
             None => {
                 let p = ob::tables().processes.get(&client.pid).cloned().ok_or(NO_SUCH_PROCESS)?;
                 let t = p.token.lock().clone();
@@ -804,6 +904,43 @@ mod tests {
         assert!(s.privileges.iter().all(|p| !among(ELEVATING, p.0)) && s.privileges.len() == 25);
     }
 
+    fn of_user(logon: u64, integrity: u32) -> Token {
+        let t = Token { user: sid(5, &[21, 1, 2, 3, 1001]), logon, ..Token::system() };
+        let state = t.state.lock().clone();
+        *t.state.lock() = State { integrity, privileges: vec![(23, 3)], ..state };
+        t
+    }
+    #[test]
+    fn a_process_starts_others_with_tokens_of_its_own() {
+        let (system, user) = (Token::system(), of_user(77, 0x2000));
+        assert!(!system.is_kin(&user) && !user.is_kin(&system) && !of_user(78, 0x2000).is_kin(&user));
+        assert!(user.copy(1, 0).is_kin(&user));
+        // Fewer rights may be given away, but not got back.
+        let less = user.filter(1, &[], &[], vec![]).unwrap();
+        assert!(less.is_kin(&user) && less.copy(1, 0).is_kin(&user) && less.copy(1, 0).is_kin(&less));
+        assert!(!user.is_kin(&less));
+    }
+    #[test]
+    fn who_may_not_act_as_somebody_only_learns_who_that_is() {
+        let level = |t: &Token, own: &Token| Arc::new(t.copy(2, 2)).lent(own).level;
+        let (system, user) = (Token::system(), of_user(77, 0x2000));
+        assert_eq!((level(&user, &system), level(&system, &user), level(&user, &user)), (2, 1, 2));
+        assert_eq!(level(&Token::anonymous(1), &user), 2);
+        // The same user with more rights, or with fewer.
+        let (more, less) = (of_user(78, 0x3000), user.filter(0, &[], &[], vec![sid(1, &[0])]).unwrap());
+        assert_eq!((level(&more, &user), level(&user, &more)), (1, 2));
+        assert_eq!((level(&user, &less), level(&less, &user), level(&less, &less)), (1, 2, 2));
+        // One whose logon the process has asked for.
+        system.origin.store(77, Relaxed);
+        assert_eq!(level(&system, &user), 2);
+    }
+    #[test]
+    fn a_token_to_look_at_has_no_privileges() {
+        let t = Token::system();
+        assert!(t.has(SE_TCB) && t.copy(2, 2).has(SE_TCB) && !t.copy(2, 1).has(SE_TCB));
+        assert_eq!((t.at_most(3), t.copy(2, 1).at_most(3), t.copy(2, 3).at_most(1)), (3, 1, 1));
+    }
+
     #[test]
     fn the_sid_of_a_logon_comes_as_a_group() {
         let (users, logon) = (sid(5, &[32, 545]), sid(5, &[5, 0, 77]));
@@ -824,6 +961,7 @@ mod tests {
         let one = t.filter(8, &[], &[20], vec![a.clone(), b.clone()]).unwrap();
         assert_eq!((one.restricted.len(), one.state.lock().privileges.len()), (2, 34));
         assert!(one.only_writes_restricted() && one.filter(8, &[], &[], vec![]).is_err());
+        assert!(one.is_kin(&t) && !t.is_kin(&one));
         let two = one.filter(1, &[t.user.clone()], &[], vec![b.clone()]).unwrap();
         assert_eq!(two.restricted, [(b, 7)]);
         assert!(!two.user_enabled());
