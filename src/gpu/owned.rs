@@ -6,6 +6,8 @@
 //! call that can make a descriptor, and the handler makes it in the library's place. A
 //! descriptor is born without the flag to be closed on exec, which all the kernel's own have,
 //! until it is in the range; so what a process leaves behind that dies in between is known.
+//! The rule for the whole kernel is therefore: no descriptor is made without that flag, in the same
+//! call, or it may be closed at any time. guest/vulkan/test/run.sh looks for such.
 //! Calls that make descriptors in ways of their own are refused, as are those newer than this.
 use crate::{
     arch::{self, HostCall},

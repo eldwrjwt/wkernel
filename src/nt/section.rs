@@ -89,6 +89,7 @@ pub fn information(p: &Pe) -> Blob {
 
 pub fn memfd(size: u64) -> Result<OwnedFd> {
     unsafe {
+        // As for every descriptor, the flag is not optional: see gpu::owned.
         let fd = libc::memfd_create(c"section".as_ptr(), libc::MFD_CLOEXEC);
         if fd < 0 || libc::ftruncate(fd, size as i64) != 0 {
             return Err(NO_MEMORY);
