@@ -191,9 +191,10 @@ fn shared_data() -> Result<()> {
         let pages = nt::sysinfo::memory_pages();
         vm::write(page + 0x2E8, pages.min(u32::MAX.into()) as u32);
         vm::write(page + 0x310, pages);
-        // Of the flags only the one of systems that can have several sessions, as all but the
-        // smallest editions; programs and drivers choose names of objects by it.
-        vm::write(page + 0x2F0, 0x100u32);
+        // The flag of systems that can have several sessions, as all but the smallest editions:
+        // programs and drivers choose names of objects by it. And what administrators are to be
+        // asked for.
+        vm::write(page + 0x2F0, 0x100 | nt::registry::approval());
         // The performance counter has the unit of the clocks. Time since a tick is counted as
         // (counter << shift) * increment >> 64, with both for the system and the interrupt time.
         vm::write(page + 0x300, 10_000_000u64);

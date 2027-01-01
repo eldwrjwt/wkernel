@@ -85,12 +85,12 @@ fn check(data: &[u8]) -> Result<u32> {
 }
 
 /// A control that is about reparse points: the status and how much is returned.
-pub fn control(cx: &Cx, f: &File) -> Option<Result<(Status, u64)>> {
+pub fn control(cx: &Cx, f: &File, access: u32) -> Option<Result<(Status, u64)>> {
     let code = cx.d(5);
-    matches!(code, SET | GET | DELETE).then(|| perform(cx, f, code))
+    matches!(code, SET | GET | DELETE).then(|| perform(cx, f, access, code))
 }
 
-fn perform(cx: &Cx, f: &File, code: u32) -> Result<(Status, u64)> {
+fn perform(cx: &Cx, f: &File, access: u32, code: u32) -> Result<(Status, u64)> {
     let failed = |e: io::Error| from_errno(e.raw_os_error().unwrap_or(0));
     let m = metadata(&f.host)?;
     let old = || if is_one(&m) { get(&f.host).map_err(failed) } else { Err(NOT_A_REPARSE_POINT) };
@@ -102,6 +102,11 @@ fn perform(cx: &Cx, f: &File, code: u32) -> Result<(Status, u64)> {
         let n = old.len().min(room);
         unsafe { vm::store(cx.a(8), &old[..n]) };
         return Ok((if n < old.len() { BUFFER_OVERFLOW } else { SUCCESS }, n as u64));
+    }
+    /// To write data or attributes, or a right that includes them.
+    const WRITE: u32 = 0x5200_0102;
+    if access & WRITE == 0 {
+        return Err(ACCESS_DENIED);
     }
     let n = cx.d(7) as usize;
     if cx.a(6) == 0 || n > MOST + HEADER + GUID {

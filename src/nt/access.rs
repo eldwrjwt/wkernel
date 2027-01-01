@@ -56,11 +56,18 @@ unsafe fn parts(sd: u64) -> (u64, u64) {
 unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
     let (owner, dacl) = unsafe { parts(sd) };
     let s = t.state.lock();
-    let has = |x: &[u8], deny: bool| {
-        // PRINCIPAL_SELF stands for the SID given with the check.
-        let x = if x == sid(5, &[10]) { me.unwrap_or(x) } else { x };
-        x == t.user || s.groups.iter().any(|g| g.0 == x && (g.1 & ENABLED != 0 || deny && g.1 & DENY_ONLY != 0))
+    // PRINCIPAL_SELF stands for the SID given with the check.
+    fn real<'a>(x: &'a [u8], me: Option<&'a [u8]>) -> &'a [u8] {
+        if x == sid(5, &[10]) { me.unwrap_or(x) } else { x }
+    }
+    let listed = |list: &[(token::Sid, u32)], x: &[u8], deny: bool| {
+        list.iter().any(|g| g.0 == x && (g.1 & ENABLED != 0 || deny && g.1 & DENY_ONLY != 0))
     };
+    let has = |x: &[u8], deny: bool| {
+        let x = real(x, me);
+        x == t.user && (deny || t.user_enabled()) || listed(&s.groups, x, deny)
+    };
+    let restricted = |x: &[u8], deny: bool| listed(&t.restricted, real(x, me), deny);
     let privileged = |p: u32| s.privileges.iter().any(|x| x.0 == p && x.1 & 2 != 0);
 
     let maximum = want & MAXIMUM_ALLOWED != 0;
@@ -94,6 +101,7 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
     if owns && !limited {
         granted |= OWNER_RIGHTS;
     }
+    let restricted_owns = owner != 0 && restricted(unsafe { sid_at(owner) }, false);
     // Whether an entry is for the app that the process is confined to.
     let app = |x: &[u8]| {
         t.package.as_ref().is_some_and(|p| {
@@ -103,6 +111,11 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
     };
     let mut apps = granted & SYSTEM_SECURITY;
     let mut denied = 0;
+    // The same for the SIDs that the token is restricted to. Privileges are not lessened by them.
+    let (mut second, mut second_denied) = (granted & !OWNER_RIGHTS, 0);
+    if restricted_owns && !limited {
+        second |= OWNER_RIGHTS;
+    }
     for (kind, flags, mask, p) in entries {
         // Entries that are only there to be inherited.
         if flags & 8 != 0 {
@@ -131,6 +144,20 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
                 granted |= mask & !denied;
             }
         }
+        if restricted(who, deny) || restricted_owns && who == sid(3, &[4]) {
+            let mask = specific(mask, map);
+            if deny {
+                second_denied |= mask & !second;
+            } else {
+                second |= mask & !second_denied;
+            }
+        }
+    }
+    if t.only_writes_restricted() {
+        // DELETE, WRITE_DAC and WRITE_OWNER, and what only writing takes.
+        granted &= second | !(0xD_0000 | map[1] & !(map[0] | map[2]));
+    } else if t.is_restricted() {
+        granted &= second;
     }
     if t.package.is_some() {
         granted &= apps;
@@ -226,5 +253,28 @@ mod tests {
         assert_eq!((may(&poor, 1), may(&poor, 2), may(&poor, 8)), (Ok(1), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
         let rich = Token { package: package(vec![(network, 4)]), ..Token::system() };
         assert_eq!((may(&rich, 3), may(&rich, 4), may(&rich, MAXIMUM_ALLOWED)), (Ok(3), Err(ACCESS_DENIED), Ok(3)));
+    }
+
+    #[test]
+    fn a_restricted_token_needs_a_right_twice() {
+        let (system, admins, service, all) = (sid(5, &[18]), sid(5, &[32, 544]), sid(5, &[80, 1]), sid(1, &[0]));
+        let map = [1, 2, 4, 7];
+        let sd = descriptor(&[(system.clone(), 7), (all.clone(), 1), (service.clone(), 2)]);
+        let may = |t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        let t = Token::system().filter(0, &[], &[], vec![all.clone()]).unwrap();
+        assert_eq!((may(&t, 1), may(&t, 2), may(&t, 4)), (Ok(1), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
+        // Restricted for writing alone it still executes.
+        let t = Token::system().filter(8, &[], &[], vec![all]).unwrap();
+        assert_eq!((may(&t, 5), may(&t, 2)), (Ok(5), Err(ACCESS_DENIED)));
+        let t = Token::system().filter(8, &[], &[], vec![service]).unwrap();
+        assert_eq!(may(&t, 7), Ok(7));
+        // Lists without anything in common leave nothing.
+        let t = Token::system().filter(0, &[], &[], vec![sid(5, &[33])]).unwrap().filter(0, &[], &[], vec![sid(1, &[0])]);
+        assert_eq!(may(&t.unwrap(), 1), Err(ACCESS_DENIED));
+        // What is given to a group that only denies is not had.
+        let sd = descriptor(&[(admins.clone(), 7)]);
+        let may = |t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        assert_eq!(may(&Token::system(), 1), Ok(1));
+        assert_eq!(may(&Token::system().filter(0, &[admins], &[], vec![]).unwrap(), 1), Err(ACCESS_DENIED));
     }
 }

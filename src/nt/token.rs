@@ -27,6 +27,51 @@ pub struct Token {
     pub trust: u8,
     /// The app whose container confines the process.
     pub package: Option<Package>,
+    /// SIDs of which one must have a right as well, besides the user or a group.
+    pub restricted: Vec<(Sid, u32)>,
+    /// What was done to it, see `filter`.
+    pub marks: u32,
+}
+/// The two tokens of an administrator who approves what needs rights, each of a logon of its
+/// own. They are never freed: nothing tells when the last token of a logon is gone.
+pub struct Linked {
+    full: Arc<Token>,
+    limited: Arc<Token>,
+}
+
+// Marks of tokens. With the first, only writing takes one of the restricted SIDs.
+const WRITE_RESTRICTED: u32 = 8;
+const RESTRICTED: u32 = 0x10;
+const INERT: u32 = 0x40;
+const FILTERED: u32 = 0x800;
+/// The user counts only where something is denied.
+const USER_DENIED: u32 = 0x1_0000;
+
+const SE_TCB: u32 = 7;
+const DENY_ONLY: u32 = 0x10;
+/// The privileges that make a token an elevated one, by number.
+const ELEVATING: u64 = 0x11_2016_0684;
+
+/// Whether a privilege is in a set of them. Whoever makes a token may give any number.
+fn among(set: u64, privilege: u32) -> bool {
+    set.checked_shr(privilege).is_some_and(|s| s & 1 != 0)
+}
+
+/// Whether a group is one of those that an administrator has only once he approved.
+fn is_elevated((sid, attributes): &(Sid, u32)) -> bool {
+    /// Domain and enterprise administrators and the like, and the aliases of administrators,
+    /// power users, operators of accounts, servers, printers and backups, and some more.
+    const RIDS: [u32; 19] = [
+        0x200, 0x204, 0x209, 0x1F2, 0x205, 0x206, 0x207, 0x208, 0x220, 0x223, 0x224, 0x225, 0x226, 0x227, 0x229, 0x22A,
+        0x22C, 0x239, 0x72,
+    ];
+    const INTEGRITY: u32 = 0x20;
+    let subs = sid.get(8..).unwrap_or_default().as_chunks::<4>().0;
+    let (Some(first), Some(last)) = (subs.first(), subs.last()) else { return false };
+    // The SIDs of services and virtual accounts end in hashes.
+    attributes & (DENY_ONLY | INTEGRITY) == 0
+        && !(80..=111).contains(&u32::from_le_bytes(*first))
+        && RIDS.contains(&u32::from_le_bytes(*last))
 }
 /// Who an app is, besides its user: a right of the user is the app's only if it goes to the
 /// package or one of its capabilities too.
@@ -53,6 +98,121 @@ impl Token {
     /// Whether a privilege is there and enabled.
     pub fn has(&self, privilege: u32) -> bool {
         self.state.lock().privileges.iter().any(|x| x.0 == privilege && x.1 & 2 != 0)
+    }
+    /// The attributes of the user.
+    fn user_attributes(&self) -> u32 {
+        if self.marks & USER_DENIED != 0 { DENY_ONLY } else { 0 }
+    }
+    /// Whether the user has what is given to him, or is only denied what is denied to him.
+    pub fn user_enabled(&self) -> bool {
+        self.marks & USER_DENIED == 0
+    }
+    pub fn is_restricted(&self) -> bool {
+        self.marks & (RESTRICTED | WRITE_RESTRICTED) != 0
+    }
+    pub fn only_writes_restricted(&self) -> bool {
+        self.marks & WRITE_RESTRICTED != 0
+    }
+
+    /// The same with fewer rights: `off` are SIDs that from now on only deny, `remove` are
+    /// privileges that go, and `to` are SIDs to restrict it to.
+    pub fn filter(&self, flags: u32, off: &[Sid], remove: &[u32], to: Vec<Sid>) -> Result<Token> {
+        const NO_PRIVILEGES: u32 = 1;
+        const SANDBOX_INERT: u32 = 2;
+        const LIMITED_USER: u32 = 4;
+        const ONLY_WRITES: u32 = 8;
+        const CHANGE_NOTIFY: u32 = 23;
+        /// What users have who are no administrators: to shut down, pass through directories,
+        /// undock, grow working sets, set the time zone.
+        const OF_USERS: u64 = 0x6_0288_0000;
+        if flags & !0xF != 0 || flags & ONLY_WRITES != 0 && self.is_restricted() {
+            return Err(INVALID_PARAMETER);
+        }
+        let mut new = self.copy(self.kind, self.level);
+        let mut s = self.state.lock().clone();
+        let mut elevated = false;
+        for g in &mut s.groups {
+            let admin = flags & LIMITED_USER != 0 && is_elevated(g);
+            elevated |= admin;
+            if admin || off.contains(&g.0) {
+                g.1 = g.1 & !0xF | DENY_ONLY;
+                new.marks |= FILTERED;
+                if s.owner == g.0 {
+                    s.owner = self.user.clone();
+                }
+            }
+        }
+        if off.contains(&self.user) {
+            new.marks |= FILTERED | USER_DENIED;
+        }
+        let before = s.privileges.len();
+        s.privileges.retain(|&(p, _)| match flags {
+            f if f & NO_PRIVILEGES != 0 => p == CHANGE_NOTIFY,
+            f if f & LIMITED_USER != 0 => among(if elevated { OF_USERS } else { !ELEVATING }, p),
+            _ => !remove.contains(&p),
+        });
+        if s.privileges.len() < before {
+            new.marks |= FILTERED;
+        }
+        if flags & SANDBOX_INERT != 0 {
+            new.marks |= INERT;
+        }
+        if flags & ONLY_WRITES != 0 {
+            new.marks |= WRITE_RESTRICTED | RESTRICTED;
+        }
+        if !to.is_empty() {
+            // One that is restricted already is so to what is in both lists.
+            let both = |x: &Sid| !self.is_restricted() || self.restricted.iter().any(|r| r.0 == *x);
+            new.restricted = to.into_iter().filter(both).map(|x| (x, 7)).collect();
+            new.marks |= FILTERED | RESTRICTED;
+        }
+        new.state = Mutex::new(s);
+        Ok(new)
+    }
+
+    fn is_elevated(&self) -> bool {
+        let s = self.state.lock();
+        s.privileges.iter().any(|p| among(ELEVATING, p.0)) || s.groups.iter().any(is_elevated)
+    }
+    /// The other token of the user, and whether that is the one with all rights.
+    fn linked(&self) -> Option<(Arc<Token>, bool)> {
+        kernel().logons.lock().iter().find_map(|l| {
+            if l.full.logon == self.logon {
+                Some((l.limited.clone(), false))
+            } else {
+                (l.limited.logon == self.logon).then(|| (l.full.clone(), true))
+            }
+        })
+    }
+    /// Makes this the token with all rights of the user of `limited`.
+    fn link(&self, limited: &Token) -> Result<()> {
+        let proper = self.kind == 1 && limited.kind == 1 && self.logon != limited.logon;
+        if !proper || self.linked().is_some() || limited.linked().is_some() {
+            return Err(INVALID_PARAMETER);
+        }
+        let new = Linked { full: self.copy(1, 0).into(), limited: limited.copy(1, 0).into() };
+        kernel().logons.lock().push(new);
+        Ok(())
+    }
+    /// Whether an access check gives the same for both.
+    fn equals(&self, other: &Token) -> bool {
+        const COUNTS: u32 = 4 | DENY_ONLY;
+        let parts = |t: &Token| {
+            let s = t.state.lock();
+            let mut groups: Vec<_> = s.groups.iter().map(|g| (g.0.clone(), g.1 & COUNTS)).collect();
+            let mut privileges: Vec<_> = s.privileges.iter().map(|p| p.0).collect();
+            let mut restricted = t.restricted.clone();
+            groups.sort();
+            privileges.sort();
+            restricted.sort();
+            let package = t.package.as_ref().map(|p| {
+                let mut c = p.capabilities.clone();
+                c.sort();
+                (p.sid.clone(), c)
+            });
+            (t.user.clone(), t.marks & !FILTERED, groups, privileges, restricted, package)
+        };
+        parts(self) == parts(other)
     }
 }
 
@@ -121,6 +281,8 @@ impl Token {
             source: *b"*SYSTEM*\0\0\0\0\0\0\0\0",
             trust: 0,
             package: None,
+            restricted: vec![],
+            marks: 0,
         }
     }
     pub fn copy(&self, kind: u32, level: u32) -> Token {
@@ -134,6 +296,8 @@ impl Token {
             source: self.source,
             trust: self.trust,
             package: self.package.clone(),
+            restricted: self.restricted.clone(),
+            marks: self.marks,
         }
     }
     /// The same for a process with this protection, which may need one of its own.
@@ -189,27 +353,45 @@ fn groups(b: Blob, buf: u64, list: &[(Sid, u32)]) -> Blob {
     b
 }
 
-/// TOKEN_GROUPS_AND_PRIVILEGES: the user and the groups, no SIDs to restrict to, the privileges;
-/// each with its count, its size in bytes and where it is.
-fn whole(buf: u64, sids: &[(Sid, u32)], privileges: &[(u32, u32)], logon: u64) -> Blob {
+/// TOKEN_GROUPS_AND_PRIVILEGES: the user and the groups, the SIDs it is restricted to, the
+/// privileges; each with its count, its size in bytes and where it is.
+fn whole(buf: u64, sids: &[(Sid, u32)], to: &[(Sid, u32)], privileges: &[(u32, u32)], logon: u64) -> Blob {
     const HEAD: u64 = 0x38;
     let list = groups(Blob::default(), buf + HEAD, sids).0;
+    let behind = buf + HEAD + list.len() as u64;
+    let to_list = groups(Blob::default(), behind, to).0;
     let rights = privileges.iter().fold(Blob::default(), |b, p| b.d(p.0).d(0).d(p.1)).0;
     let b = Blob::default().d(sids.len() as u32).d(list.len() as u32).q(buf + HEAD);
-    let b = b.d(0).d(0).q(0);
-    let b = b.d(privileges.len() as u32).d(rights.len() as u32).q(buf + HEAD + list.len() as u64);
-    Blob([b.q(logon).0, list, rights].concat())
+    let b = b.d(to.len() as u32).d(to_list.len() as u32).q(if to.is_empty() { 0 } else { behind });
+    let b = b.d(privileges.len() as u32).d(rights.len() as u32).q(behind + to_list.len() as u64);
+    Blob([b.q(logon).0, list, to_list, rights].concat())
 }
 
 fn query(cx: &mut Cx) -> Result<Status> {
     let t = get(cx.a(0))?;
     let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
+    if class == 19 {
+        return query_linked(&t, buf, len, ret);
+    }
     let b = information(&t, class, buf)?;
     put(ret, b.len() as u32);
     if (len as usize) < b.len() {
         return Err(BUFFER_TOO_SMALL);
     }
     reply(buf, len, 0, &b)
+}
+
+/// Opens the other token of the user. Only who is part of the system may act with it.
+fn query_linked(t: &Token, buf: u64, len: u32, ret: u64) -> Result<Status> {
+    const IDENTIFICATION: u32 = 1;
+    let (other, _) = t.linked().ok_or(NO_SUCH_LOGON_SESSION)?;
+    put(ret, 8u32);
+    if len < 8 {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    let new = if effective().has(SE_TCB) { other.copy(1, 0) } else { other.copy(2, IDENTIFICATION) };
+    put(buf, ob::create(Object::Token(new.into()), None, 0xF_01FF).0);
+    Ok(SUCCESS)
 }
 
 /// A class of information about a token, with pointers for it to be at `buf`.
@@ -223,7 +405,7 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
         b
     };
     let b = match class {
-        1 => groups(b, buf, &[(t.user.clone(), 0)]),
+        1 => groups(b, buf, &[(t.user.clone(), t.user_attributes())]),
         2 => groups(b.d(s.groups.len() as u32).d(0), buf, &s.groups),
         3 => s.privileges.iter().fold(b.d(s.privileges.len() as u32), |b, p| b.d(p.0).d(0).d(p.1)),
         4 => pointed(&s.owner),
@@ -242,19 +424,21 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
             let b = b.q(t.id).q(t.logon).q(i64::MAX as u64).d(t.kind).d(t.level).d(0).d(0);
             b.d(s.groups.len() as u32).d(s.privileges.len() as u32).q(t.id)
         }
-        11 => b.d(0),
+        11 => groups(b.d(t.restricted.len() as u32).d(0), buf, &t.restricted),
         12 => b.d(s.session),
         13 => {
-            let all = [&[(t.user.clone(), 0)], &s.groups[..]].concat();
-            whole(buf, &all, &s.privileges, t.logon)
+            let all = [&[(t.user.clone(), t.user_attributes())], &s.groups[..]].concat();
+            whole(buf, &all, &t.restricted, &s.privileges, t.logon)
         }
-        // Sandbox inert, virtualisation, UI access, restricted.
-        15 | 23 | 24 | 26 | 40 | 42 | 46..=48 => b.d(0),
+        15 => b.d((t.marks & INERT != 0).into()),
+        // Virtualisation, UI access.
+        23 | 24 | 26 | 42 | 46..=48 => b.d(0),
+        40 => b.d(t.is_restricted().into()),
         17 => b.q(0),
-        // Elevation type: default; elevated: yes.
-        18 | 20 => b.d(1),
-        19 => return Err(NO_SUCH_LOGON_SESSION),
-        21 => b.d(u32::from(false)),
+        // Elevation type: the only token of the user, the one with all rights, the limited one.
+        18 => b.d(t.linked().map_or(1, |(_, full)| if full { 3 } else { 2 })),
+        20 => b.d(t.is_elevated().into()),
+        21 => b.d((t.marks & FILTERED != 0).into()),
         25 => groups(b, buf, &[(level, 0x60)]),
         27 => b.d(1),
         28 => return Err(NOT_FOUND),
@@ -344,6 +528,8 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
         source: cx.at(last + 3)?,
         trust: 0,
         package: None,
+        restricted: vec![],
+        marks: 0,
     };
     cx.put(0, ob::create(Object::Token(t.into()), None, cx.d(1)).0);
     Ok(SUCCESS)
@@ -416,6 +602,9 @@ pub const TABLE: &[(&str, Handler)] = &[
                     t.state.lock().integrity = u32::from_le_bytes(*l);
                 }
             }
+            19 if !effective().has(SE_TCB) => return Err(PRIVILEGE_NOT_HELD),
+            19 if v == 0 => return Err(INFO_LENGTH_MISMATCH),
+            19 => t.link(&*get(v)?)?,
             c => note!("token class {c} is ignored"),
         }
         Ok(SUCCESS)
@@ -523,15 +712,22 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtFilterToken", |cx| {
+        // token, flags, SIDs to disable, privileges to remove, SIDs to restrict to, new token
         let t = get(cx.a(0))?;
-        let new = t.copy(t.kind, t.level);
+        let sids = |p| read_groups(p).into_iter().map(|g| g.0).collect::<Vec<_>>();
+        let remove = match cx.a(3) {
+            0 => vec![],
+            p => unsafe { (0..u64::from(vm::read::<u32>(p))).map(|i| vm::read(p + 4 + 12 * i)).collect() },
+        };
+        let new = t.filter(cx.d(1), &sids(cx.a(2)), &remove, sids(cx.a(4)))?;
+        note!("filtered with {:#x}", cx.d(1));
         cx.put(5, ob::create(Object::Token(new.into()), None, 0xF_01FF).0);
         Ok(SUCCESS)
     }),
     ("NtCreateToken", |cx| create(cx, 9)),
     ("NtCreateTokenEx", |cx| create(cx, 13)),
     ("NtCompareTokens", |cx| {
-        let same = get(cx.a(0))?.user == get(cx.a(1))?.user;
+        let same = get(cx.a(0))?.equals(&*get(cx.a(1))?);
         cx.put(2, u8::from(same));
         Ok(SUCCESS)
     }),
@@ -549,12 +745,44 @@ mod tests {
     #[test]
     fn groups_and_privileges_lie_behind_their_counts() {
         let sids = [(sid(5, &[18]), 0), (sid(1, &[0]), 7)];
-        let b = whole(0x1000, &sids, &[(20, 2)], 0x3E7).0;
+        let b = whole(0x1000, &sids, &[], &[(20, 2)], 0x3E7).0;
         let d = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         // Two entries of 16 bytes and two SIDs of 12.
         assert_eq!((d(0), d(4), d(8)), (2, 56, 0x1038));
         assert_eq!((d(0x10), d(0x20), d(0x24), d(0x28), d(0x30)), (0, 1, 12, 0x1070, 0x3E7));
         assert_eq!((d(0x38), d(0x48), d(0x50)), (0x1058, 0x1064, 7));
         assert_eq!((&b[0x58..0x64], &b[0x70..]), (&sids[0].0[..], &[20, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0][..]));
+    }
+    #[test]
+    fn a_limited_user_keeps_administrators_only_to_deny() {
+        let (user, admins, users) = (sid(5, &[21, 1, 2, 3, 1001]), sid(5, &[32, 544]), sid(5, &[32, 545]));
+        let t = Token { user: user.clone(), ..Token::system() };
+        t.state.lock().groups = vec![(admins.clone(), 0xF), (users.clone(), 7)];
+        assert!(t.is_elevated());
+        let new = t.filter(4, &[], &[], vec![]).unwrap();
+        let s = new.state.lock().clone();
+        assert_eq!(s.groups, [(admins, 0x10), (users.clone(), 7)]);
+        assert_eq!(s.privileges.iter().map(|p| p.0).collect::<Vec<_>>(), [19, 23, 25, 33, 34]);
+        assert_eq!((s.owner, new.marks & FILTERED), (user, FILTERED));
+        // Who asks for the token sets its level.
+        assert_eq!(s.integrity, t.state.lock().integrity);
+        assert!(!new.is_elevated() && !t.equals(&new) && new.equals(&new.copy(2, 1)));
+        // Without such a group only the strongest privileges go.
+        t.state.lock().groups = vec![(users, 7)];
+        let s = t.filter(4, &[], &[], vec![]).unwrap().state.lock().clone();
+        assert!(s.privileges.iter().all(|p| !among(ELEVATING, p.0)) && s.privileges.len() == 25);
+    }
+
+    #[test]
+    fn restrictions_only_grow() {
+        let (a, b) = (sid(1, &[0]), sid(5, &[33]));
+        let t = Token::system();
+        let one = t.filter(8, &[], &[20], vec![a.clone(), b.clone()]).unwrap();
+        assert_eq!((one.restricted.len(), one.state.lock().privileges.len()), (2, 34));
+        assert!(one.only_writes_restricted() && one.filter(8, &[], &[], vec![]).is_err());
+        let two = one.filter(1, &[t.user.clone()], &[], vec![b.clone()]).unwrap();
+        assert_eq!(two.restricted, [(b, 7)]);
+        assert!(!two.user_enabled());
+        assert_eq!(two.state.lock().privileges, [(23, 3)]);
     }
 }

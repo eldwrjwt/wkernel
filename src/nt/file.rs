@@ -90,7 +90,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             return pipe::control(cx, c, &e);
         }
         if let Object::File(f) = c.object.clone()
-            && let Some(result) = reparse::control(cx, &f)
+            && let Some(result) = reparse::control(cx, &f, c.access)
         {
             return c.end(cx, result);
         }

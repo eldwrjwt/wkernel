@@ -43,6 +43,7 @@ pub struct Kernel {
     /// The app packages that tokens were made for, each with objects it holds. The number of a
     /// package is its place, from one.
     pub packages: Mutex<Vec<(crate::nt::token::Sid, Vec<ObjId>)>>,
+    pub logons: Mutex<Vec<crate::nt::token::Linked>>,
     pub names: Mutex<HashMap<PathBuf, crate::fs::Index>>,
     pub images: Mutex<crate::nt::section::Images>,
     /// Images are placed from here down, at one address for all processes.
@@ -724,6 +725,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         variables: Mutex::default(),
         wnf: Mutex::default(),
         packages: Mutex::default(),
+        logons: Mutex::default(),
         names: Mutex::default(),
         images: Mutex::default(),
         next_image: AtomicU64::new(0x3E_0000_0000),

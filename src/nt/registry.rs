@@ -235,6 +235,25 @@ pub fn mount_drivers() {
     }
 }
 
+/// The flags in the shared page for what administrators approve: that they have a second token
+/// with fewer rights, that writes of old programs are redirected, that installers are found.
+/// Each is on unless the policy says no.
+pub fn approval() -> u32 {
+    const INSTALLED: &str = r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\LsaInformation";
+    const POLICY: &str = r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+    let mut r = registry();
+    let mut number = |key: &str, name: &str| {
+        let k = r.open_key(None, &utf16(key), false).ok()?;
+        let v = r.value(k, &utf16(name)).ok().filter(|v| v.ty == 4)?;
+        Some(u32::from_le_bytes(v.data[..].try_into().ok()?))
+    };
+    if number(INSTALLED, "UACInstalled").unwrap_or(0) == 0 {
+        return 0;
+    }
+    let all = [("EnableLUA", 2), ("EnableVirtualization", 4), ("EnableInstallerDetection", 8)];
+    all.iter().filter(|(name, _)| number(POLICY, name) != Some(0)).map(|(_, flag)| flag).sum()
+}
+
 const HIVE_LIST: &str = r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\hivelist";
 
 /// Notes for the guest which file the hive mounted at `key` is in, or that it is gone.
