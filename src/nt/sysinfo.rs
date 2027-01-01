@@ -1,4 +1,4 @@
-use super::{Blob, Handler, firmware, registry, reply, usage, zone};
+use super::{Blob, Handler, firmware, put, registry, reply, usage, zone};
 use crate::{
     arch,
     status::*,
@@ -142,8 +142,7 @@ pub fn partition() -> (u64, u64) {
 
 /// Bytes that programs could get without others having to give them up.
 fn available() -> u64 {
-    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    host_memory(&text, "MemAvailable").unwrap_or(1 << 30)
+    host_memory(&meminfo(), "MemAvailable").unwrap_or(1 << 30)
 }
 
 /// A line of /proc/meminfo in bytes.
@@ -152,14 +151,32 @@ fn host_memory(text: &str, name: &str) -> Option<u64> {
     Some(line.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
 }
 
-/// SYSTEM_MEMORY_LIST_INFORMATION: pages that are zeroed, free, modified, modified but not to be
-/// written, and bad; those on standby by priority and those taken from there; modified ones of
-/// the page file. What the host could take back of its cache is on standby, with the usual priority.
-fn memory_lists(text: &str) -> Blob {
+/// Pages that are free, modified, and on standby: those are what the host could take back of its
+/// cache.
+fn lists(text: &str) -> [u64; 3] {
     let pages = |name| host_memory(text, name).unwrap_or(0) / PAGE;
     let free = pages("MemFree");
-    let b = Blob::default().q(0).q(free).q(pages("Dirty")).q(0).q(0);
-    b.zero(5 * 8).q(pages("MemAvailable").saturating_sub(free)).zero(2 * 8 + 8 * 8 + 8)
+    [free, pages("Dirty"), pages("MemAvailable").saturating_sub(free)]
+}
+
+/// SYSTEM_MEMORY_LIST_INFORMATION: pages that are zeroed, free, modified, modified but not to be
+/// written, and bad; those on standby by priority and those taken from there; modified ones of
+/// the page file. What is on standby has the usual priority.
+fn memory_lists(text: &str) -> Blob {
+    let [free, modified, standby] = lists(text);
+    Blob::default().q(0).q(free).q(modified).q(0).q(0).zero(5 * 8).q(standby).zero(2 * 8 + 8 * 8 + 8)
+}
+
+/// PF_MEMORY_LIST_INFO: a version, its size, and for each node of memory, of which there is one,
+/// its number, what is on standby with low, medium and high priority, what is free, and modified.
+fn node_lists(text: &str) -> Blob {
+    let [free, modified, standby] = lists(text);
+    Blob::default().d(1).d(0x40).d(1).d(0).q(0).q(0).q(standby).q(0).q(free).q(modified)
+}
+
+/// The host's words about its memory.
+fn meminfo() -> String {
+    std::fs::read_to_string("/proc/meminfo").unwrap_or_default()
 }
 
 /// A new GUID of random bits, marked as such.
@@ -193,9 +210,10 @@ fn entropy() -> Blob {
 
 /// SystemSuperfetchInformation: a version, a signature, what is asked, then where and how long
 /// the data of that is.
-fn superfetch(buf: u64, len: u32) -> Result<Status> {
+fn superfetch(buf: u64, len: u32, ret: u64) -> Result<Status> {
     const SIGNATURE: [u32; 2] = [45, u32::from_le_bytes(*b"Chuk")];
     const GPU_TIME: u32 = 28;
+    const MEMORY_LISTS: u32 = 16;
     if len < 0x20 {
         return Err(INFO_LENGTH_MISMATCH);
     }
@@ -203,6 +221,15 @@ fn superfetch(buf: u64, len: u32) -> Result<Status> {
     let (data, n) = unsafe { (vm::read::<u64>(buf + 16), vm::read::<u32>(buf + 24)) };
     if head != SIGNATURE {
         return Err(INVALID_PARAMETER);
+    }
+    if kind == MEMORY_LISTS {
+        let b = node_lists(&meminfo()).0;
+        put(ret, b.len() as u32);
+        if (n as usize) < b.len() {
+            return Err(BUFFER_TOO_SMALL);
+        }
+        unsafe { vm::store(data, &b) };
+        return Ok(SUCCESS);
     }
     if kind != GPU_TIME {
         gap!("superfetch information {kind} length {n:#x}");
@@ -353,7 +380,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             let (all, free) = (memory_pages(), available() / PAGE);
             b.q(free).q(all - free).q(all * 2).q(all - free)
         }
-        0x50 => memory_lists(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default()),
+        0x50 => memory_lists(&meminfo()),
         // SystemPerformanceInformation: idle time, transfers, then memory in pages.
         2 => {
             let (all, free) = (memory_pages() as u32, (available() / PAGE) as u32);
@@ -362,7 +389,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             let rest = (len as usize).clamp(0x138, 0x158) - b.0.len();
             b.zero(rest)
         }
-        0x4F => return superfetch(buf, len),
+        0x4F => return superfetch(buf, len, ret),
         c => {
             gap!("NtQuerySystemInformation class {c:#x} length {len:#x}");
             return Err(INVALID_INFO_CLASS);
@@ -381,6 +408,8 @@ mod tests {
         assert_eq!(b.len(), 0xB0);
         let set: Vec<_> = b.chunks(8).enumerate().filter(|(_, c)| c[0] != 0).map(|(i, c)| (i, c[0])).collect();
         assert_eq!(set, [(1, 10), (2, 2), (10, 15)]);
+        let b = super::node_lists("MemFree:  40 kB\nMemAvailable: 100 kB\nDirty: 8 kB\n").0;
+        assert_eq!((b.len(), b[4], [b[0x20], b[0x30], b[0x38]]), (0x40, 0x40, [15, 10, 2]));
     }
 
     #[test]

@@ -62,7 +62,8 @@ pub fn staff(c: &Completion) {
             gap!("cannot make a pool worker: {e:#x}");
             let mut s = g.state.lock();
             s.total -= 1;
-            s.starting -= 1;
+            // A worker that came back since then has been taken for this one.
+            s.starting = s.starting.saturating_sub(1);
         }
     });
 }

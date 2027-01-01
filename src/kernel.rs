@@ -94,8 +94,14 @@ pub fn new_id() -> u32 {
     kernel().next_id.fetch_add(4, Relaxed)
 }
 
-/// 100 ns units since the host booted.
+/// What the clock of the host was when this kernel started; the same in every process.
+static BEGAN: AtomicU64 = AtomicU64::new(0);
+
+/// 100 ns units since the start.
 pub fn uptime() -> u64 {
+    host_time() - BEGAN.load(Relaxed)
+}
+fn host_time() -> u64 {
     let mut t: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
     t.tv_sec as u64 * 10_000_000 + t.tv_nsec as u64 / 100
@@ -834,6 +840,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         screen: AtomicI32::new(-1),
         gpu: Default::default(),
     };
+    BEGAN.store(host_time(), Relaxed);
     KERNEL.store(Box::into_raw(Box::new(k)), Release);
     crate::stack::prepare();
     crate::boot::prepare()?;

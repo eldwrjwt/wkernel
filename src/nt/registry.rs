@@ -319,8 +319,10 @@ fn hardware(r: &mut Registry) {
     // registry from that one to this.
     const VERSION: &str = r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     if let Ok(k) = r.open_key(None, &utf16(VERSION), false) {
-        let (kind, data) = text(r"C:\Windows");
-        let _ = r.set_value(k, &utf16("SystemRoot"), kind, &data);
+        for (name, value) in [("SystemRoot", r"C:\Windows"), ("CurrentType", "Multiprocessor Free")] {
+            let (kind, data) = text(value);
+            let _ = r.set_value(k, &utf16(name), kind, &data);
+        }
     }
 }
 

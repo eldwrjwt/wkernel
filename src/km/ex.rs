@@ -19,6 +19,13 @@ pub type Pool = crate::lock::Mutex<HashMap<u64, u64>>;
 
 const HEADER: u64 = 16;
 
+/// A small block with its header. What follows that never begins a page, or it would pass for a
+/// large block: the heap aligns to 32 by itself from 64 bytes on.
+fn small(size: u64) -> Layout {
+    let align = if size + HEADER <= 48 { 32 } else { 16 };
+    unsafe { Layout::from_size_align_unchecked((size + HEADER) as usize, align) }
+}
+
 pub fn allocate(size: u64, zero: bool) -> u64 {
     unsafe {
         let get = |l| if zero { alloc_zeroed(l) } else { alloc(l) } as u64;
@@ -30,7 +37,7 @@ pub fn allocate(size: u64, zero: bool) -> u64 {
             }
             return p;
         }
-        let p = get(Layout::from_size_align_unchecked((size + HEADER) as usize, 16));
+        let p = get(small(size));
         if p == 0 {
             return 0;
         }
@@ -59,7 +66,7 @@ pub fn free(p: u64) {
         } else {
             let size: u64 = vm::read(p - HEADER);
             super::ke::forget(p, size);
-            dealloc((p - HEADER) as *mut u8, Layout::from_size_align_unchecked((size + HEADER) as usize, 16));
+            dealloc((p - HEADER) as *mut u8, small(size));
         }
     }
 }
@@ -703,6 +710,16 @@ fn empty(p: u64, ex: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_blocks_do_not_begin_a_page() {
+        for size in 0..vm::PAGE {
+            let l = small(size);
+            let all: Vec<u64> = (0..300).map(|_| unsafe { alloc(l) } as u64).collect();
+            assert!(all.iter().all(|p| (p + HEADER) % vm::PAGE != 0), "{size}");
+            all.iter().for_each(|p| unsafe { dealloc(*p as *mut u8, l) });
+        }
+    }
 
     #[test]
     fn rundown_protection_counts_users() {
