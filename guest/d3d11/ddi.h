@@ -461,6 +461,8 @@ using CheckCounterInfo = void(Device *, CounterInfo *);
 // theirs after the second until we are. The resource may be null.
 using Synchronize = Result(Device *, Resource *, void *token, void *unused);
 using RelocateFuncs = void(Device *, struct DeviceTable *);
+// What a resource or view has in those rectangles, or all of it, is not needed any more.
+using Discard = void(Device *, uint32_t kind, void *object, const void *rects, uint32_t count);
 using Missing = size_t(Device *); // not written yet
 
 // D3DWDDM2_2DDI_DEVICEFUNCS
@@ -591,8 +593,9 @@ struct DeviceTable {
   SetUnorderedAccessViews *cs_set_unordered_access_views;
   Missing *dispatch,
       *dispatch_indirect, *set_resource_min_lod, *copy_structure_count, *recycle_command_list,
-      *recycle_create_command_list, *recycle_create_deferred_context, *recycle_destroy_command_list,
-      *discard, *assign_debug_binary;
+      *recycle_create_command_list, *recycle_create_deferred_context, *recycle_destroy_command_list;
+  Discard *discard;
+  Missing *assign_debug_binary;
   Map *dynamic_constant_buffer_map_no_overwrite;
   Missing *check_direct_flip_support, *clear_view, *update_tile_mappings, *copy_tile_mappings,
       *copy_tiles, *update_tiles, *tiled_resource_barrier, *get_mip_packing, *resize_tile_pool,
@@ -607,5 +610,6 @@ static_assert(sizeof(DeviceTable) == ENTRIES * sizeof(void *));
 static_assert(offsetof(DeviceTable, draw) == 7 * 8 && offsetof(DeviceTable, create_resource) == 58 * 8);
 static_assert(offsetof(DeviceTable, acquire_resource) == 168 * 8);
 static_assert(offsetof(DeviceTable, destroy_device) == 99 * 8 && offsetof(DeviceTable, dispatch) == 142 * 8);
+static_assert(offsetof(DeviceTable, discard) == 150 * 8);
 
 } // namespace ddi

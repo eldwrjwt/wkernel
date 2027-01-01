@@ -559,7 +559,8 @@ template <unsigned N> Result missing_dxgi(Device *const *) {
   if (!std::exchange(said, true)) log("entry %u of DXGI's table is not written yet", N);
   return NOT_IMPLEMENTED;
 }
-// What is offered may be thrown away, but need not be.
+// What is offered or discarded may be thrown away, but need not be.
+void discard(Device *, uint32_t, void *, const void *, uint32_t) {}
 Result offer_resources(OfferResources *) { return OK; }
 Result reclaim_resources(ReclaimResources *r) {
   if (r->discarded) memset(r->discarded, 0, r->count * sizeof *r->discarded);
@@ -652,6 +653,7 @@ void fill(DeviceTable *t) {
   t->cs_set_unordered_access_views = set_compute_views;
   t->set_predication = set_predication;
   t->flush = flush;
+  t->discard = discard;
   t->relocate_device_funcs = relocate;
   t->check_format_support = check_format_support;
   t->check_multisample_quality_levels = check_multisample;
