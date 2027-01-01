@@ -180,7 +180,7 @@ fn shared_data() -> Result<()> {
         vm::write(page + 0x26A, arch::PROCESSOR_ARCHITECTURE);
         vm::write(page + 0x26C, [10u32, 0]);
         for f in arch::processor_features() {
-            vm::write(page + 0x274 + *f as u64, 1u8);
+            vm::write(page + 0x274 + f as u64, 1u8);
         }
         // The session at the console is that of the user.
         vm::write(page + ACTIVE_CONSOLE, 1u32);

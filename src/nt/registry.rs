@@ -268,9 +268,9 @@ fn hardware(r: &mut Registry) {
     set(&format!(r"{SYSTEM}\CentralProcessor"), &[]);
     for i in 0..super::sysinfo::processors() {
         let values = [
-            ("Identifier", text(crate::arch::PROCESSOR_IDENTIFIER)),
+            ("Identifier", text(&crate::arch::processor_identifier())),
             ("ProcessorNameString", text("wkernel virtual processor")),
-            ("VendorIdentifier", text(crate::arch::PROCESSOR_VENDOR)),
+            ("VendorIdentifier", text(&crate::arch::processor_vendor())),
             ("~MHz", number(2000)),
             ("FeatureSet", number(0)),
         ];

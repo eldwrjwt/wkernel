@@ -4,6 +4,7 @@ use crate::{
     status::*,
     vm::{self, GRAIN, GUEST_END, PAGE},
 };
+use std::sync::OnceLock;
 
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtQuerySystemInformation", |cx| query(cx.d(0), cx.a(1), cx.d(2), cx.a(3))),
@@ -146,7 +147,12 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             .b(n as u8)
             .zero(7),
         // SystemProcessorInformation, SystemEmulationProcessorInformation
-        1 | 0x3F => b.w(arch::PROCESSOR_ARCHITECTURE).w(6).w(0).w(n as u16).d(0),
+        1 | 0x3F => {
+            // Kept, since in a virtual machine asking the processor is slow.
+            static LEVEL: OnceLock<(u16, u16)> = OnceLock::new();
+            let (level, revision) = *LEVEL.get_or_init(arch::processor_level);
+            b.w(arch::PROCESSOR_ARCHITECTURE).w(level).w(revision).w(n as u16).d(0)
+        }
         // SystemTimeOfDayInformation
         3 => {
             let now = crate::fs::nt_time(std::time::SystemTime::now());

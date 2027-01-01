@@ -1,6 +1,7 @@
 use super::Start;
 use crate::vm;
 use libc::{ucontext_t, *};
+use std::arch::x86_64::{__cpuid, __cpuid_count};
 
 mod access;
 mod entry;
@@ -17,8 +18,6 @@ pub const PROCESSOR_ARCHITECTURE: u16 = 9;
 /// How far apart data of different processors should lie.
 pub const SHARED_ALIGNMENT: u32 = 64;
 pub const PROCESSOR_ARCHITECTURE_NAME: &str = "AMD64";
-pub const PROCESSOR_IDENTIFIER: &str = "Intel64 Family 6 Model 85 Stepping 4";
-pub const PROCESSOR_VENDOR: &str = "GenuineIntel";
 
 pub const CONTEXT_SIZE: usize = 0x4D0;
 const CONTEXT_FULL: u32 = 0x0010_000B;
@@ -329,10 +328,51 @@ pub fn decode_stub(code: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(n.get(..4)?.try_into().ok()?))
 }
 
+/// Who made the processor.
+pub fn processor_vendor() -> String {
+    let v = __cpuid(0);
+    String::from_utf8_lossy(&[v.ebx, v.edx, v.ecx].map(u32::to_le_bytes).concat()).into()
+}
+
+/// The processor's family, and its model and stepping as Windows has them in one.
+pub fn processor_level() -> (u16, u16) {
+    signature(__cpuid(1).eax)
+}
+
+pub fn processor_identifier() -> String {
+    let (level, revision) = processor_level();
+    let name = if processor_vendor() == "GenuineIntel" { "Intel64" } else { "AMD64" };
+    format!("{name} Family {level} Model {} Stepping {}", revision >> 8, revision & 0xFF)
+}
+
+/// Family and revision from leaf 1. The extended parts only count for some families.
+fn signature(s: u32) -> (u16, u16) {
+    let (family, model) = (s >> 8 & 15, s >> 4 & 15);
+    let level = if family == 15 { family + (s >> 20 & 0xFF) } else { family };
+    let model = if matches!(family, 6 | 15) { model | (s >> 16 & 15) << 4 } else { model };
+    (level as u16, (model << 8 | s & 15) as u16)
+}
+
 /// KUSER_SHARED_DATA.ProcessorFeatures entries that are set.
-pub fn processor_features() -> &'static [usize] {
-    // MMX, CMPXCHG8B, SSE, RDTSC, SSE2, NX, SSE3, CMPXCHG16B, FASTFAIL, RDTSCP, SSSE3, SSE4.1, SSE4.2
-    &[2, 3, 6, 8, 10, 12, 13, 14, 23, 32, 36, 37, 38]
+pub fn processor_features() -> Vec<usize> {
+    let (one, ext) = (__cpuid(1), __cpuid(0x8000_0001));
+    let seven = if __cpuid(0).eax >= 7 { __cpuid_count(7, 0).ebx } else { 0 };
+    features(one.ecx, one.edx, seven, ext.edx)
+}
+
+/// Not among them: AVX, since contexts have no extended state here; FSGSBASE, since the
+/// kernel's own thread data is at FS; RDPID, since the host's numbers have the node in them.
+fn features(c1: u32, d1: u32, b7: u32, dx: u32) -> Vec<usize> {
+    let bits = [
+        // CMPXCHG8B, MMX, SSE, RDTSC, PAE, SSE2, NX, SSE3, CMPXCHG16B
+        (2, d1 >> 8), (3, d1 >> 23), (6, d1 >> 25), (8, d1 >> 4), (9, d1 >> 6), (10, d1 >> 26), (12, dx >> 20), (13, c1),
+        (14, c1 >> 13),
+        // RDRAND, RDTSCP, SSSE3, SSE4.1, SSE4.2, ERMS
+        (28, c1 >> 30), (32, dx >> 27), (36, c1 >> 9), (37, c1 >> 19), (38, c1 >> 20), (42, b7 >> 9),
+        // FASTFAIL is the kernel's.
+        (23, 1),
+    ];
+    bits.into_iter().filter(|b| b.1 & 1 != 0).map(|b| b.0).collect()
 }
 
 /// Whether the instruction before `pc` is a call.
@@ -341,4 +381,24 @@ pub fn follows_call(pc: u64) -> bool {
     // call rel32; call r/m64 with a register, a displacement of 8 or 32 bits, or an address.
     let rm = |i: usize| b[i] == 0xFF && b[i + 1] >> 3 & 7 == 2;
     b[2] == 0xE8 || rm(5) || rm(4) || rm(3) || rm(1) || rm(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{features, signature};
+
+    #[test]
+    fn families_and_models() {
+        // Family 6 and 25 with a model of two digits, 15 without, 5 where the rest does not count.
+        assert_eq!(signature(0x0005_0654), (6, 0x5504));
+        assert_eq!(signature(0x00A1_0F11), (25, 0x1101));
+        assert_eq!(signature(0x0000_0F29), (15, 0x0209));
+        assert_eq!(signature(0x00F1_0543), (5, 0x0403));
+    }
+
+    #[test]
+    fn features_by_their_bits() {
+        assert_eq!(features(0, 0, 0, 0), [23]);
+        assert_eq!(features(1 << 30 | 1 << 20, 1 << 4, 1 << 9, 1 << 20), [8, 12, 28, 38, 42, 23]);
+    }
 }

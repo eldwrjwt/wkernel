@@ -19,8 +19,20 @@ pub const PROCESSOR_ARCHITECTURE: u16 = 12;
 /// How far apart data of different processors should lie.
 pub const SHARED_ALIGNMENT: u32 = 128;
 pub const PROCESSOR_ARCHITECTURE_NAME: &str = "ARM64";
-pub const PROCESSOR_IDENTIFIER: &str = "ARMv8 (64-bit) Family 8 Model D40 Revision 0";
-pub const PROCESSOR_VENDOR: &str = "ARM Limited";
+/// Who made the processor.
+pub fn processor_vendor() -> String {
+    "ARM Limited".into()
+}
+
+/// The processor's part number and revision.
+pub fn processor_level() -> (u16, u16) {
+    (0xD40, 0)
+}
+
+pub fn processor_identifier() -> String {
+    let (level, revision) = processor_level();
+    format!("ARMv8 (64-bit) Family 8 Model {level:X} Revision {revision:X}")
+}
 
 pub const CONTEXT_SIZE: usize = 0x390;
 const CONTEXT_FULL: u32 = 0x0040_0007;
@@ -323,9 +335,9 @@ pub const EXCEPTION_RECORD_OFFSET: u64 = 0x3B0;
 pub const EXCEPTION_FRAME_SIZE: u64 = 0x450;
 
 /// KUSER_SHARED_DATA.ProcessorFeatures entries that are set.
-pub fn processor_features() -> &'static [usize] {
+pub fn processor_features() -> Vec<usize> {
     // NX, FASTFAIL, ARM VFP32, NEON, DIVIDE, 64-bit LDREX/STREX, V8, crypto, CRC32
-    &[12, 18, 19, 23, 24, 25, 29, 30, 31]
+    vec![12, 18, 19, 23, 24, 25, 29, 30, 31]
 }
 
 /// Whether the instruction before `pc` is a call.
