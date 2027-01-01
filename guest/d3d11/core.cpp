@@ -16,6 +16,7 @@ struct ddi::Resource { ID3D11Resource *p; };
 struct ddi::RenderTargetView { ID3D11RenderTargetView *p; };
 struct ddi::DepthStencilView { ID3D11DepthStencilView *p; };
 struct ddi::ShaderResourceView { ID3D11ShaderResourceView *p; };
+struct ddi::UnorderedAccessView { ID3D11UnorderedAccessView *p; };
 struct ddi::BlendState { ID3D11BlendState *p; };
 struct ddi::DepthStencilState { ID3D11DepthStencilState *p; };
 struct ddi::RasterizerState { ID3D11RasterizerState *p; };
@@ -232,6 +233,15 @@ void resolve_subresource(Device *d, Resource *to, uint32_t to_index, Resource *f
 }
 void gen_mips(Device *d, ShaderResourceView *v) { d->context->GenerateMips(v->p); }
 
+void set_stream_targets(Device *d, uint32_t count, uint32_t, Resource *const *r, const uint32_t *offsets) {
+  d->context->SOSetTargets(count, List<ID3D11Buffer, D3D11_SO_BUFFER_SLOT_COUNT>(r, count).p, offsets);
+}
+void set_compute_views(Device *d, uint32_t start, uint32_t count, UnorderedAccessView *const *v, const uint32_t *counters) {
+  needs_sets(d, 1);
+  List<ID3D11UnorderedAccessView, D3D11_1_UAV_SLOT_COUNT> l(v, count);
+  d->context->CSSetUnorderedAccessViews(start, count, l.p, counters);
+}
+
 void set_predication(Device *d, Query *q, int32_t value) { d->context->SetPredication(object(q), value); }
 
 // DXVK itself knows what is written and then read.
@@ -289,7 +299,11 @@ HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource *
   constexpr uint32_t BIND = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_CONSTANT_BUFFER |
                             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL;
   constexpr uint32_t MISC = MISC_GENERATE_MIPS | MISC_INDIRECT | MISC_RAW | MISC_STRUCTURED;
-  if (c->bind & ~BIND || c->misc & ~MISC || c->primary) return NOT_IMPLEMENTED;
+  if (c->bind & ~BIND || c->misc & ~MISC || c->primary) {
+    log("a resource of kind %u, %ux%u, format %u, bind %x, misc %x, map %x, usage %u%s is not possible yet", c->dimension,
+        c->mips[0].width, c->mips[0].height, c->format, c->bind, c->misc, c->map, c->usage, c->primary ? ", for a screen" : "");
+    return NOT_IMPLEMENTED;
+  }
   auto data = static_cast<const D3D11_SUBRESOURCE_DATA *>(c->data);
   auto usage = D3D11_USAGE(c->usage);
   auto format = DXGI_FORMAT(c->format);
@@ -469,9 +483,17 @@ template <unsigned N> Result missing_dxgi(Device *const *) {
   if (!std::exchange(said, true)) log("entry %u of DXGI's table is not written yet", N);
   return NOT_IMPLEMENTED;
 }
+// What is offered may be thrown away, but need not be.
+Result offer_resources(OfferResources *) { return OK; }
+Result reclaim_resources(ReclaimResources *r) {
+  if (r->discarded) memset(r->discarded, 0, r->count * sizeof *r->discarded);
+  return OK;
+}
 template <unsigned... N> void fill(DxgiTable *t, std::integer_sequence<unsigned, N...>) {
   static DxgiTable::Missing *const all[] = {missing_dxgi<N>...};
   memcpy(t, all, sizeof *t);
+  t->offer_resources = offer_resources;
+  t->reclaim_resources = reclaim_resources;
 }
 template <unsigned... N> void fill(DeviceTable *t, std::integer_sequence<unsigned, N...>) {
   static Missing *const all[] = {missing<N>...};
@@ -524,6 +546,8 @@ void fill(DeviceTable *t) {
   t->gen_mips = gen_mips;
   t->resource_read_after_write_hazard = resource_hazard;
   t->shader_resource_view_read_after_write_hazard = view_hazard;
+  t->so_set_targets = set_stream_targets;
+  t->cs_set_unordered_access_views = set_compute_views;
   t->set_predication = set_predication;
   t->flush = flush;
   t->relocate_device_funcs = relocate;
@@ -563,8 +587,8 @@ size_t calc_private_device_size(Adapter *, const CalcPrivateDeviceSize *c) {
 Result create_device(Adapter *, CreateDevice *c) {
   log("device: version %08x, build %08x, flags %x", c->version, c->build, c->flags);
   if (!host.create) return log("there is no DXVK"), NOT_IMPLEMENTED;
-  // DXVK always has threads. Those who ask for this draw for dwm (Direct2D, XAML): they also need
-  // Present and shared surfaces, which are not written yet, and would try for ever. Refused, they take WARP.
+  // DXVK always has threads. Observed: LogonUI asks for this. Given a device, it goes on to a texture that
+  // is shared (32x32, A8), which is not written yet, and tries again for ever. Refused, it takes WARP.
   if (c->flags & NO_EXTRA_THREADS) return log("a device without threads is not possible"), NOT_IMPLEMENTED;
   uint32_t level = c->flags >> LEVEL_SHIFT & LEVEL_MASK;
   if (level > LEVEL_11_0) return INVALID;

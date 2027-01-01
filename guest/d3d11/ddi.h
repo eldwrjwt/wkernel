@@ -66,11 +66,25 @@ struct CreateDevice {
 };
 // DXGI1_3_DDI_BASE_FUNCTIONS, observed to be the one that belongs to WDDM_2_2. Each function has one
 // argument, a structure that begins with the device.
+struct Resource;
+struct OfferResources {
+  Device *device;
+  Resource *const *resources;
+  uint32_t count, priority;
+};
+struct ReclaimResources {
+  Device *device;
+  Resource *const *resources;
+  int32_t *discarded; // one for each, or null
+  uint32_t count;
+};
 struct DxgiTable {
   using Missing = Result(Device *const *);
   Missing *present, *get_gamma_caps, *set_display_mode, *set_resource_priority, *query_resource_residency,
-      *rotate_resource_identities, *blt, *resolve_shared_resource, *blt1, *offer_resources, *reclaim_resources,
-      *get_multiplane_overlay_caps, *get_multiplane_overlay_group_caps, *reserved1, *present_multiplane_overlay,
+      *rotate_resource_identities, *blt, *resolve_shared_resource, *blt1;
+  Result (*offer_resources)(OfferResources *);
+  Result (*reclaim_resources)(ReclaimResources *);
+  Missing *get_multiplane_overlay_caps, *get_multiplane_overlay_group_caps, *reserved1, *present_multiplane_overlay,
       *reserved2, *present1, *check_present_duration_support;
 };
 constexpr unsigned DXGI_ENTRIES = 18;
@@ -250,6 +264,9 @@ using ResolveSubresource = void(Device *, Resource *to, uint32_t to_index, Resou
 using GenMips = void(Device *, ShaderResourceView *);
 using ResourceHazard = void(Device *, Resource *);
 using ViewHazard = void(Device *, ShaderResourceView *, Resource *);
+using SetStreamTargets = void(Device *, uint32_t count, uint32_t cleared, Resource *const *, const uint32_t *offsets);
+using SetUnorderedAccessViews = void(Device *, uint32_t start, uint32_t count, UnorderedAccessView *const *,
+                                     const uint32_t *counters);
 using SetPredication = void(Device *, Query *, int32_t value);
 using Flush = int32_t(Device *, uint32_t flags);
 // As Direct3D 11 answers programs, but for the numbers; observed by offering each bit to the runtime.
@@ -308,7 +325,8 @@ struct DeviceTable {
   Missing *query_end, *query_begin;
   ResourceCopyRegion *resource_copy_region;
   UpdateSubresource *resource_update_subresource_up;
-  Missing *so_set_targets, *draw_auto;
+  SetStreamTargets *so_set_targets;
+  Missing *draw_auto;
   SetViewports *set_viewports;
   SetScissorRects *set_scissor_rects;
   ClearRenderTargetView *clear_render_target_view;
@@ -390,7 +408,9 @@ struct DeviceTable {
   SetConstantBuffers *cs_set_constant_buffers;
   Missing *calc_private_unordered_access_view_size, *create_unordered_access_view,
       *destroy_unordered_access_view, *clear_unordered_access_view_uint,
-      *clear_unordered_access_view_float, *cs_set_unordered_access_views, *dispatch,
+      *clear_unordered_access_view_float;
+  SetUnorderedAccessViews *cs_set_unordered_access_views;
+  Missing *dispatch,
       *dispatch_indirect, *set_resource_min_lod, *copy_structure_count, *recycle_command_list,
       *recycle_create_command_list, *recycle_create_deferred_context, *recycle_destroy_command_list,
       *discard, *assign_debug_binary;
