@@ -189,8 +189,12 @@ pub fn on_stack(p: u64) -> bool {
     (limit..top).contains(&p)
 }
 
-/// What the kernel tells win32k of. A process, and whether it starts.
+/// What the kernel tells win32k of. A process, and when it starts these two bits.
 const PROCESS: u32 = 0;
+const STARTS: u64 = 1;
+/// The file of its program has the signing level of Windows. Among these win32k then looks for a section
+/// `.imrsiv`, whose programs may have windows above all others, as the shell does.
+const WINDOWS: u64 = 2;
 /// A thread, and 0 when it starts, else 1.
 const THREAD: u32 = 1;
 /// Asks for the atoms of the calling thread's window station.
@@ -208,13 +212,23 @@ fn tell(kind: u32, of: u64, how: u64) -> Status {
     callout(kind, &mut [0, 0, of, how, 0, 0, 0, 0])
 }
 
+/// Whether the signature of this process's program is one of Windows.
+fn of_windows() -> bool {
+    // A signature takes its time, so nobody waits for the books meanwhile.
+    let image = {
+        let vm = crate::kernel::vm();
+        vm.region(me().image.load(Acquire)).and_then(|(_, r)| r.held::<crate::nt::section::Image>())
+    };
+    image.is_some_and(|i| i.level() >= wk_signature::level::WINDOWS)
+}
+
 /// Tells win32k of a thread, and first of its process, that makes graphics calls.
 pub fn make_graphical() -> Status {
     let (this, process) = current();
     if me().graphical.load(Acquire) == 0 {
         let _one = me().starting.lock();
         if me().graphical.load(Acquire) == 0 {
-            let r = tell(PROCESS, process, 1);
+            let r = tell(PROCESS, process, STARTS | if of_windows() { WINDOWS } else { 0 });
             note!("win32k takes the process: {r:#x}");
             if r >> 30 == 3 {
                 return r;
