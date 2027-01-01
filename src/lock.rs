@@ -109,6 +109,9 @@ pub fn fence_threads(code: bool) {
 #[repr(transparent)]
 pub struct RawLock(AtomicU32);
 const WAITERS: u32 = 1 << 31;
+/// How often a thread looks whether the lock is free before it sleeps. To sleep and be woken takes
+/// longer than all of them, and many times as long as most locks are held.
+const LOOKS: u32 = 1000;
 
 impl RawLock {
     pub const fn new() -> Self {
@@ -145,7 +148,7 @@ impl RawLock {
     /// Waits until it is free and takes it; how often the thread slept for that, and who is dead.
     fn queue(&self, me: u32, mut dead: u32) -> (u64, u32) {
         let mut sleeps = 0;
-        for _ in 0..100 {
+        for _ in 0..LOOKS {
             if self.0.load(Relaxed) == 0 && self.0.compare_exchange(0, me, Acquire, Relaxed).is_ok() {
                 return (sleeps, dead);
             }
