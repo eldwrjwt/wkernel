@@ -62,6 +62,7 @@ impl Ticker {
             // Before the timers: who is woken by one finds that it is time.
             boot::tick();
             crate::nt::etw::tick();
+            crate::gpu::owned::tick();
             if kernel().next_timer.load(Acquire) <= uptime() {
                 tables().run_timers();
             }

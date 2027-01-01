@@ -80,6 +80,7 @@ pub struct Kernel {
     pub shared: OnceLock<(std::os::fd::OwnedFd, u64)>,
     /// The memory of the screen, or -1 if there is none yet.
     pub screen: AtomicI32,
+    pub gpu: crate::gpu::owned::State,
 }
 
 static KERNEL: AtomicPtr<Kernel> = AtomicPtr::new(null_mut());
@@ -589,6 +590,7 @@ fn register(start: arch::Start, entry: u64, suspended: bool) -> Arc<Thread> {
 pub fn host_thread(stack: usize, f: impl FnOnce() + Send + 'static) -> bool {
     type Main = Box<dyn FnOnce() + Send>;
     extern "C" fn main(p: *mut libc::c_void) -> *mut libc::c_void {
+        crate::gpu::owned::ours();
         unsafe { Box::from_raw(p.cast::<Main>())() };
         // If it has carried a thread.
         crate::trap::leave();
@@ -651,6 +653,7 @@ fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
     match unsafe { libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0) } {
         0 => {
             forget_tid();
+            crate::gpu::owned::ours();
             unsafe {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 // The first process answers this for the whole system, and the others go with it.
@@ -823,6 +826,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         bell: Bell::default(),
         shared: OnceLock::new(),
         screen: AtomicI32::new(-1),
+        gpu: Default::default(),
     };
     KERNEL.store(Box::into_raw(Box::new(k)), Release);
     crate::stack::prepare();
@@ -840,6 +844,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }
+            crate::gpu::owned::buried(host as u32);
             if let Err(s) = guarded(|| bury(host as u32, status, &used)) {
                 say!("wkernel: cannot clean up after host process {host}: {s:#x}");
             }

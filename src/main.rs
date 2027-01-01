@@ -6,6 +6,7 @@ mod arch;
 mod boot;
 mod clock;
 mod fs;
+mod gpu;
 mod guard;
 mod heap;
 mod kernel;

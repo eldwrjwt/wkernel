@@ -12,6 +12,9 @@ pub use entry::*;
 mod access;
 pub use access::*;
 
+mod host;
+pub use host::*;
+
 pub const MACHINE: u16 = 0xAA64;
 pub const AUDIT_ARCH: u32 = 0xC000_00B7;
 /// PROCESSOR_ARCHITECTURE_ARM64

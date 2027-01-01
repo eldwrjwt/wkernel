@@ -5,8 +5,10 @@ use std::arch::x86_64::{__cpuid, __cpuid_count};
 
 mod access;
 mod entry;
+mod host;
 mod kmode;
 pub use access::*;
+pub use host::*;
 pub use kmode::*;
 pub use entry::{ENTRY_SLOT, call_on, close_kernel, entry, open_kernel, protect, rewrite, set_stack, sigreturn, stack};
 use entry::Entry;

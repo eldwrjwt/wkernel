@@ -158,6 +158,9 @@ extern "C" fn on_enter(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
 
 extern "C" fn on_syscall(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
     arch::open_kernel();
+    if crate::gpu::owned::trapped(uc) {
+        return;
+    }
     if unsafe { Frame::new(uc) }.syscall_number() & crate::win32k::TABLE_BIT != 0 {
         // The guest may be called back, for which the signal stack is of no use.
         unsafe { arch::move_call(uc) };
