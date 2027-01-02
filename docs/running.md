@@ -161,7 +161,8 @@ the path of the host's `libvulkan.so.1`.
 ## When something goes wrong
 
 For finding out what goes wrong there are `--trace` (every system call; slow), `--trace-in` (those of
-some programs), `--clock` (where the time goes) and breakpoints in the drivers, which `src/km/debug.rs` describes.
+some programs), `--clock` (where the time goes, and how many calls
+of Vulkan's a frame has) and breakpoints in the drivers, which `src/km/debug.rs` describes.
 
 Who opens a process, a thread, a token, a named object, a registry key, a file, a device, a pipe, a window station or a
 desktop needs the rights that its descriptor and label give, and a handle is good only for what it was opened
