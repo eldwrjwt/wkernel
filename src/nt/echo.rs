@@ -10,6 +10,7 @@ use super::{
     adapter::{Limits, adapter, connected},
     afd::{self, NETWORK_UNREACHABLE},
     filters::{FROM_APP, FROM_NO_APP, LOOPBACK, Place},
+    narrow,
     wfp::{End, Owner, Question},
 };
 use crate::{
@@ -31,8 +32,14 @@ pub const MARK: u64 = 1 << 63;
 /// How many requests a program may have on their way.
 const MOST: usize = 64;
 const LONGEST: usize = 65500;
-/// How many bytes of a reply come before what was sent, by version.
-const HEADS: [u64; 2] = [0x28, 0x24];
+/// How many bytes of a reply come before what was sent. Only those of version 4 have pointers.
+fn head(v6: bool, pointer: u64) -> u64 {
+    match (v6, pointer) {
+        (true, _) => 0x24,
+        (_, 4) => 0x1C,
+        _ => 0x28,
+    }
+}
 
 /// What a program asks for.
 #[derive(Debug, PartialEq)]
@@ -41,6 +48,8 @@ struct Request {
     data: (u64, u32),
     /// Where the answer goes, and how much of it.
     to: (u64, u32),
+    /// What comes before the data there.
+    head: u64,
     wait: u32,
     life: u8,
     /// It is not to be sent in parts.
@@ -48,8 +57,8 @@ struct Request {
     address: [u8; 16],
 }
 impl Request {
-    /// Reads the row of the store.
-    fn read(v6: bool, b: &[u8]) -> Result<Request> {
+    /// Reads the row of the store, which has room for long pointers in every program.
+    fn read(v6: bool, pointer: u64, b: &[u8]) -> Result<Request> {
         if b.len() != if v6 { 0x58 } else { 0x48 } {
             return Err(INVALID_PARAMETER);
         }
@@ -66,14 +75,14 @@ impl Request {
             v6,
             data: (long(8), word(0)),
             to: (long(0x10), word(4)),
+            head: head(v6, pointer),
             wait: word(0x1C),
             life: b[0x34],
             whole: !v6 && b[0x38] & 1 != 0,
             address,
         };
-        let head = HEADS[usize::from(v6)];
-        let fits = r.data.1 as usize <= LONGEST && u64::from(r.to.1) >= head && r.to.0 != 0;
-        if fits && word(0x18) as u64 == head { Ok(r) } else { Err(INVALID_PARAMETER) }
+        let fits = r.data.1 as usize <= LONGEST && u64::from(r.to.1) >= r.head && r.to.0 != 0;
+        if fits && u64::from(word(0x18)) == r.head { Ok(r) } else { Err(INVALID_PARAMETER) }
     }
     fn address(&self) -> &[u8] {
         &self.address[..if self.v6 { 16 } else { 4 }]
@@ -154,7 +163,7 @@ fn may(place: Place, owner: &Owner, v6: bool, near: [u8; 16], far: [u8; 16], fla
 
 /// Sends a request. How it went is told later; what is wrong at once is the result.
 pub fn send(v6: bool, key: &[u8], row: &[u8]) -> Result<()> {
-    let r = Request::read(v6, row)?;
+    let r = Request::read(v6, narrow::pointer(), row)?;
     let pid = key.get(8..12).map(|p| u32::from_le_bytes(p.try_into().unwrap()));
     if key.len() != 0x20 || pid != Some(me().pid) {
         return Err(INVALID_PARAMETER);
@@ -267,7 +276,7 @@ fn finish(number: u64, o: Outcome, data: &[u8]) {
 }
 /// Gives the program what came back, and has the service tell it.
 fn answer(program: &Process, key: &[u8], r: &Request, mut o: Outcome, data: &[u8]) {
-    let (head, room) = (HEADS[usize::from(r.v6)], u64::from(r.to.1));
+    let (head, room) = (r.head, u64::from(r.to.1));
     if data.len() as u64 > room - head {
         o = Outcome::failed(INVALID_BUFFER_SIZE);
     } else if !data.is_empty() {
@@ -416,29 +425,34 @@ mod tests {
     use super::*;
 
     fn row(v6: bool) -> Vec<u8> {
-        let b = Blob::default().d(32).d(0x100).q(0x1000).q(0x2000).d(HEADS[usize::from(v6)] as u32).d(4000);
+        let b = Blob::default().d(32).d(0x100).q(0x1000).q(0x2000).d(head(v6, 8) as u32).d(4000);
         let b = b.at(0x34).b(128).at(if v6 { 0x48 } else { 0x40 });
         if v6 { b.bytes(&[0xFD; 16]).0 } else { b.bytes(&[10, 1, 2, 3]).at(0x48).0 }
     }
     #[test]
     fn requests() {
-        let r = Request::read(false, &row(false)).unwrap();
+        let r = Request::read(false, 8, &row(false)).unwrap();
         assert_eq!((r.data, r.to, r.wait, r.life, r.whole), ((0x1000, 32), (0x2000, 0x100), 4000, 128, false));
         assert_eq!((r.address(), r.name()), (&[10, 1, 2, 3][..], vec![2, 0, 0, 0, 10, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0]));
-        let r = Request::read(true, &row(true)).unwrap();
+        let r = Request::read(true, 8, &row(true)).unwrap();
         assert_eq!((r.address().len(), r.name().len(), r.name()[8]), (16, 28, 0xFD));
         let changed = |at: usize, v: u8| {
             let mut b = row(false);
             b[at] = v;
-            Request::read(false, &b)
+            Request::read(false, 8, &b)
         };
         assert!(changed(0x38, 1).unwrap().whole);
+        // Programs of 32 bits say that their answers begin with less.
+        let mut narrow = row(false);
+        assert_eq!(Request::read(false, 4, &narrow), Err(INVALID_PARAMETER));
+        narrow[0x18] = 0x1C;
+        assert_eq!(Request::read(false, 4, &narrow).unwrap().head, 0x1C);
         // Options, a way back, no room for the head of the answer, and too much to send.
         assert_eq!(changed(0x28, 4), Err(NOT_SUPPORTED));
         assert_eq!(changed(0x35, 1), Err(NOT_SUPPORTED));
         assert_eq!(changed(5, 0), Err(INVALID_PARAMETER));
         assert_eq!(changed(2, 1), Err(INVALID_PARAMETER));
-        assert_eq!(Request::read(true, &row(false)), Err(INVALID_PARAMETER));
+        assert_eq!(Request::read(true, 8, &row(false)), Err(INVALID_PARAMETER));
     }
     #[test]
     fn answers() {

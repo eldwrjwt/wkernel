@@ -472,17 +472,24 @@ static void adapters(void) {
   ((U32 *)row)[2] = index; IS(CALL(GetIfEntry2, row), 0); IS(((U32 *)row)[0x464 / 4], 1500); IS(((U32 *)row)[0x468 / 4], 6); IS(((U32 *)row)[0x484 / 4], 1);
 }
 
-// Echoes of this machine and of the other one, which the system itself asks for through a service.
-static void echoes(void) {
+// Echoes of this machine and of `other` ones, which the system itself asks for through a service.
+static void echoes_of(int other) {
   static const W dll[] = u"iphlpapi.dll"; static U64 answer[64]; static const unsigned char near[4] = {127, 0, 0, 1}, own[4] = {10, 0, 0, 2}, far[4] = {10, 0, 0, 1}, none[4] = {10, 0, 0, 77};
   H l = LoadLibraryExW(dll, 0, 0x800); if (!l) { text("  no library\n"); return; }
   H h = ((H (*)(void))GetProcAddress(l, "IcmpCreateFile"))(); IS(h != (H)NONE, 1);
   // Of an answer: who gave it, how it went, and how much came back.
 #define ECHO(a, n) (IS(CALL(IcmpSendEcho, h, *(U32 *)a, answer, n, 0, answer + 32, 256, 3000), 1), IS(((U32 *)(answer + 32))[0], *(U32 *)a), IS(((U32 *)(answer + 32))[1], 0), IS(((W *)(answer + 32))[6], n))
-  ECHO(near, 32); ECHO(own, 32); ECHO(far, 32); ECHO(far, 0);
-  IS(CALL(IcmpSendEcho, h, *(U32 *)none, answer, 32, 0, answer + 32, 256, 500), 0); IS(WSAGetLastError(), 11010);
+  answer[0] = 0x6F68636520796E61; ECHO(near, 32);
+  // And what: its place is in the answer.
+  U64 *data = (U64 *)AT(answer + 32, 16, 16); IS(data > answer + 32 && data < answer + 64 && *data == answer[0], 1);
+  if (other) {
+    ECHO(own, 32); ECHO(far, 32); ECHO(far, 0);
+    IS(CALL(IcmpSendEcho, h, *(U32 *)none, answer, 32, 0, answer + 32, 256, 500), 0); IS(WSAGetLastError(), 11010);
+  }
   IS(CALL(IcmpCloseHandle, h), 1);
 }
+static void echo_here(void) { echoes_of(0); }
+static void echoes(void) { echoes_of(1); }
 
 // The network of the host changes while programs look. It does so when this one says so, by a file.
 // What is told of the addresses 10.0.0.2 and 10.0.0.3 is counted: that they are there, and gone.
@@ -607,7 +614,7 @@ void start(void) {
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
   if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); RUN(echoes); } else if (*w == 'r') { RUN(changes); } else {
-  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(tables); RUN(version6); RUN(options); RUN(speed);
+  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(tables); RUN(echo_here); RUN(version6); RUN(options); RUN(speed);
 #ifdef _WIN64
   RUN(filters);
 #endif

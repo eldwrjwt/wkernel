@@ -130,9 +130,9 @@ else the image has, such as the updater of Edge, may look for its makers too.
 
 `ping` and `tracert` use the host's own sockets for echoes, which the host allows only for the groups
 named in `net.ipv4.ping_group_range`; for others they fail, and a line in the log says so. The system
-only reports this and never changes it. What is not there yet: options such as `-r`, and the 32-bit
-programs in `SysWOW64`. Windows' firewall by default drops what machines on the way say, so `tracert`
-shows them only after a rule for ICMPv4 type 11 (ICMPv6 type 3) lets that in.
+only reports this and never changes it. What is not there yet: options such as `-r`. Windows'
+firewall by default drops what machines on the way say, so `tracert` shows them only after a rule for
+ICMPv4 type 11 (ICMPv6 type 3) lets that in.
 
 ## Vulkan and Direct3D 11
 

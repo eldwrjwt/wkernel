@@ -611,17 +611,16 @@ fn register(code: u32, b: &[u8]) -> Result<()> {
 pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     let (code, input) = (cx.d(5), cx.a(6));
     match code {
-        PARAMETER | ROW | ROWS => {}
-        SET_PARAMETER | SET_ROW if narrow::pointer() == 8 => {}
+        PARAMETER | ROW | ROWS | SET_PARAMETER | SET_ROW => {}
         REGISTER | DEREGISTER if narrow::pointer() == 8 => return register(code, &bytes(input, cx.d(7) as usize)).map(|()| (SUCCESS, 0)),
         _ => {
             gap!("network store request {code:#x}");
             return Err(NOT_SUPPORTED);
         }
     }
-    // Only the fifth word is two numbers, and the last of a question for a parameter.
+    // Only the fifth word is two numbers, and the last of one for a parameter.
     let pointers = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13].map(|i| 4 * i);
-    let given = narrow::widened(input, cx.d(7) as usize, if code == PARAMETER { &pointers[..8] } else { &pointers });
+    let given = narrow::widened(input, cx.d(7) as usize, if let PARAMETER | SET_PARAMETER = code { &pointers[..8] } else { &pointers });
     let word = |i: usize| given.as_chunks().0.get(i).map(|w| u64::from_le_bytes(*w)).ok_or(INVALID_PARAMETER);
     let (id, table) = (word(2)?, word(3)? as u32);
     if id == 0 {
