@@ -48,7 +48,7 @@ API int _snprintf(char *, U64, const char *, ...);
 #define ME ((H)-1)
 #define HERE ((H)-2)
 #define ALL 0xF01FF
-enum { DENIED = 0xC0000022, REFUSED = 0xC0000061, BAD_TYPE = 0xC00000A8, BAD_LEVEL = 0xC00000A5, MISSING = 0x106, NOT_THERE = 0xC0000225, COLLISION = 0xC0000035 };
+enum { DENIED = 0xC0000022, REFUSED = 0xC0000061, BAD_TYPE = 0xC00000A8, BAD_LEVEL = 0xC00000A5, MISSING = 0x106, NOT_THERE = 0xC0000225, BAD_LENGTH = 0xC0000004, COLLISION = 0xC0000035 };
 enum { LEVEL = 9, SESSION = 12, ORIGIN = 17, UI_ACCESS = 26, INTEGRITY = 25, CLAIMED = 39 };
 static H out, self; static PEB *peb; static int bad;
 static void say(const char *f, U64 a, U64 b, U64 c) {
@@ -173,6 +173,10 @@ void start(void) {
   IS(NtOpenProcessToken(ME, ALL, &mine), 0);
   IS(NtSetInformationToken(primary, SESSION, &(U32){0}, 4), 0); IS(integrity(primary, high), 0); IS(integrity(primary, medium), 0);
   IS(NtSetInformationToken(primary, ORIGIN, &(U64){0x3E7}, 8), 0); IS(NtQueryInformationToken(primary, ORIGIN, now, 8, &n), 0); IS(now[0], 0x3E7);
+  // Access to the windows of others goes with copies of the token.
+  IS(NtSetInformationToken(primary, UI_ACCESS, now, 8), BAD_LENGTH); IS(NtSetInformationToken(primary, UI_ACCESS, &(U32){1}, 4), 0);
+  IS(NtDuplicateToken(primary, ALL, 0, 0, 1, &t), 0); IS(NtQueryInformationToken(t, UI_ACCESS, now, 4, &n), 0); IS(now[0], 1); NtClose(t);
+  IS(NtSetInformationToken(primary, UI_ACCESS, &(U32){0}, 4), 0);
   apps(mine);
   // A privilege that was removed does not come back.
   IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), 0); r.p[0].attributes = 2;

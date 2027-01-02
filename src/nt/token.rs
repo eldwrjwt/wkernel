@@ -108,6 +108,8 @@ pub struct State {
     pub group: Sid,
     pub dacl: Vec<u8>,
     pub claims: Vec<Claim>,
+    /// May drive the windows of processes with more integrity: screen readers, input methods.
+    pub ui_access: bool,
 }
 
 impl Token {
@@ -325,6 +327,7 @@ impl Token {
                 owner: admins,
                 group: user.clone(),
                 claims: vec![],
+                ui_access: false,
             }),
             user,
             kind: 1,
@@ -350,6 +353,7 @@ impl Token {
             owner: user.clone(),
             group: user.clone(),
             claims: vec![],
+            ui_access: false,
         };
         Token { logon: 0x3E6, user, state: Mutex::new(state), kind: 2, level: 2, ..Token::system() }
     }
@@ -538,8 +542,9 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
             whole(buf, &all, &t.restricted, &s.privileges, t.logon)
         }
         15 => b.d((t.marks & INERT != 0).into()),
-        // Virtualisation, UI access.
-        23 | 24 | 26 | 42 | 46..=48 => b.d(0),
+        26 => b.d(s.ui_access.into()),
+        // Virtualisation.
+        23 | 24 | 42 | 46..=48 => b.d(0),
         40 => b.d(t.is_restricted().into()),
         17 => b.q(t.origin.load(Relaxed)),
         // Elevation type: the only token of the user, the one with all rights, the limited one.
@@ -641,7 +646,7 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
         id: new_luid(),
         logon: cx.at(4)?,
         user,
-        state: Mutex::new(State { groups, privileges, integrity, session: 0, owner, group, dacl, claims: vec![] }),
+        state: Mutex::new(State { groups, privileges, integrity, session: 0, owner, group, dacl, claims: vec![], ui_access: false }),
         kind: cx.d(3),
         level: 2,
         source: cx.at(last + 3)?,
@@ -737,6 +742,8 @@ pub const TABLE: &[(&str, Handler)] = &[
                 t.state.lock().integrity = level;
             }
             17 => t.origin.store(v, Relaxed),
+            26 if cx.d(3) != 4 => return Err(INFO_LENGTH_MISMATCH),
+            26 => t.state.lock().ui_access = v as u32 != 0,
             19 if v == 0 => return Err(INFO_LENGTH_MISMATCH),
             19 => t.link(&*get(v, NONE)?)?,
             39 if cx.d(3) < 16 || cx.a(2) == 0 => return Err(INFO_LENGTH_MISMATCH),
