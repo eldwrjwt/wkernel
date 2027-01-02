@@ -128,7 +128,11 @@ pub fn read(text: &str) -> Option<((u32, u32), u32)> {
     let (size, dpi) = text.split_once('@').map_or((text, Some(0)), |(s, d)| (s, d.parse().ok().filter(|d| (40..=1200).contains(d))));
     let (w, h) = size.split_once('x')?;
     let size = (w.parse().ok()?, h.parse().ok()?);
-    Some((size, dpi?)).filter(|_| nearest(size) == size)
+    Some((size, dpi?)).filter(|_| fits(size))
+}
+/// Whether the screen can be of this size.
+pub fn fits(size: (u32, u32)) -> bool {
+    nearest(size) == size
 }
 /// Takes the size from the command line. False if it is none.
 pub fn measure(text: &str) -> bool {

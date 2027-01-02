@@ -7,6 +7,9 @@
 //! Viewers ask for a picture and get what has changed since the last one, so a slow one is sent
 //! fewer pictures and not old ones. Keys come as scan codes from viewers that know QEMU's
 //! extension, and as characters of a US keyboard from others.
+//!
+//! If the screen gets another size, viewers are told. Those that can ask for one are heard where
+//! the screen can change.
 use crate::{
     kernel::{self, kernel},
     lock::Mutex,
@@ -35,6 +38,9 @@ const RAW: i32 = 0;
 const HEXTILE: i32 = 5;
 /// QEMU's extended key event: keys as scan codes.
 const SCAN_CODES: i32 = -258;
+/// The screen has another size. The second form has a list of screens too, and with it viewers ask.
+const SIZE: i32 = -223;
+const SCREENS: i32 = -308;
 
 static LOOKING: AtomicU32 = AtomicU32::new(0);
 /// Keys and buttons that are down, as in the lines of scripts, and the viewer that holds them.
@@ -197,13 +203,12 @@ impl Screen {
         if fd < 0 {
             return None;
         }
-        let (w, h) = crate::screen::size();
-        let size = 4 * w as usize * h as usize;
+        let size = crate::screen::room() as usize;
         let at = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
         (at != libc::MAP_FAILED).then_some(Screen(at.cast(), size))
     }
-    /// Takes what has changed in a rectangle into `last`.
-    fn take(&self, last: &mut Picture, r: Rect) -> bool {
+    /// Takes what has changed in a rectangle into `last`. The picture begins at `from`.
+    fn take(&self, from: usize, last: &mut Picture, r: Rect) -> bool {
         let mut changed = false;
         for y in r.y..r.y + r.h {
             let at = y * last.line + 4 * r.x;
@@ -211,8 +216,9 @@ impl Screen {
             let old = &mut last.bytes[at..at + n];
             // Drivers write at the same time; what is torn is right in the next picture.
             unsafe {
-                if libc::memcmp(old.as_ptr().cast(), self.0.add(at).cast(), n) != 0 {
-                    std::ptr::copy_nonoverlapping(self.0.add(at), old.as_mut_ptr(), n);
+                let new = self.0.add(from + at);
+                if libc::memcmp(old.as_ptr().cast(), new.cast(), n) != 0 {
+                    std::ptr::copy_nonoverlapping(new, old.as_mut_ptr(), n);
                     changed = true;
                 }
             }
@@ -289,14 +295,15 @@ impl Format {
 
 /// What a viewer has last been sent of the screen.
 struct Picture {
+    size: (u32, u32),
     whole: Rect,
     line: usize,
     bytes: Vec<u8>,
 }
 impl Picture {
-    fn new((w, h): (u32, u32)) -> Picture {
-        let (w, h) = (w as usize, h as usize);
-        Picture { whole: Rect { x: 0, y: 0, w, h }, line: 4 * w, bytes: vec![0; 4 * w * h] }
+    fn new(size: (u32, u32)) -> Picture {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        Picture { size, whole: Rect { x: 0, y: 0, w, h }, line: 4 * w, bytes: vec![0; 4 * w * h] }
     }
     fn pixel(&self, x: usize, y: usize) -> u32 {
         u32::from_le_bytes(self.bytes[y * self.line + 4 * x..][..4].try_into().unwrap()) & 0xFF_FFFF
@@ -473,6 +480,8 @@ enum Said {
     Key { down: bool, code: Option<u16> },
     Pointer { buttons: u8, x: u16, y: u16 },
     Text,
+    /// It wants the screen to have this size.
+    Size(u32, u32),
 }
 /// Reads one message, and says how long it was. `None` if it is not all there.
 fn said(b: &[u8]) -> Result<Option<(Said, usize)>> {
@@ -492,6 +501,7 @@ fn said(b: &[u8]) -> Result<Option<(Said, usize)>> {
             Some(n) if n > 1 << 20 => return Err(bad("too much text")),
             n => 8 + n.unwrap_or(0) as usize,
         },
+        251 => 8 + 16 * b.get(6).copied().unwrap_or(0) as usize,
         255 if b.get(1).is_none_or(|n| *n == 0) => 12,
         _ => return Err(bad("not a message of a viewer")),
     };
@@ -509,6 +519,7 @@ fn said(b: &[u8]) -> Result<Option<(Said, usize)>> {
         4 => Said::Key { down: b[1] != 0, code: scan_code(d(4).unwrap()) },
         5 => Said::Pointer { buttons: b[1], x: w(2), y: w(4) },
         6 => Said::Text,
+        251 => Said::Size(w(2).into(), w(4).into()),
         _ => Said::Key { down: w(2) != 0, code: prefixed(d(8).unwrap()).or_else(|| scan_code(d(4).unwrap())) },
     };
     Ok(Some((m, size)))
@@ -519,12 +530,14 @@ struct Viewer<S> {
     got: Vec<u8>,
     format: Format,
     hextile: bool,
+    /// How it wants to hear of another size: `SIZE`, `SCREENS`, or not at all.
+    sizes: Option<i32>,
     buttons: u8,
     at: (u16, u16),
 }
 impl<S: Stream> Viewer<S> {
     fn new(s: S) -> Self {
-        Viewer { s, got: vec![], format: OWN, hextile: false, buttons: 0, at: (u16::MAX, 0) }
+        Viewer { s, got: vec![], format: OWN, hextile: false, sizes: None, buttons: 0, at: (u16::MAX, 0) }
     }
     /// Waits for the viewer to say something, but no longer than `ms` if that is not negative.
     fn listen(&mut self, ms: i32) -> Result<()> {
@@ -614,6 +627,8 @@ impl<S: Stream> Viewer<S> {
         let (mut wants, mut anew): (Option<Rect>, Option<Rect>) = (None, None);
         let mut same = 0;
         let mut out = vec![];
+        // It is to be told the size, and that is because it has asked for it.
+        let (mut tell, mut asked) = (false, false);
         loop {
             while let Some((m, n)) = said(&self.got)? {
                 self.got.drain(..n);
@@ -624,6 +639,7 @@ impl<S: Stream> Viewer<S> {
                     }
                     Said::Encodings(all) => {
                         self.hextile = all.contains(&HEXTILE);
+                        self.sizes = [SCREENS, SIZE].into_iter().find(|s| all.contains(s));
                         if all.contains(&SCAN_CODES) {
                             out.extend([0, 0, 0, 1]);
                             rect(&mut out, Rect { x: 0, y: 0, w: 0, h: 0 }, SCAN_CODES);
@@ -634,19 +650,51 @@ impl<S: Stream> Viewer<S> {
                         wants = of.or(wants);
                         if !changes {
                             anew = of.or(anew);
+                            tell |= self.sizes == Some(SCREENS);
                         }
                     }
                     Said::Key { down, code: Some(c) } => act(looking.0, &format!("key {c:x}"), Some(down)),
                     Said::Key { .. } | Said::Text => {}
                     Said::Pointer { buttons, x, y } => self.pointer(looking.0, buttons, x, y),
+                    Said::Size(..) if self.sizes != Some(SCREENS) => {}
+                    Said::Size(w, h) => {
+                        let no = match (crate::screen::fits((w, h)), crate::screen::is_own()) {
+                            (false, _) => 3,
+                            (_, false) => 1,
+                            _ => 0,
+                        };
+                        if no == 0 {
+                            crate::screen::change((w, h), crate::screen::dpi());
+                        }
+                        // Else it hears of it when it is so.
+                        asked = no == 0 && (w, h) != last.size;
+                        if !asked {
+                            out.extend([0, 0, 0, 1]);
+                            resized(&mut out, SCREENS, (1, no), last.size);
+                        }
+                    }
                 }
             }
             screen = screen.or_else(Screen::new);
+            let (from, size) = kernel().screen_size.place();
+            if size != last.size {
+                if self.sizes.is_none() {
+                    return Err(bad("the screen has another size now, which this viewer cannot follow"));
+                }
+                last = Picture::new(size);
+                // What it waits for is of the old size.
+                (wants, anew, tell) = (wants.and(Some(last.whole)), Some(last.whole), true);
+            }
+            if tell && wants.is_some() {
+                out.extend([0, 0, 0, 1]);
+                resized(&mut out, self.sizes.unwrap_or(SIZE), (asked.into(), 0), size);
+                (tell, asked) = (false, false);
+            }
             if let Some(of) = wants {
                 let (mut n, head) = (0u16, out.len());
                 out.extend([0; 4]);
                 for t in last.whole.tiles(TILE).filter_map(|t| t.common(&of)) {
-                    let changed = screen.as_ref().is_some_and(|s: &Screen| s.take(&mut last, t));
+                    let changed = screen.as_ref().is_some_and(|s: &Screen| s.take(from, &mut last, t));
                     if !changed && anew.and_then(|a| a.common(&t)).is_none() {
                         continue;
                     }
@@ -683,6 +731,19 @@ impl<S: Stream> Viewer<S> {
 fn rect(out: &mut Vec<u8>, r: Rect, encoding: i32) {
     out.extend([r.x, r.y, r.w, r.h].iter().flat_map(|v| (*v as u16).to_be_bytes()));
     out.extend(encoding.to_be_bytes());
+}
+
+/// The screen has this size. Why says 1 if this viewer has asked, and then whether it could be.
+fn resized(out: &mut Vec<u8>, how: i32, (why, no): (u16, u16), (w, h): (u32, u32)) {
+    let (w, h) = (w as usize, h as usize);
+    if how == SIZE {
+        return rect(out, Rect { x: 0, y: 0, w, h }, how);
+    }
+    rect(out, Rect { x: why.into(), y: no.into(), w, h }, how);
+    // One screen, number 0, at 0, 0.
+    out.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend([w, h].iter().flat_map(|v| (*v as u16).to_be_bytes()));
+    out.extend([0; 4]);
 }
 
 #[cfg(test)]
@@ -804,6 +865,8 @@ mod tests {
         assert_eq!(one(&[3, 1, 0, 1, 0, 2, 0, 3, 0, 4]), (Said::Picture { changes: true, of: Rect { x: 1, y: 2, w: 3, h: 4 } }, 10));
         assert_eq!(one(&[5, 9, 1, 0, 0, 7]), (Said::Pointer { buttons: 9, x: 256, y: 7 }, 6));
         assert_eq!(one(&[6, 0, 0, 0, 0, 0, 0, 2, 65, 66]), (Said::Text, 10));
+        let size = [&[251, 0, 4, 56, 9, 36, 1, 0][..], &[0; 16]].concat();
+        assert_eq!((one(&size), said(&size[..23]).unwrap()), ((Said::Size(1080, 2340), 24), None));
         // By character, by scan code, and by character where there is no scan code.
         assert_eq!(one(&[4, 1, 0, 0, 0, 0, 0, 65]).0, Said::Key { down: true, code: Some(0x1E) });
         assert_eq!(one(&[255, 0, 0, 1, 0, 0, 0xFF, 0x52, 0, 0, 0, 0xC8]).0, Said::Key { down: true, code: Some(0xE048) });
@@ -811,6 +874,17 @@ mod tests {
         for b in [&[9][..], &[255, 7], &[2, 0, 0xFF, 0xFF], &[6, 0, 0, 0, 0xFF, 0, 0, 0]] {
             assert!(said(b).is_err());
         }
+    }
+
+    #[test]
+    fn another_size() {
+        let mut b = vec![];
+        resized(&mut b, SIZE, (1, 0), (1080, 2340));
+        assert_eq!(b, [0, 0, 0, 0, 4, 56, 9, 36, 0xFF, 0xFF, 0xFF, 0x21]);
+        b.clear();
+        resized(&mut b, SCREENS, (1, 3), (1080, 2340));
+        assert_eq!(b[..16], [0, 1, 0, 3, 4, 56, 9, 36, 0xFF, 0xFF, 0xFE, 0xCC, 1, 0, 0, 0]);
+        assert_eq!(b[16..], [0, 0, 0, 0, 0, 0, 0, 0, 4, 56, 9, 36, 0, 0, 0, 0]);
     }
 
     #[test]

@@ -95,21 +95,21 @@ fn follow(
     mut from: Remote<std::io::BufReader<Line>>,
     picture: &Mutex<Picture>,
     to: &Mutex<Line>,
-    (w, h): (usize, usize),
+    mut size: (usize, usize),
     changed: impl Fn(),
 ) -> std::io::Result<()> {
-    to.lock().unwrap().write_all(&ask(false, w, h))?;
+    to.lock().unwrap().write_all(&ask(false, size.0, size.1))?;
     loop {
-        from.update((w, h), &mut |f| f(&mut picture.lock().unwrap()))?;
+        from.update(&mut size, &mut |f| f(&mut picture.lock().unwrap()))?;
         changed();
-        to.lock().unwrap().write_all(&ask(true, w, h))?;
+        to.lock().unwrap().write_all(&ask(true, size.0, size.1))?;
     }
 }
 
 /// Whether the system has ended, and not only the window was closed.
 fn run(place: &str) -> Result<bool> {
     let (from, picture, to) = Remote::connect(place).map_err(|e| format!("{place}: {e}"))?;
-    let (w, h, line) = (picture.w, picture.h, picture.line());
+    let (mut w, mut h) = (picture.w, picture.h);
     let (picture, to) = (Arc::new(Mutex::new(picture)), Arc::new(Mutex::new(to)));
     // How to get the keyboard back has to be in sight.
     let name = if from.name.is_empty() { place.to_string() } else { from.name.clone() };
@@ -214,6 +214,15 @@ fn run(place: &str) -> Result<bool> {
         if draw {
             {
                 let mut p = picture.lock().unwrap();
+                if (p.w, p.h) != (w, h) {
+                    (w, h) = (p.w, p.h);
+                    if canvas.window().fullscreen_state() == FullscreenType::Off {
+                        canvas.window_mut().set_size(w as u32, h as u32)?;
+                    }
+                    canvas.set_logical_size(w as u32, h as u32)?;
+                    shown = textures.create_texture_streaming(PixelFormatEnum::RGB888, w as u32, h as u32)?;
+                }
+                let line = p.line();
                 let (top, end) = std::mem::replace(&mut p.new, (usize::MAX, 0));
                 if top < end {
                     let part = Rect::new(0, top as i32, w as u32, (end - top) as u32);

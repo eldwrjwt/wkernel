@@ -34,6 +34,8 @@ had for this screen: if the changes in STATE come from a start with another one,
 bars. With `--own-display` each size is a monitor of its own and there are none. The size can then
 change while Windows runs: a line such as `screen 1080x2340@420` in the input (`--input`) takes the
 monitor away and plugs in another one. The old picture stays until the new one is drawn.
+Viewers see the new size, and those of VNC that can ask for one, as TigerVNC does when its window
+changes, get it.
 
 Its screen in a window on this machine, with keyboard and mouse. The window is a program of its
 own, for which SDL 2 has to be there (`brew install sdl2`, `apt install libsdl2-dev`); with

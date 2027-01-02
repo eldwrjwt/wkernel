@@ -9,6 +9,8 @@ const RAW: i32 = 0;
 const HEXTILE: i32 = 5;
 /// QEMU's messages with the scan codes of keys.
 const SCAN_CODES: i32 = -258;
+/// The screen has another size from now on.
+const SIZE: i32 = -223;
 /// Four bytes: blue, green, red and one without a meaning.
 const FORMAT: [u8; 16] = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
 const PIXEL: usize = 4;
@@ -167,14 +169,14 @@ impl<R: Read> Remote<R> {
         }
         let mut b = vec![0, 0, 0, 0];
         b.extend(FORMAT);
-        b.extend([2, 0, 0, 3]);
-        [HEXTILE, SCAN_CODES, RAW].iter().for_each(|e| b.extend(e.to_be_bytes()));
+        b.extend([2, 0, 0, 4]);
+        [HEXTILE, SCAN_CODES, SIZE, RAW].iter().for_each(|e| b.extend(e.to_be_bytes()));
         to.write_all(&b)?;
         Ok((s, Picture::new(w, h)))
     }
 
-    /// Reads messages up to one that changes the picture. `with` gives the picture for a moment.
-    pub fn update(&mut self, size: (usize, usize), with: &mut dyn FnMut(&mut dyn FnMut(&mut Picture))) -> Result<()> {
+    /// Reads messages up to one that changes the picture, or also its size. `with` gives the picture for a moment.
+    pub fn update(&mut self, size: &mut (usize, usize), with: &mut dyn FnMut(&mut dyn FnMut(&mut Picture))) -> Result<()> {
         loop {
             match self.take::<1>()?[0] {
                 0 => break,
@@ -197,6 +199,14 @@ impl<R: Read> Remote<R> {
             let r = Rect { x: self.word()?, y: self.word()?, w: self.word()?, h: self.word()? };
             let kind = i32::from_be_bytes(self.take()?);
             if kind == SCAN_CODES {
+                continue;
+            }
+            if kind == SIZE {
+                if !(1..=MOST).contains(&r.w) || !(1..=MOST).contains(&r.h) {
+                    return Err(bad("a screen of an impossible size"));
+                }
+                *size = (r.w, r.h);
+                with(&mut |p| *p = Picture::new(r.w, r.h));
                 continue;
             }
             if r.x + r.w > size.0 || r.y + r.h > size.1 {
@@ -291,7 +301,7 @@ mod tests {
         let (mut s, mut p) = Remote::greet(&all[..], &mut vec![])?;
         assert_eq!(s.name, "me");
         p.new = (usize::MAX, 0);
-        s.update((20, 18), &mut |f| f(&mut p))?;
+        s.update(&mut (20, 18), &mut |f| f(&mut p))?;
         Ok(p)
     }
     fn at(p: &Picture, x: usize, y: usize) -> u8 {
@@ -314,6 +324,13 @@ mod tests {
         assert_eq!([at(&p, 0, 0), at(&p, 1, 2), at(&p, 2, 2), at(&p, 3, 2), at(&p, 1, 3)], [1, 2, 2, 1, 1]);
         assert_eq!([at(&p, 19, 15), at(&p, 0, 16), at(&p, 1, 16), at(&p, 16, 16), at(&p, 19, 17)], [1, 9, 1, 5, 5]);
         assert_eq!(p.new, (0, 18));
+    }
+    #[test]
+    fn another_size() {
+        // And a part that was outside before.
+        let p = after(b"\0\0\0\x02\0\0\0\0\0\x1e\0\x05\xff\xff\xff\x21\0\x1d\0\x04\0\x01\0\x01\0\0\0\0\x07\x07\x07\x07").unwrap();
+        assert_eq!((p.w, p.h, at(&p, 29, 4), at(&p, 28, 4), p.new), (30, 5, 7, 0, (0, 5)));
+        assert!(after(b"\0\0\0\x01\0\0\0\0\0\0\0\x05\xff\xff\xff\x21").is_err());
     }
     #[test]
     fn nonsense() {
