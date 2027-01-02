@@ -1121,6 +1121,9 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
     crate::stack::prepare();
     crate::boot::prepare()?;
     host_thread(1 << 20, || kernel().ticker.run());
+    if crate::screen::is_own() {
+        host_thread(1 << 20, || crate::km::display::follow());
+    }
     // Work for this thread may come from the processes it makes.
     let followed = main()?;
     end_when_asked();

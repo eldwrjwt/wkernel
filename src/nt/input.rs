@@ -16,6 +16,7 @@ use crate::{
     kernel::{host_thread, kernel, me},
     lock::{Bell, Mutex},
     ob::{self, Object, tables},
+    screen,
     status::*,
     vm,
 };
@@ -448,6 +449,8 @@ pub fn answer(kind: Kind, code: u32, input: &[u8]) -> Result<Vec<u8>> {
 enum Step {
     Do(Event),
     Sleep(u64),
+    /// The screen gets this size, and so many pixels in an inch.
+    Screen((u32, u32), u32),
     /// Until somebody reads from the device.
     Wait(Kind),
 }
@@ -494,6 +497,7 @@ fn parse(line: &str, screen: (u32, u32)) -> std::result::Result<Option<Step>, &'
         ["wheel", n] => Step::Do(Event::press(WHEEL, amount(n)?)),
         ["hwheel", n] => Step::Do(Event::press(TILT, amount(n)?)),
         ["sleep", n] => Step::Sleep(n.parse().map_err(|_| "not a time in milliseconds")?),
+        ["screen", size] => screen::read(size).map(|(size, dpi)| Step::Screen(size, dpi)).ok_or("not a size")?,
         ["wait", "keyboard"] => Step::Wait(Kind::Keyboard),
         ["wait", "mouse"] => Step::Wait(Kind::Mouse),
         _ => return Err("not known"),
@@ -517,18 +521,23 @@ fn wait(kind: Kind) {
 }
 
 fn follow(path: &str) -> std::io::Result<()> {
-    let screen = &kernel().screen_size;
+    let size = &kernel().screen_size;
     loop {
         // Opening a pipe waits for somebody to write to it.
         let f = std::fs::File::open(path)?;
         let again = f.metadata()?.file_type().is_fifo();
         for (i, line) in BufReader::new(f).lines().enumerate() {
             let line = line?;
-            match parse(&line, screen.now()) {
+            match parse(&line, size.now()) {
                 Ok(None) => {}
                 Ok(Some(Step::Do(e))) => push(e),
                 Ok(Some(Step::Sleep(ms))) => std::thread::sleep(Duration::from_millis(ms)),
                 Ok(Some(Step::Wait(k))) => wait(k),
+                Ok(Some(Step::Screen(size, dpi))) => {
+                    if !screen::change(size, dpi) {
+                        say!("wkernel: input, line {}: the screen changes only with --own-display", i + 1);
+                    }
+                }
                 Err(why) => say!("wkernel: input, line {}: {why}: {line}", i + 1),
             }
         }
@@ -606,10 +615,11 @@ mod tests {
         assert_eq!(parse("", SCREEN), Ok(None));
         assert_eq!(parse(" # nothing", SCREEN), Ok(None));
         assert_eq!(parse("sleep 500", SCREEN), Ok(Some(Step::Sleep(500))));
+        assert_eq!(parse("screen 1080x2340@420", SCREEN), Ok(Some(Step::Screen((1080, 2340), 420))));
         assert_eq!(parse("wait mouse", SCREEN), Ok(Some(Step::Wait(Kind::Mouse))));
         for bad in [
             "key", "key 1e", "key xx down", "key 9e down", "key 0 up", "key e21e up", "key 1e left", "move 1",
-            "move a b", "move by 1", "button top down", "wheel 40000", "sleep -1", "wait window", "jump",
+            "move a b", "move by 1", "button top down", "wheel 40000", "sleep -1", "wait window", "jump", "screen 1x1", "screen",
         ] {
             assert!(parse(bad, SCREEN).is_err(), "{bad}");
         }

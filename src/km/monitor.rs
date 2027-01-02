@@ -1,6 +1,7 @@
-//! The monitor: what is plugged in, and what it says of itself (EDID, from VESA's public
-//! standard). It knows nothing of the driver that asks.
+//! The monitor: what is plugged in, what it says of itself (EDID, from VESA's public standard), and
+//! which one is to take its place. It knows nothing of the driver that asks.
 use crate::lock::Mutex;
+use std::time::{Duration, Instant};
 
 /// A monitor shows one size well. Another size is another monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,9 +70,9 @@ impl Monitor {
     }
 }
 
-/// What is plugged in now.
+/// What is plugged in now, and what is to be, with the time at which somebody said so.
 #[derive(Default)]
-pub struct Plug(Mutex<Option<Monitor>>);
+pub struct Plug(Mutex<Option<Monitor>>, Mutex<Option<(Monitor, Instant)>>);
 impl Plug {
     pub fn now(&self) -> Option<Monitor> {
         *self.0.lock()
@@ -79,11 +80,45 @@ impl Plug {
     pub fn put(&self, m: Option<Monitor>) {
         *self.0.lock() = m;
     }
+    /// The last one counts.
+    pub fn wish(&self, m: Monitor, now: Instant) {
+        *self.1.lock() = Some((m, now));
+    }
+    /// The monitor whose turn it is, or when to ask again. A window that is being made larger wishes
+    /// for many, so there has to be some quiet after one.
+    pub fn next(&self, now: Instant) -> (Option<Monitor>, Option<Instant>) {
+        const QUIET: Duration = Duration::from_millis(200);
+        let mut w = self.1.lock();
+        match *w {
+            Some((m, t)) if t + QUIET <= now => {
+                *w = None;
+                (Some(m).filter(|_| self.now() != Some(m)), None)
+            }
+            Some((_, t)) => (None, Some(t + QUIET)),
+            None => (None, None),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_last_wish_counts_after_some_quiet() {
+        let (p, t) = (Plug::default(), Instant::now());
+        let ms = |n| t + Duration::from_millis(n);
+        let of = |w| Monitor { size: (w, 800), refresh: 60_000, dpi: 0 };
+        p.put(Some(of(1280)));
+        assert_eq!(p.next(t), (None, None));
+        (0..10).for_each(|i| p.wish(of(1000 + i), ms(100 * u64::from(i))));
+        assert_eq!(p.next(ms(1000)), (None, Some(ms(1100))));
+        assert_eq!(p.next(ms(1100)), (Some(of(1009)), None));
+        assert_eq!(p.next(ms(1100)), (None, None));
+        // Away and back again.
+        p.wish(of(1000), t);
+        p.wish(of(1280), t);
+        assert_eq!(p.next(ms(200)), (None, None));
+    }
     #[test]
     fn edid() {
         let m = Monitor { size: (1080, 2340), refresh: 60_000, dpi: 0 };

@@ -370,7 +370,7 @@ fn screen() -> u64 {
         let mut t = tables();
         if at.load(Acquire) == 0 {
             if let Some(fd) = &s.memfd {
-                crate::screen::watch(fd.as_raw_fd(), crate::screen::size(), &pnp().frames);
+                crate::screen::watch(fd.as_raw_fd(), &pnp().frames);
                 kernel().screen.store(fd.as_raw_fd(), Release);
             }
             let id = t.add(Object::Section(s.into()), None);

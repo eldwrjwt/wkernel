@@ -1,6 +1,9 @@
 //! Pictures of the screen, for a host without a display: a PNG file that is written anew when
 //! the screen has changed.
-use crate::kernel::{self, kernel};
+use crate::{
+    kernel::{self, kernel},
+    lock::Mutex,
+};
 use std::{
     ffi::CString,
     os::fd::RawFd,
@@ -17,12 +20,14 @@ const LEAST: (u32, u32) = (640, 480);
 /// A monitor can say no more of itself.
 const MOST: (u32, u32) = (4095, 4095);
 
-/// What the screen measures, in pixels of four bytes: height, width, and whether that is settled. It
-/// is when Windows first asks, and stays so.
+/// What the screen measures, in pixels of four bytes: height, width, whether that is settled, and in which
+/// half of its memory it is. It is settled when Windows first asks. After that only a driver of
+/// ours can change it, once the first pictures of the new size are there.
 #[derive(Default)]
 pub struct Size(AtomicU64);
 impl Size {
     const SETTLED: u64 = 1 << 32;
+    const OTHER: u64 = 1 << 33;
     /// As the command line has it, if it does.
     pub fn given() -> Size {
         let v = GIVEN.load(Relaxed);
@@ -37,6 +42,14 @@ impl Size {
     pub fn now(&self) -> (u32, u32) {
         Self::read(self.0.load(Acquire))
     }
+    /// The same, and where in the screen's memory it begins.
+    pub fn place(&self) -> (usize, (u32, u32)) {
+        let v = self.0.load(Acquire);
+        (Self::half(v), Self::read(v))
+    }
+    fn half(v: u64) -> usize {
+        if v & Self::OTHER == 0 { 0 } else { HALF }
+    }
     fn settle(&self) -> (u32, u32) {
         let v = self.0.load(Acquire);
         if v & Self::SETTLED != 0 {
@@ -45,12 +58,73 @@ impl Size {
         Self::read(self.0.fetch_or(Self::SETTLED, AcqRel))
     }
 }
+/// How much room there is for a size, where it can change.
+const HALF: usize = 4 * 4096 * 4096;
+
+/// Where a driver of ours draws. Pictures of a new size begin in the other half of the memory, and who
+/// looks at the screen goes on with the old one until there is a whole one.
+///
+/// When that is, Windows does not say. The first picture that it gives is said to be all new, and so
+/// is the second, but one of them often has black parts. From the third on they were whole
+/// (observed, with 15 ms between them). If nothing more comes, a while after the first has to do.
+#[derive(Default)]
+pub struct Canvas(Mutex<Drawing>);
+#[derive(Default)]
+struct Drawing {
+    /// As in `Size`.
+    to: u64,
+    pictures: u32,
+    until: Option<Instant>,
+}
+impl Canvas {
+    const WHOLE: u32 = 3;
+    const WHILE: Duration = Duration::from_millis(50);
+
+    /// From now on pictures have this size. Returns what has to be emptied first: where, and how much.
+    pub fn begin(&self, shown: &Size, size: (u32, u32)) -> Option<(usize, usize)> {
+        let v = shown.0.load(Acquire);
+        let same = Size::read(v) == size;
+        let to = if same { v } else { Size::pack(size) | Size::SETTLED | (v ^ Size::OTHER) & Size::OTHER };
+        *self.0.lock() = Drawing { to, ..Default::default() };
+        (!same).then(|| (Size::half(to), HALF))
+    }
+    /// Where to draw, and how large that is.
+    pub fn place(&self) -> (usize, (u32, u32)) {
+        let to = self.0.lock().to;
+        (Size::half(to), Size::read(to))
+    }
+    /// A picture is drawn. True if `tick` has something to wait for now.
+    pub fn drawn(&self, shown: &Size, now: Instant) -> bool {
+        let mut d = self.0.lock();
+        if d.to == shown.0.load(Acquire) {
+            return false;
+        }
+        d.pictures += 1;
+        if d.pictures == Self::WHOLE {
+            d.until = None;
+            shown.0.store(d.to, Release);
+        } else if d.pictures == 1 {
+            d.until = Some(now + Self::WHILE);
+        }
+        d.pictures == 1
+    }
+    /// When to look again whether the time is over.
+    pub fn tick(&self, shown: &Size, now: Instant) -> Option<Instant> {
+        let mut d = self.0.lock();
+        if d.until.is_some_and(|t| t <= now) {
+            d.until = None;
+            shown.0.store(d.to, Release);
+        }
+        d.until
+    }
+}
+
 static GIVEN: AtomicU64 = AtomicU64::new(0);
 static DPI: AtomicU32 = AtomicU32::new(0);
 
 /// WIDTHxHEIGHT, and @DPI if it is known. `None` if it is no such thing, or no size that a screen
 /// may have.
-fn read(text: &str) -> Option<((u32, u32), u32)> {
+pub fn read(text: &str) -> Option<((u32, u32), u32)> {
     let (size, dpi) = text.split_once('@').map_or((text, Some(0)), |(s, d)| (s, d.parse().ok().filter(|d| (40..=1200).contains(d))));
     let (w, h) = size.split_once('x')?;
     let size = (w.parse().ok()?, h.parse().ok()?);
@@ -75,8 +149,11 @@ pub fn size() -> (u32, u32) {
     kernel().screen_size.settle()
 }
 
-/// How many bytes of memory are behind the screen.
+/// How many bytes of memory are behind the screen. Only what is drawn to takes any.
 pub fn room() -> u64 {
+    if is_own() {
+        return 2 * HALF as u64;
+    }
     let (w, h) = size();
     4 * u64::from(w) * u64::from(h)
 }
@@ -88,6 +165,14 @@ pub fn want_own() {
 /// Whether a driver of ours shows the screen, and not BasicDisplay.sys.
 pub fn is_own() -> bool {
     OWN.load(Relaxed)
+}
+
+/// Has Windows change to another size. False if it cannot.
+pub fn change(size: (u32, u32), dpi: u32) -> bool {
+    if is_own() {
+        crate::km::display::change(size, dpi);
+    }
+    is_own()
 }
 
 static FILE: OnceLock<String> = OnceLock::new();
@@ -139,26 +224,31 @@ impl Frames {
     }
 }
 
-/// The screen exists now, as the memory behind `fd`, with so many pixels. `frames` counts what is drawn to it.
-pub fn watch(fd: RawFd, (w, h): (u32, u32), frames: &'static Frames) {
+/// The screen exists now, as the memory behind `fd`. `frames` counts what is drawn to it.
+pub fn watch(fd: RawFd, frames: &'static Frames) {
     let Some(file) = FILE.get() else { return };
-    let size = 4 * w as usize * h as usize;
-    let at = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+    let at = unsafe { libc::mmap(std::ptr::null_mut(), room() as usize, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
     if at == libc::MAP_FAILED {
         return gap!("no memory to watch the screen");
     }
     let at = at as usize;
     let run = move || {
-        let (mut last, mut now) = (vec![], vec![0; size]);
+        let (mut last, mut now) = (((0, 0), vec![]), ((0, 0), vec![]));
         loop {
-            let copy = || unsafe { std::ptr::copy_nonoverlapping(at as *const u8, now.as_mut_ptr(), size) };
+            let copy = || {
+                let (from, (w, h)) = kernel().screen_size.place();
+                let size = 4 * w as usize * h as usize;
+                now.0 = (w, h);
+                now.1.resize(size, 0);
+                unsafe { std::ptr::copy_nonoverlapping((at + from) as *const u8, now.1.as_mut_ptr(), size) }
+            };
             if !frames.look(Duration::from_secs(1), copy) {
                 gap!("a picture of the screen may be of two frames");
             }
             if last != now {
                 last.clone_from(&now);
                 crate::clock::tell(|| "the screen has changed".into());
-                if !save(file, &png(w, h, &last)) {
+                if !save(file, &png(last.0.0, last.0.1, &last.1)) {
                     return gap!("cannot write {file}");
                 }
             }
@@ -279,6 +369,31 @@ mod tests {
         }
         assert_eq!(Size(Size::pack(MOST).into()).now(), MOST);
         assert_eq!(nearest((1080, 9000)), (1080, 4095));
+    }
+    #[test]
+    fn the_old_picture_stays_until_the_new_one_is_whole() {
+        let (shown, c, t) = (Size::default(), Canvas::default(), Instant::now());
+        shown.settle();
+        let ms = |n| t + Duration::from_millis(n);
+        // The size that it has is drawn where it is seen.
+        assert_eq!((c.begin(&shown, USUAL), c.place(), c.drawn(&shown, t)), (None, (0, USUAL), false));
+        let (a, b) = ((1080, 2340), (2340, 1080));
+        assert_eq!((c.begin(&shown, a), c.place(), shown.place()), (Some((HALF, HALF)), (HALF, a), (0, USUAL)));
+        assert_eq!((c.tick(&shown, ms(500)), c.drawn(&shown, t), c.tick(&shown, t)), (None, true, Some(ms(50))));
+        assert_eq!((c.drawn(&shown, ms(15)), shown.now()), (false, USUAL));
+        assert_eq!((c.drawn(&shown, ms(30)), shown.place(), c.tick(&shown, ms(30))), (false, (HALF, a), None));
+        // Another one comes before the first is whole: what is seen stays, and where it is nobody draws.
+        c.begin(&shown, b);
+        assert_eq!((c.place(), c.drawn(&shown, t)), ((0, b), true));
+        assert_eq!((c.begin(&shown, USUAL), c.place(), shown.place()), (Some((0, HALF)), (0, USUAL), (HALF, a)));
+        assert_eq!(c.tick(&shown, ms(60)), None);
+        assert_eq!((c.drawn(&shown, ms(100)), shown.now()), (true, a));
+        assert_eq!((c.tick(&shown, ms(149)), shown.now()), (Some(ms(150)), a));
+        assert_eq!((c.tick(&shown, ms(150)), shown.place()), (None, (0, USUAL)));
+        // And back to what is seen.
+        c.begin(&shown, a);
+        c.drawn(&shown, t);
+        assert_eq!((c.begin(&shown, USUAL), c.place(), c.tick(&shown, ms(999)), shown.place()), (None, (0, USUAL), None, (0, USUAL)));
     }
     #[test]
     fn picture() {

@@ -8,7 +8,7 @@ mod apc;
 mod atom;
 pub mod debug;
 mod dev;
-mod display;
+pub mod display;
 mod ex;
 pub mod image;
 mod heap;

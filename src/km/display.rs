@@ -10,12 +10,22 @@
 //! while Microsoft's own drivers ran here, and is marked as observed.
 use super::{
     ex, io,
+    image,
     miniport::{self, keep, number, text},
     monitor::{Monitor, Plug},
-    pnp, state,
+    pnp, state, work,
 };
-use crate::{screen, status::*, vm};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use crate::{
+    kernel::kernel,
+    lock::Bell,
+    screen::{self, Canvas},
+    status::*,
+    vm,
+};
+use std::{
+    sync::atomic::{AtomicU64, Ordering::*},
+    time::Instant,
+};
 
 pub const SERVICE: &str = "WkDisplay";
 
@@ -24,8 +34,11 @@ pub struct State {
     /// What dxgkrnl has given us to call: DXGKRNL_INTERFACE.
     interface: AtomicU64,
     plug: Plug,
-    /// Where the screen's memory is mapped.
+    /// Where the screen's memory is mapped, and where in it the pictures go.
     memory: AtomicU64,
+    canvas: Canvas,
+    /// There is something for `follow` to do.
+    bell: Bell,
 }
 fn own() -> &'static State {
     &state().display
@@ -59,7 +72,7 @@ fn install(device: &str, class: &str) -> std::result::Result<(), wk_registry::Er
 
 /// Makes the device and its driver, in place of BasicDisplay.sys. dxgkrnl is there.
 pub fn add() {
-    own().plug.put(Some(Monitor { size: screen::size(), refresh: 60_000, dpi: screen::dpi() }));
+    own().plug.put(Some(Monitor { size: screen::size(), refresh: REFRESH, dpi: screen::dpi() }));
     let driver = io::plain_driver(SERVICE, miniport::refuse);
     let device = format!(r"ROOT\{SERVICE}\0000");
     let Ok(class) = pnp::add_display(driver, SERVICE, &device) else { return gap!("no device for the screen") };
@@ -70,10 +83,54 @@ pub fn add() {
     note!("the driver of the screen is registered: {r:#x}");
 }
 
+const REFRESH: u32 = 60_000;
+/// Another monitor is to take the place of this one.
+pub fn change(size: (u32, u32), dpi: u32) {
+    own().plug.wish(Monitor { size, refresh: REFRESH, dpi }, Instant::now());
+    own().bell.ring();
+}
+/// Does what has its time, as long as the system runs.
+pub fn follow() -> ! {
+    let own = own();
+    loop {
+        let (n, now) = (own.bell.count(), Instant::now());
+        let (next, again) = own.plug.next(now);
+        if let Some(m) = next {
+            work::push((image::callable(replug as *const ()), [m.size.0.into(), m.size.1.into(), m.refresh.into(), m.dpi.into()]));
+        }
+        let whole = pnp::frames().draw(|| own.canvas.tick(&kernel().screen_size, now));
+        own.bell.sleep(n, [again, whole].into_iter().flatten().min());
+    }
+}
+extern "efiapi" fn replug(w: u64, h: u64, refresh: u64, dpi: u64) {
+    let m = Monitor { size: (w as u32, h as u32), refresh: refresh as u32, dpi: dpi as u32 };
+    // Windows has not asked yet.
+    if own().interface.load(Acquire) == 0 {
+        return own().plug.put(Some(m));
+    }
+    note!("another monitor: {m:?}");
+    for m in [None, Some(m)] {
+        own().plug.put(m);
+        // DXGK_CHILD_STATUS: StatusConnection, of which child, and whether it is there.
+        let s = [1u32, TARGET, m.is_some().into(), 0];
+        let r = call(INDICATE_CHILD_STATUS, [&raw const s as u64, 0, 0]);
+        if r != SUCCESS {
+            gap!("Windows does not hear of a monitor: {r:#x}");
+        }
+    }
+}
+
 /// The functions of DXGKRNL_INTERFACE that are used, by their places.
+const INDICATE_CHILD_STATUS: u64 = 4;
 const QUERY_VIDPN_INTERFACE: u64 = 18;
 /// Its size, as far as it is used.
 const INTERFACE: u64 = 8 * 19;
+/// Calls a function that takes the handle which the interface has for us, in its second place.
+fn call(what: u64, [a, b, c]: [u64; 3]) -> Status {
+    let i = own().interface.load(Acquire);
+    let (f, handle): (u64, u64) = unsafe { (vm::read(i + 8 * what), vm::read(i + 8)) };
+    super::enter(f, [handle, a, b, c]) as Status
+}
 
 /// By their places in KMDDOD_INITIALIZATION_DATA.
 fn functions() -> [(u64, *const ()); 30] {
@@ -374,10 +431,20 @@ fn modes(handle: u64, pivot: u32) -> std::result::Result<(), Status> {
 extern "efiapi" fn commit(_a: u64, p: u64) -> Status {
     let handle: u64 = unsafe { vm::read(p) };
     match vidpn(handle).and_then(|v| pinned::<SourceMode>(&v, 0, SOURCE)) {
-        Ok(m) => {
-            note!("the screen shows {:?}", m.map(|m| m.size));
+        Ok(Some(m)) => {
+            note!("Windows shows {:?} now", m.size);
+            pnp::frames().draw(|| {
+                let Some((at, n)) = own().canvas.begin(&kernel().screen_size, m.size) else { return };
+                // What was there is of another size. Its memory goes back to the host.
+                let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+                if unsafe { libc::fallocate(kernel().screen.load(Acquire), how, at as i64, n as i64) } != 0 {
+                    gap!("the screen's memory is not emptied");
+                }
+            });
             SUCCESS
         }
+        // Without a monitor. The last picture stays.
+        Ok(None) => SUCCESS,
         Err(e) => e,
     }
 }
@@ -391,10 +458,10 @@ extern "efiapi" fn capability(_a: u64, p: u64) -> Status {
 }
 /// Whoever takes the screen after us gets to know how it is: DXGK_DISPLAY_INFORMATION.
 extern "efiapi" fn release(_a: u64, _target: u32, p: u64) -> Status {
-    let (w, h) = screen::size();
+    let (at, (w, h)) = own().canvas.place();
     unsafe {
         vm::write(p, [w, h, 4 * w, 21]);
-        vm::write(p + 16, pnp::SCREEN);
+        vm::write(p + 16, pnp::SCREEN + at as u64);
         vm::write(p + 24, [TARGET, 0]);
     }
     SUCCESS
@@ -416,8 +483,8 @@ struct Present {
 }
 extern "efiapi" fn present(_a: u64, p: u64) -> Status {
     let d: Present = unsafe { vm::read(p) };
-    let ((w, h), at) = (screen::size(), own().memory.load(Acquire));
-    let (w, h) = (w as i32, h as i32);
+    let (at, (w, h)) = own().canvas.place();
+    let (at, w, h) = (own().memory.load(Acquire) + at as u64, w as i32, h as i32);
     if d.bytes != 4 || d.from == 0 {
         return INVALID_PARAMETER;
     }
@@ -435,6 +502,9 @@ extern "efiapi" fn present(_a: u64, p: u64) -> Status {
                 let from = d.from.wrapping_add_signed(i64::from(y) * i64::from(d.pitch)) + 4 * left as u64;
                 unsafe { vm::copy(at + 4 * (y as u64 * w as u64 + left as u64), from, 4 * (right - left) as usize) };
             }
+        }
+        if own().canvas.drawn(&kernel().screen_size, Instant::now()) {
+            own().bell.ring();
         }
     });
     SUCCESS
