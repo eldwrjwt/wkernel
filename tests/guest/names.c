@@ -50,7 +50,7 @@ API int _snprintf(char *, U64, const char *, ...);
 
 #define ME ((H)-1)
 #define HERE ((H)-2)
-enum { DENIED = 0xC0000022, BAD_LEVEL = 0xC00000A5, THERE = 0xC0000035, MISSING = 0xC0000034, NOWHERE = 0xC000003A, OTHER = 0xC0000024, EXISTS = 0x40000000, TIMEOUT = 0x102, GENERIC_ALL = 1 << 28, READ = 0x80000000 };
+enum { DENIED = 0xC0000022, BAD_LEVEL = 0xC00000A5, ANONYMOUS = 0xC00000A6, THERE = 0xC0000035, MISSING = 0xC0000034, NOWHERE = 0xC000003A, OTHER = 0xC0000024, EXISTS = 0x40000000, TIMEOUT = 0x102, GENERIC_ALL = 1 << 28, READ = 0x80000000 };
 static H out; static int bad;
 static void say(const char *f, U64 a, U64 b, U64 c) {
   char s[200]; IOSB io; int n = _snprintf(s, sizeof s, f, a, b, c);
@@ -191,12 +191,13 @@ void start(void) {
   act(made(0x1000, 1)); IS(opens(L"\\names\\all", 1), 0); IS(opens(L"\\names\\all", 2), DENIED); IS(makes(L"\\names\\low", 3, 0), DENIED); act(0);
   IS(NtOpenProcessToken(ME, 0xF01FF, &h), 0);
   // What the kernel lends a thread is whoever's who opens it first. A token that only tells who
-  // somebody is opens nothing.
-  for (U32 level = 1; level < 3; level++) {
-    QOS q = {12, level, 0, 0}; U64 basic[6]; U32 n, none = level < 2 ? BAD_LEVEL : 0; OA a = {48};
+  // somebody is opens nothing, and one that does not tell it is not to be had itself.
+  for (U32 level = 0; level < 3; level++) {
+    QOS q = {12, level, 0, 0}; U64 basic[6]; U32 n, none = level < 2 ? BAD_LEVEL : 0, first = level ? 0 : ANONYMOUS; OA a = {48};
     IS(NtQueryInformationThread(HERE, 0, basic, 48, &n), 0); IS(NtImpersonateThread(HERE, HERE, &q), 0);
-    IS(NtOpenThreadToken(HERE, 0x20008, 0, &h), 0); IS(NtOpenThreadToken(HERE, 0x20008, 0, &h), none); IS(NtOpenThreadToken(HERE, 0xF01FF, 1, &h), 0);
+    IS(NtOpenThreadToken(HERE, 0x20008, 0, &h), first); IS(NtOpenThreadToken(HERE, 0x20008, 0, &h), level ? none : ANONYMOUS); IS(NtOpenThreadToken(HERE, 0xF01FF, 1, &h), first);
     IS(NtOpenProcess(&h, 0x1000, &a, (U64[]){basic[2], 0}), none); IS(opens(L"\\names\\all", 1), none); IS(NtOpenProcessToken(ME, 8, &h), none);
+    IS(opens(L"\\names\\none", 1), MISSING); IS(reads(L"\\REGISTRY\\MACHINE", 0x20019, 0), none ? DENIED : 0);
     act(0);
   }
 

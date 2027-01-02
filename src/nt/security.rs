@@ -661,8 +661,8 @@ pub fn admit_key(sd: &[u8], want: u32, backup: bool, name: impl Fn() -> String) 
         _ if pieces(sd).is_none() => Err(ACCESS_DENIED),
         _ => may_act(&token).and_then(|()| unsafe { super::access::ask(sd.as_ptr() as u64, &token, want, &mapping("Key")) }),
     };
-    // For keys a privilege that is missing is no answer of its own.
-    let r = r.map_err(|e| if e == PRIVILEGE_NOT_HELD { ACCESS_DENIED } else { e });
+    // For keys neither a privilege that is missing nor a token's level is an answer of its own.
+    let r = r.map_err(|e| if matches!(e, PRIVILEGE_NOT_HELD | BAD_IMPERSONATION_LEVEL) { ACCESS_DENIED } else { e });
     r.or_else(|e| settle(KEYS, format_args!("key {} for {want:#x}", name()), want, e))
 }
 
@@ -701,8 +701,8 @@ pub fn admit_to(x: &Token, want: u32, token: &Token) -> Result<u32> {
 }
 
 /// Whether the caller may pass through the directories to the object `path`, or make one there of
-/// the kind `new`. Nearly everybody has the privilege to pass through all. Those up to `base` were
-/// passed through before.
+/// the kind `new`. Nearly everybody has the privilege to pass through all, which counts at any level.
+/// Those up to `base` were passed through before.
 pub fn pass(t: &mut Tables, path: &str, base: &str, new: Option<&str>) -> Result<()> {
     use rights::directory::*;
     const CHANGE_NOTIFY: u32 = 23;
@@ -711,7 +711,7 @@ pub fn pass(t: &mut Tables, path: &str, base: &str, new: Option<&str>) -> Result
     }
     let token = effective();
     let refused = |e, what, d: &str| settle(OBJECTS, format_args!("to {what} directory {d}"), (), e);
-    if !token.has(CHANGE_NOTIFY) {
+    if !token.enabled(CHANGE_NOTIFY) {
         let base = if path.starts_with(base) { base.len().max(1) } else { 1 };
         for end in path.match_indices('\\').map(|(i, _)| i.max(1)).filter(|i| *i >= base) {
             if let Some(d) = t.lookup(&path[..end]) {

@@ -195,7 +195,7 @@ impl Token {
         self.state.lock().privileges.iter().any(|x| x.0 == privilege)
     }
     /// Whether a privilege is there and enabled.
-    fn enabled(&self, privilege: u32) -> bool {
+    pub fn enabled(&self, privilege: u32) -> bool {
         self.state.lock().privileges.iter().any(|x| x.0 == privilege && x.1 & 2 != 0)
     }
     /// The attributes of the user.
@@ -501,6 +501,9 @@ fn open_thread(cx: &mut Cx, out: usize, flags: u32) -> Result<Status> {
     let thread = super::thread::target(cx.a(0), rights::thread::QUERY_LIMITED)?;
     let t = thread.token.lock().clone().ok_or(NO_TOKEN)?;
     let as_process = cx.d(2) & 0xFF != 0;
+    if t.kind == 2 && t.level == 0 {
+        return Err(CANT_OPEN_ANONYMOUS);
+    }
     let bare = t.kind == 2 && t.security.lock().is_none();
     let (t, access) = if bare {
         let new = t.copy(2, t.level);
