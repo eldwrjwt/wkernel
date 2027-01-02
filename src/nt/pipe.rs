@@ -22,7 +22,7 @@ use crate::{
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}},
 };
 
 const SERVER: usize = 0;
@@ -115,6 +115,8 @@ pub struct End {
     pub path: String,
     pub io: Io,
     at: Option<Link>,
+    /// Kept for who asks, though there is none in a pipe.
+    pos: AtomicU64,
 }
 struct Link {
     pipe: Arc<Instance>,
@@ -384,7 +386,7 @@ fn below(path: &str) -> Option<&str> {
 }
 
 fn new_end(cx: &Cx, path: String, options: u32, access: u32, at: Option<Link>) -> Result<()> {
-    let e = End { path, io: Io::new(options), at };
+    let e = End { path, io: Io::new(options), at, pos: AtomicU64::new(0) };
     let flags = Attributes::read(cx.a(2)).handle();
     cx.put(0, ob::create_as(Object::Pipe(e.into()), None, access, flags)?.0);
     Ok(())
@@ -483,7 +485,7 @@ fn connect(i: &Arc<Instance>, a: &Attributes, access: &mut u32, done: &mut Done)
     s.phase = CONNECTED;
     s.turn += 1;
     s.open[CLIENT] = true;
-    s.client = (me().pid, me().session.load(std::sync::atomic::Ordering::Relaxed));
+    s.client = (me().pid, me().session.load(Relaxed));
     s.attributes.retain(|k, _| k.0 == GET_PIPE_ATTRIBUTE);
     // A client starts with a stream that waits, whatever the last one had.
     (s.to[CLIENT].messages, s.to[CLIENT].impatient) = (false, false);
@@ -547,7 +549,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
             open: [true, false],
             to: [queue(inbound, messages, impatient), queue(outbound, false, false)],
             listeners: vec![],
-            server: (me().pid, me().session.load(std::sync::atomic::Ordering::Relaxed)),
+            server: (me().pid, me().session.load(Relaxed)),
             client: (0, 0),
             token: None,
             follows: None,
@@ -984,7 +986,7 @@ pub fn query(cx: &mut Cx, e: &End) -> Result<Status> {
             let n = name();
             b.d(n.encode_utf16().count() as u32 * 2).wide(&n)
         }
-        (14, _) => b.q(0),
+        (14, _) => b.q(e.pos.load(Relaxed)),
         (16, _) => b.d(if e.io.sync { 0x20 } else { 0 }),
         (17, _) => b.d(0),
         (23, Some(l)) => {
@@ -1009,7 +1011,7 @@ pub fn query(cx: &mut Cx, e: &End) -> Result<Status> {
                 .d(l.side as u32 ^ 1)
         }
         (25, Some(_)) => b.zero(16),
-        (41, _) => b.d(e.io.modes.load(std::sync::atomic::Ordering::Relaxed)),
+        (41, _) => b.d(e.io.modes.load(Relaxed)),
         _ => {
             note!("pipe information class {class}");
             return Err(INVALID_PARAMETER);
@@ -1045,6 +1047,16 @@ pub fn set(cx: &mut Cx, e: &End) -> Result<Status> {
                 (s.to[l.side].messages, s.to[l.side].impatient) = (mode == 1, completion == 1);
                 Ok(())
             })?;
+        }
+        (14, _) => {
+            if len < 8 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let to: u64 = unsafe { vm::read(buf) };
+            if !e.io.sync || to >> 63 != 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            e.pos.store(to, Relaxed);
         }
         // Times, collection of remote data, priority hint.
         (4 | 25 | 43, _) => {}

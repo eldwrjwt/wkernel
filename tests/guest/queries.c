@@ -92,6 +92,20 @@ static void files(void) {
   IS(NtCreateFile(&h, 0x100000, &oa, &io, 0, 0, 7, 1, 0x20, 0, 0), 0); IS(NtQueryInformationFile(h, &io, buf, 104, BASIC), 0xC0000022); NtClose(h);
 }
 
+static void pipes(void) {
+  for (int i = 0; i < 2; i++) {
+    I64 soon = -500000, at[] = {5, -1, 7}; H p; U64 v; IOSB io;
+    named(i ? L"pipe\\queries 2" : L"pipe\\queries 1", 4);
+    IS(NtCreateNamedPipeFile(&p, 0xC0100000, &oa, &io, 3, 2, i ? 0 : 0x20, 0, 0, 0, 1, 4096, 4096, &soon), 0);
+    // A handle whose calls wait has a position, which means nothing.
+    for (int k = 0; k < 3; k++) {
+      IS(NtSetInformationFile(p, &io, at + k, 8, 14), i || at[k] < 0 ? 0xC000000D : 0);
+      of(p, 14, &v, 8); IS(v, i ? 0 : k == 2 ? 7 : 5);
+    }
+    IS(NtSetInformationFile(p, &io, at, 4, 14), 0xC0000004); NtClose(p);
+  }
+}
+
 static void identifiers(void) {
   U64 at, next, now; U32 n, sequence, again; B node[6], same[6];
   NtQuerySystemTime(&now); IS(NtAllocateUuids(&at, &n, &sequence, node) >> 30 & 2, 0); IS(n, 10000); IS(at < now && now - at < 20000000, 1);
@@ -122,7 +136,7 @@ static void list(void) {
 }
 
 void start(void) {
-  files(); identifiers(); list();
+  files(); pipes(); identifiers(); list();
   text(bad ? "FAILED\r\n" : "all passed\r\n");
   ExitProcess(bad);
 }
