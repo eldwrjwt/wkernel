@@ -525,7 +525,7 @@ struct CommandListTable {
   void (*close)(CommandList *);
   void (*reset)(CommandList *, const ResetCommandList *);
   void (*draw)(CommandList *, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance);
-  void *draw_indexed;
+  void (*draw_indexed)(CommandList *, uint32_t indices, uint32_t instances, uint32_t first_index, int32_t add, uint32_t first_instance);
   void (*dispatch)(CommandList *, uint32_t x, uint32_t y, uint32_t z);
   // The same view in the heap that shaders see, and in another.
   void (*clear_unordered_uint)(CommandList *, uint64_t seen, size_t descriptor, Resource *, const uint32_t *values, uint32_t count, const Rect *);

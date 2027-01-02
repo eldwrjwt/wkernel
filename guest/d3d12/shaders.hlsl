@@ -214,3 +214,23 @@ float4 sees_depth(float4 place : SV_Position) : SV_Target {
   if (at.y < 32) return float4(depth_plane.Load(int3(at * 2 % 64, 0)), stencil_plane.Load(int3(at * 2 % 64, 0)).g / 16.0, 0, 1);
   return float4(depths.Load(int4(at % 32, 0, 0)), depths.Load(int4(at % 32, 1, 0)), depths.Load(int4(at % 32, 2, 0)), 1);
 }
+
+struct Corner {
+  float2 place : PLACE;
+  float4 color : COLOR;
+  float3 where_and_size : EACH;    // one for each instance
+  float4 tint : TINT;              // one for two
+  uint id : SV_VertexID;
+  uint instance : SV_InstanceID;
+};
+struct Mixed {
+  float4 place : SV_Position;
+  float4 color : COLOR;
+};
+Mixed corners(Corner c) {
+  Mixed m;
+  m.place = float4(c.place * c.where_and_size.z + c.where_and_size.xy, 0.5, 1);
+  m.color = c.color * c.tint + float4(c.id % 3, c.instance, c.id % 2, 0) * 0.125;
+  return m;
+}
+float4 mixed(Mixed m) : SV_Target { return m.color; }

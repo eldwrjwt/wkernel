@@ -194,6 +194,9 @@ template <class X> struct DriverWay {
     void ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource *r, const float *values, UINT count, const D3D12_RECT *rects) {
       x.c.clear_unordered_float(l, g.ptr, c.ptr, resource_of(r), values, count, reinterpret_cast<const ddi::Rect *>(rects));
     }
+    void IASetVertexBuffers(UINT first, UINT count, const D3D12_VERTEX_BUFFER_VIEW *v) { x.c.set_vertex_buffers(l, first, count, reinterpret_cast<const ddi::VertexBufferView *>(v)); }
+    void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *v) { x.c.set_index_buffer(l, reinterpret_cast<const ddi::IndexBufferView *>(v)); }
+    void DrawIndexedInstanced(UINT indices, UINT instances, UINT first, INT add, UINT first_instance) { x.c.draw_indexed(l, indices, instances, first, add, first_instance); }
     void DrawInstanced(UINT vertices, UINT instances, UINT first, UINT first_instance) { x.c.draw(l, vertices, instances, first, first_instance); }
   };
 
@@ -287,7 +290,14 @@ template <class X> struct DriverWay {
       p.depth_stencil = x.make(s, t.depth_stencil_state_size, t.create_depth_stencil_state, t.destroy_depth_stencil_state);
     }
     p.target_count = desc.NumRenderTargets, p.target_formats[0] = desc.RTVFormats[0], p.depth_format = desc.DSVFormat;
-    p.layout = x.make(ddi::CreateElementLayout{nullptr, 0}, t.element_layout_size, t.create_element_layout, t.destroy_element_layout);
+    // The compiler gives each element a register, in their order.
+    std::vector<ddi::InputElement> elements;
+    for (UINT i = 0; i < desc.InputLayout.NumElements; i++) {
+      const D3D12_INPUT_ELEMENT_DESC &e = desc.InputLayout.pInputElementDescs[i];
+      elements.push_back({e.InputSlot, e.AlignedByteOffset, uint32_t(e.Format), uint32_t(e.InputSlotClass), e.InstanceDataStepRate, i});
+    }
+    p.strip_cut = desc.IBStripCutValue;
+    p.layout = x.make(ddi::CreateElementLayout{elements.data(), uint32_t(elements.size())}, t.element_layout_size, t.create_element_layout, t.destroy_element_layout);
     p.vertex = x.shader(static_cast<const unsigned char *>(desc.VS.pShaderBytecode), root, t.create_vertex_shader);
     if (desc.PS.pShaderBytecode) p.pixel = x.shader(static_cast<const unsigned char *>(desc.PS.pShaderBytecode), root, t.create_pixel_shader);
     return reinterpret_cast<ID3D12PipelineState *>(x.make(p, t.pipeline_state_size, t.create_pipeline_state, t.destroy_pipeline_state));

@@ -401,6 +401,9 @@ void close(CommandList *l) {
 void draw(CommandList *l, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance) {
   l->p->DrawInstanced(vertices, instances, first_vertex, first_instance);
 }
+void draw_indexed(CommandList *l, uint32_t indices, uint32_t instances, uint32_t first_index, int32_t add, uint32_t first_instance) {
+  l->p->DrawIndexedInstanced(indices, instances, first_index, add, first_instance);
+}
 void dispatch(CommandList *l, uint32_t x, uint32_t y, uint32_t z) { l->p->Dispatch(x, y, z); }
 template <auto F, class T>
 void clear_unordered(CommandList *l, uint64_t seen, size_t descriptor, Resource *r, const T *values, uint32_t count, const Rect *rects) {
@@ -684,6 +687,7 @@ CommandListTable make_command_list_table() {
   t.close = close;
   t.reset = reset;
   t.draw = draw;
+  t.draw_indexed = draw_indexed;
   t.dispatch = dispatch;
   t.clear_unordered_uint = clear_unordered<&ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint, uint32_t>;
   t.clear_unordered_float = clear_unordered<&ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat, float>;

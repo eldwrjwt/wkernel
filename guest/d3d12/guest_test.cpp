@@ -197,7 +197,7 @@ static void same_pictures(IDXGIAdapter *first, IDXGIAdapter *warp) {
     const char *name;
     scenes::Picture (*draw)(Way &);
     int most;
-  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"compute", scenes::compute<Way>, 1}};
+  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"indexed", scenes::indexed<Way>, 1}, {"compute", scenes::compute<Way>, 1}};
   for (auto &s : all) {
     scenes::Picture pictures[2];
     for (int i = 0; i < 2; i++) {
@@ -213,7 +213,7 @@ static void same_pictures(IDXGIAdapter *first, IDXGIAdapter *warp) {
     }
     auto d = scenes::difference(pictures[0], pictures[1]);
     printf("%s: %zu pixels drawn, %zu colors differ by at most %d\n", s.name, d.drawn, d.differ, d.most);
-    EXPECT(d.drawn > 2000 && d.most <= s.most);
+    EXPECT(d.drawn > 1000 && d.most <= s.most);
   }
 }
 

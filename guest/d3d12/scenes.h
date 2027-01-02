@@ -508,6 +508,70 @@ template <class W> Picture depth(W &w) {
   return s.finish();
 }
 
+// Grids as lists and strips of triangles, with indices of both sizes, and buffers that move on with the instances.
+template <class W> Picture indexed(W &w) {
+  Stage s(w);
+  constexpr uint32_t WIDE = 5; // points in a row
+  struct Point {
+    float place[2];
+    uint32_t color;
+  } points[WIDE * WIDE];
+  for (uint32_t i = 0; i < WIDE * WIDE; i++) points[i] = {{float(i % WIDE) / 4, float(i / WIDE) / 4}, 0xff000000 | i * 9 | (255 - i * 7) << 8 | i * 37 % 256 << 16};
+  float places[][3] = {{9, 9, 9}, {-0.95f, 0.05f, 0.6f}, {-0.3f, 0.1f, 0.55f}, {0.3f, 0.2f, 0.65f}, {-0.9f, -0.95f, 0.85f}, {0.05f, -0.9f, 0.8f}};
+  float tints[][4] = {{9, 9, 9, 9}, {1, 0.75f, 0.5f, 1}, {0.5f, 1, 0.75f, 1}, {0.75f, 0.5f, 1, 1}, {1, 1, 0.25f, 1}, {0.25f, 1, 1, 1}};
+  // A program may count from another point, also from before the first.
+  constexpr int BEFORE = 5;
+  std::vector<uint16_t> list(4, 9999), strip;
+  std::vector<uint32_t> long_strip;
+  for (uint32_t y = 0; y + 1 < WIDE; y++) {
+    for (uint32_t x = 0; x < WIDE; x++) {
+      uint32_t at = y * WIDE + x;
+      if (x + 1 < WIDE && (x + y) % 4 != 3)
+        for (uint32_t i : {at, at + WIDE, at + 1, at + 1, at + WIDE, at + WIDE + 1}) list.push_back(uint16_t(i + BEFORE));
+      strip.push_back(uint16_t(at)), strip.push_back(uint16_t(at + WIDE));
+      long_strip.push_back(at + 1000000), long_strip.push_back(at + WIDE + 1000000);
+      if (x == y) strip.push_back(0xffff), long_strip.push_back(~0u);
+    }
+    strip.push_back(0xffff), long_strip.push_back(~0u);
+  }
+  uint64_t start = w.address(s.up);
+  auto buffer = [&](const auto &data, size_t bytes, size_t stride) { return D3D12_VERTEX_BUFFER_VIEW{start + s.put(data, bytes), UINT(bytes), UINT(stride)}; };
+  D3D12_VERTEX_BUFFER_VIEW buffers[] = {buffer(points, sizeof points, sizeof *points), buffer(places, sizeof places, sizeof *places), buffer(tints, sizeof tints, sizeof *tints)};
+  auto indices = [&](const auto &data, DXGI_FORMAT format) {
+    uint32_t bytes = uint32_t(data.size() * sizeof data[0]);
+    return D3D12_INDEX_BUFFER_VIEW{start + s.put(data.data(), bytes), bytes, format};
+  };
+  auto of_list = indices(list, DXGI_FORMAT_R16_UINT), of_strip = indices(strip, DXGI_FORMAT_R16_UINT), of_long_strip = indices(long_strip, DXGI_FORMAT_R32_UINT);
+
+  D3D12_INPUT_ELEMENT_DESC elements[] = {{"PLACE", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                                         {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                                         {"EACH", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1},
+                                         {"TINT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2}};
+  auto *root = w.root({0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+  auto desc = s.pipeline(root, BYTES(corners_shader), BYTES(mixed_shader));
+  desc.InputLayout = {elements, 4};
+  auto *whole = w.pipeline(desc);
+  desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+  auto *cut = w.pipeline(desc);
+  desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+  auto *long_cut = w.pipeline(desc);
+
+  s.begin_drawing();
+  w.l->SetGraphicsRootSignature(root);
+  w.l->IASetVertexBuffers(0, 3, buffers);
+  w.l->IASetIndexBuffer(&of_list);
+  w.l->SetPipelineState(whole);
+  w.l->DrawIndexedInstanced(UINT(list.size()) - 4, 3, 4, -BEFORE, 1);
+  w.l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  w.l->IASetIndexBuffer(&of_strip);
+  w.l->SetPipelineState(cut);
+  w.l->DrawIndexedInstanced(UINT(strip.size()), 1, 0, 0, 4);
+  w.l->IASetIndexBuffer(&of_long_strip);
+  w.l->SetPipelineState(long_cut);
+  w.l->DrawIndexedInstanced(UINT(long_strip.size()), 1, 0, -1000000, 5);
+  return s.finish();
+}
+
 // As a file that common programs show, for who wants to see it.
 inline void save(const Picture &p, const char *directory, const char *name, const char *who) {
   char path[300];

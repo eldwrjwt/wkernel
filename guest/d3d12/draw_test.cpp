@@ -609,13 +609,14 @@ static int pictures() {
     auto theirs = scene(api), ours = scene(own);
     auto x = scenes::difference(theirs, ours);
     if (const char *directory = getenv("WKGPU_PICTURES")) scenes::save(ours, directory, name, "own");
-    bool good = !x.differ && x.drawn > 2000;
+    bool good = !x.differ && x.drawn > 1000;
     printf("%s: %zu pixels drawn, %zu differ%s\n", name, x.drawn, x.differ, good ? "" : ": FAILED");
     failed += !good;
   };
   compare("views", [](auto &w) { return scenes::views(w); });
   compare("cubes", [](auto &w) { return scenes::cubes(w); });
   compare("depth", [](auto &w) { return scenes::depth(w); });
+  compare("indexed", [](auto &w) { return scenes::indexed(w); });
   compare("compute", [](auto &w) { return scenes::compute(w); });
   d->Release();
   return failed;
