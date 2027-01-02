@@ -236,6 +236,8 @@ pub fn nt_continue(cx: &mut Cx) -> Result<Status> {
         super::thread::deliver_apc(cx.frame);
     }
     super::hybrid::given();
+    #[cfg(target_arch = "aarch64")]
+    arch::told();
     Ok(SUCCESS)
 }
 

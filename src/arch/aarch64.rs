@@ -16,6 +16,7 @@ pub use entry::*;
 mod across;
 
 mod ordered;
+pub use ordered::told;
 
 mod access;
 pub use access::*;

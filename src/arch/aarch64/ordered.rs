@@ -1,14 +1,17 @@
 //! Loads and stores that are ordered with others and cross a boundary of 16 bytes. Translators use
 //! them for all that x86 does in order. Where the processor can do that like any other access,
 //! Windows has it do so (nAA in SCTLR_EL1, which needs FEAT_LSE2), and a translator does not expect
-//! an exception. Linux leaves that off, so they fault, and are carried out here.
+//! an exception. Linux leaves that off, so they fault, and are carried out here. Only of places where
+//! that happens often it gets to hear.
 use super::{super::Load, Frame};
-use crate::{guard::guarded, status::Status, vm};
+use crate::{guard::guarded, kernel, lock::Mutex, nt::hybrid, status::Status, vm};
 use std::{
+    collections::BTreeMap,
     sync::{
         LazyLock,
-        atomic::{Ordering::SeqCst, fence},
+        atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}, fence},
     },
+    time::{Duration, Instant},
 };
 
 /// Whether the processor could do it.
@@ -34,13 +37,99 @@ fn decode(i: u32) -> Option<Ordered> {
     Some((Load { to: (i & 31) as usize, size, width, signed: kind > 1, len: 4 }, offset, kind == 0))
 }
 
+/// A fault costs more than a thousand ordinary accesses. So after this many at one place the
+/// translator is told after all: it replaces the instruction by others when it has heard of it 256
+/// times.
+const HOT: u64 = 256;
+const TIMES: u32 = 256;
+/// Places and how often they have faulted, in the upper 16 bits. Of those that fall together the
+/// most frequent one stays.
+static COUNTS: [AtomicU64; 1 << 15] = [const { AtomicU64::new(0) }; 1 << 15];
+
+/// What the translator of a process was told. When it replaces an instruction it looks at all
+/// places that it has heard of, and ends the process if it has marked one itself meanwhile, with a
+/// `brk`, as code that the program has changed. So it hears of no more once that has happened, and
+/// of one at a time.
+struct Told {
+    pid: u32,
+    /// The thread that has an exception now, and since when.
+    by: u32,
+    since: Option<Instant>,
+    /// Places where nothing has been replaced yet: the instruction, and how often it was told.
+    open: BTreeMap<u64, (u32, u32)>,
+    over: bool,
+}
+static TOLD: Mutex<Told> = Mutex::new(Told::new(0));
+
+impl Told {
+    const fn new(pid: u32) -> Self {
+        Told { pid, by: 0, since: None, open: BTreeMap::new(), over: false }
+    }
+    /// Whether the thread is to tell it of the instruction `i` at `pc`.
+    fn tells(&mut self, tid: u32, pc: u64, i: u32) -> bool {
+        // A thread can also go on in another way than by the call for it.
+        let busy = self.by != 0 && self.by != tid && self.since.is_some_and(|s| s.elapsed() < Duration::from_millis(5));
+        if self.over || busy {
+            return false;
+        }
+        self.open.retain(|at, (was, _)| {
+            let is = guarded(|| unsafe { vm::read::<u32>(*at) });
+            self.over |= is.is_ok_and(|is| is >> 21 == 0xD420_0000 >> 21);
+            is == Ok(*was)
+        });
+        let times = &mut self.open.entry(pc).or_insert((i, 0)).1;
+        *times += 1;
+        // If it does not want to, it is not asked for ever.
+        self.over |= *times > 2 * TIMES;
+        (self.by, self.since) = (if self.over { 0 } else { tid }, Some(Instant::now()));
+        !self.over
+    }
+}
+
+/// Counts a fault at `pc`, and whether it is a place with many.
+fn is_hot(pc: u64) -> bool {
+    let c = &COUNTS[(pc >> 2) as usize % COUNTS.len()];
+    let old = c.load(Relaxed);
+    let (place, n) = (old << 16 >> 16, old >> 48);
+    if place == pc && n == HOT {
+        return true;
+    }
+    let (place, n) = if place == pc || n == 0 { (pc, n + 1) } else { (place, n - 1) };
+    c.store(n << 48 | place, Relaxed);
+    false
+}
+fn tell(pc: u64, i: u32) -> bool {
+    if !hybrid::translates() || !is_hot(pc) {
+        return false;
+    }
+    let pid = kernel::me().pid as u32;
+    let mut t = TOLD.lock();
+    if t.pid != pid {
+        *t = Told::new(pid);
+    }
+    t.tells(kernel::tid(), pc, i)
+}
+/// The calling thread goes on after an exception.
+pub fn told() {
+    if hybrid::translates() {
+        let mut t = TOLD.lock();
+        if t.by == kernel::tid() {
+            t.by = 0;
+        }
+    }
+}
+
 impl Frame {
     /// At a fault for an address that is not aligned: carries out such a load or store, or says why
-    /// and where the memory cannot be accessed. `refuse` can say so for a store before. `None` for the
-    /// others, which are exclusive or atomic and want their alignment from every processor.
+    /// and where the memory cannot be accessed. `refuse` can say so for a store before. `None` for
+    /// one that the translator is to replace, and for the others, which are exclusive or atomic and
+    /// want their alignment from every processor.
     pub fn finish_ordered(&mut self, refuse: impl Fn(u64) -> Option<Status>) -> Option<Result<(), (Status, u64)>> {
         let i = guarded(|| unsafe { vm::read::<u32>(self.pc()) }).ok().filter(|_| *CAN)?;
         let (l, offset, store) = decode(i)?;
+        if tell(self.pc(), i) {
+            return None;
+        }
         let base = (i >> 5 & 31) as usize;
         let at = if base == 31 { self.sp() } else { self.x(base) }.wrapping_add_signed(offset);
         let last = at.wrapping_add(u64::from(l.size) - 1);
@@ -101,5 +190,39 @@ mod tests {
         for i in [0x1940_02A0, 0xB821_0062, 0xC85F_FC02, 0xB940_02A0, 0xB840_12A0, 0xF862_6820] {
             assert!(decode(i).is_none(), "{i:x}");
         }
+    }
+
+    #[test]
+    fn what_a_translator_hears() {
+        let mut code = [0x9940_02A0u32; 4];
+        let at = |code: &[u32; 4], i: usize| &raw const code[i] as u64;
+        let (a, b, c) = (at(&code, 0), at(&code, 1), at(&code, 2));
+        let mut t = Told::new(1);
+        for _ in 0..TIMES {
+            assert!(t.tells(5, a, code[0]));
+        }
+        // Another thread waits until this one is done.
+        assert!(!t.tells(6, b, code[1]));
+        t.by = 0;
+        // That one has been replaced, and is forgotten.
+        unsafe { (&raw mut code[0]).write_volatile(0x97FD_564D) };
+        assert!(t.tells(6, b, 0x9940_02A0));
+        assert_eq!(t.open.keys().copied().collect::<Vec<_>>(), [b]);
+        // This one is marked: from then on it hears nothing.
+        unsafe { (&raw mut code[1]).write_volatile(0xD43E_01C0) };
+        assert!(!t.tells(6, c, 0x9940_02A0) && t.over);
+        assert!(!t.tells(6, c, 0x9940_02A0));
+        // One that is never replaced ends it too.
+        let mut t = Told::new(1);
+        assert_eq!((0..2000).filter(|_| t.tells(5, c, 0x9940_02A0)).count(), 2 * TIMES as usize);
+    }
+
+    #[test]
+    fn places_with_many() {
+        let (a, b) = (0x10_0000_0000, 0x10_0000_0000 + 4 * COUNTS.len() as u64);
+        assert!((0..HOT).all(|_| !is_hot(a)) && is_hot(a));
+        // Others at the same number have to come as often first.
+        assert!((0..HOT).all(|_| !is_hot(b)));
+        assert!((0..HOT).all(|_| !is_hot(b)) && is_hot(b));
     }
 }
