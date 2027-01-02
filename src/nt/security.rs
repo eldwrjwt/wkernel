@@ -69,6 +69,16 @@ pub fn acl(revision: u8, entries: &[(u8, u8, Vec<u8>)]) -> Vec<u8> {
     b.0
 }
 
+/// The list with one more entry, which grants `mask` to `who`. One that restricts nobody stays.
+pub fn with(list: &[u8], who: &Sid, mask: u32) -> Vec<u8> {
+    if list.is_empty() {
+        return vec![];
+    }
+    let one = Blob::default().d(mask).0.into_iter().chain(who.iter().copied()).collect();
+    let all = entries(list).into_iter().map(|(k, f, b)| (k, f, b.to_vec())).chain([(0, 0, one)]);
+    acl(list[0], &all.collect::<Vec<_>>())
+}
+
 /// GENERIC_MAPPING of a kind of object.
 pub fn mapping(kind: &str) -> Mapping {
     match kind {
@@ -206,17 +216,16 @@ impl Descriptor {
 }
 
 /// The label of something that `token` makes, if it gets one by itself. Processes, threads and tokens
-/// always do, as high as `level`, and the first two are not to be read from below either.
+/// always do, that of `level`, and the first two are not to be read from below either.
 fn label(kind: &str, token: &Token, level: u32) -> Option<Vec<u8>> {
-    const HIGH: u32 = 0x3000;
     const MEDIUM: u32 = 0x2000;
     const LABEL: u8 = 0x11;
     const NO_WRITE_UP: u32 = 1;
     const NO_READ_UP: u32 = 2;
     let own = token.state.lock().integrity;
     let (level, policy) = match kind {
-        "Process" | "Thread" => (level.min(HIGH), NO_WRITE_UP | NO_READ_UP),
-        "Token" => (level.min(HIGH), NO_WRITE_UP),
+        "Process" | "Thread" => (level, NO_WRITE_UP | NO_READ_UP),
+        "Token" => (level, NO_WRITE_UP),
         _ if own < MEDIUM => (own, NO_WRITE_UP),
         _ => return None,
     };
@@ -493,11 +502,11 @@ mod tests {
     fn a_process_is_its_users_and_labelled() {
         let user = Token::system();
         let d = of_subject("Process", 0, &user, 0x4000);
-        // Generic rights of the token's list are those of a process, and the label is high at most.
+        // Generic rights of the token's list are those of a process.
         let list = entries(d.dacl.as_ref().unwrap()).iter().map(|e| e.2[..4].to_vec()).collect::<Vec<_>>();
         assert_eq!(list, [0x1F_FFFFu32.to_le_bytes(), 0x12_1411u32.to_le_bytes()]);
         let label = entries(d.sacl.as_ref().unwrap())[0];
-        assert_eq!((label.0, &label.2[..4], &label.2[12..]), (0x11, &[3, 0, 0, 0][..], &0x3000u32.to_le_bytes()[..]));
+        assert_eq!((label.0, &label.2[..4], &label.2[12..]), (0x11, &[3, 0, 0, 0][..], &0x4000u32.to_le_bytes()[..]));
         let may = |t: &Token, want| super::super::access::granted(&d, t, want, &mapping("Process"));
         assert_eq!(may(&user, 0x1F_FFFF), Ok(0x1F_FFFF));
         // Another user, and the same one with little trust: no more than what may be executed.
@@ -506,6 +515,17 @@ mod tests {
         assert_eq!(may(&other, 0x1000), Err(ACCESS_DENIED));
         user.state.lock().integrity = 0x1000;
         assert_eq!((may(&user, 0x1000), may(&user, 0x10), may(&user, 0x20)), (Ok(0x1000), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
+    }
+
+    #[test]
+    fn a_list_gets_one_more_entry() {
+        let t = Token::system();
+        let old = t.state.lock().dacl.clone();
+        let new = with(&old, &sid(15, &[2, 7]), 1 << 28);
+        let (old, all) = (entries(&old), entries(&new));
+        assert_eq!((old.len(), all.len(), &all[..2]), (2, 3, &old[..]));
+        assert_eq!((all[2].2[..4].to_vec(), &all[2].2[4..]), (0x1000_0000u32.to_le_bytes().to_vec(), &sid(15, &[2, 7])[..]));
+        assert!(with(&[], &sid(15, &[2, 7]), 1).is_empty());
     }
 
     #[test]

@@ -670,8 +670,13 @@ fn confine(cx: &mut Cx) -> Result<Status> {
         }
         i as u32 + 1
     };
-    let new = Token { package: Some(Package { sid, number, capabilities }), ..t.copy(t.kind, t.level) };
-    new.state.lock().integrity = LOW;
+    let new = Token { package: Some(Package { sid: sid.clone(), number, capabilities }), ..t.copy(t.kind, t.level) };
+    {
+        // What the app makes is the app's too, such as its own process.
+        let mut s = new.state.lock();
+        s.integrity = LOW;
+        s.dacl = super::security::with(&s.dacl, &sid, 1 << 28);
+    }
     cx.put(0, ob::create_as(Object::Token(new.into()), None, cx.d(2), flags)?.0);
     Ok(SUCCESS)
 }

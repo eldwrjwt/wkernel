@@ -11,9 +11,10 @@ typedef struct { void *sid; U64 attributes; } WHO;
 typedef struct { U32 len, level; char tracking, effective; } QOS;
 typedef struct { U64 len; H root; void *name; U64 flags; void *sd; QOS *qos; } OA;
 typedef struct { U32 n; struct { U32 id, high, attributes; } p[1]; } RIGHTS;
-typedef struct { char pad[0x20]; H in, out; } PARAMS;
+typedef struct { char pad[0x20]; H in, out; char rest[0x40]; USTR cmd; } PARAMS;
 typedef struct { char pad[0x20]; PARAMS *params; } PEB;
 typedef struct { U64 size, basic[6], flags; } EXTENDED;
+typedef struct { U64 len; H process, thread; char rest[0x50]; } MADE;
 #define API __declspec(dllimport)
 API NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
 API NT NtCreateToken(H *, U32, OA *, U32, U64 *, U64 *, WHO *, void *, void *, void *, void *, void *, void *);
@@ -22,6 +23,8 @@ API NT NtOpenThread(H *, U32, OA *, U64 *);
 API NT NtOpenProcessToken(H, U32, H *);
 API NT NtDuplicateToken(H, U32, OA *, U32, U32, H *);
 API NT NtFilterToken(H, U32, void *, void *, void *, H *);
+API NT NtCreateLowBoxToken(H *, H, U32, OA *, void *, U32, void *, U32, void *);
+API NT NtQueryInformationToken(H, U32, void *, U32, U32 *);
 API NT NtSetInformationToken(H, U32, void *, U32);
 API NT NtSetInformationThread(H, U32, void *, U32);
 API NT NtQueryInformationThread(H, U32, void *, U32, U32 *);
@@ -34,9 +37,13 @@ API NT NtDuplicateObject(H, H, H, H *, U32, U32, U32);
 API NT NtCreateEvent(H *, U32, OA *, U32, U32);
 API NT NtSetEvent(H, U32 *);
 API NT NtWaitForSingleObject(H, U32, long long *);
+API NT NtResumeThread(H, void *);
 API NT NtSuspendThread(H, U32 *);
 API NT NtTerminateProcess(H, NT);
 API NT NtClose(H);
+API NT RtlCreateUserThread(H, void *, int, U32, U64, U64, void *, void *, H *, U64 *);
+API NT RtlCreateProcessParametersEx(void **, USTR *, USTR *, USTR *, USTR *, void *, USTR *, USTR *, USTR *, USTR *, U32);
+API NT RtlCreateUserProcess(USTR *, U32, void *, void *, void *, H, U32, H, H, MADE *);
 API PEB *RtlGetCurrentPeb(void);
 API int _snprintf(char *, U64, const char *, ...);
 
@@ -53,6 +60,7 @@ static void check(int line, U64 got, U64 want) { if (got != want) { bad++; say("
 #define IS(a, b) check(__LINE__, (U32)(a), (U32)(b))
 
 static U32 system[] = {0x101, 0x05000000, 18}, user[] = {0x501, 0x05000000, 21, 1, 2, 3, 1001}, everyone[] = {0x101, 0x01000000, 0};
+static U32 package[] = {0x801, 0x0F000000, 2, 1, 2, 3, 4, 5, 6, 7};
 static U32 level[] = {0x101, 0x10000000, 0};
 static QOS full = {12, 2, 0, 0}; static OA plain = {48, 0, 0, 0, 0, &full}; static OA none = {48};
 
@@ -80,11 +88,36 @@ static H made(U32 integrity, U32 debug) {
   IS(NtCreateToken(&t, ALL, &plain, 2, &logon, &never, &who, &groups, &rights, &owner, &owner, &acl, source), 0);
   return t;
 }
+// A process in an app container has every right to itself and to what it makes, as its package is in the
+// default list of its token.
+static void boxed(void) {
+  H t, h; U64 list[64]; U32 n, *acl, *ace;
+  IS(processes(), 0xFFF); IS(threads(), 0x7FF);
+  IS(RtlCreateUserThread(ME, 0, 1, 0, 0, 0, boxed, 0, &h, id), 0); IS(threads(), 0x7FF);
+  IS(NtOpenProcessToken(ME, ALL, &t), 0); IS(NtQueryInformationToken(t, 6, list, sizeof list, &n), 0);
+  acl = (U32 *)list[0]; ace = acl + 2;
+  for (n = acl[1] & 0xFFFF; n > 1; n--) ace += ace[0] >> 18;
+  IS(ace[0], 0x300000); IS(ace[1], 0x10000000);
+  for (n = 0; n < 10; n++) IS(ace[2 + n], package[n]);
+}
+static void contained(H mine) {
+  static const W path[] = L"\\??\\C:\\access.exe", line[] = L"access.exe boxed";
+  USTR image = {sizeof path - 2, sizeof path, path}, dos = {sizeof path - 10, sizeof path - 8, path + 4}, cmd = {sizeof line - 2, sizeof line, line};
+  H box; void *params = 0; MADE m = {sizeof m}; U64 b[6] = {1}; U32 n;
+  IS(NtCreateLowBoxToken(&box, mine, ALL, &none, package, 0, 0, 0, 0), 0);
+  IS(RtlCreateProcessParametersEx(&params, &dos, 0, 0, &cmd, 0, 0, 0, 0, 0, 1), 0);
+  ((PARAMS *)params)->out = out;
+  IS(RtlCreateUserProcess(&image, 0x40, params, 0, 0, 0, 1, 0, box, &m), 0);
+  IS(NtResumeThread(m.thread, 0), 0); IS(NtWaitForSingleObject(m.process, 0, 0), 0);
+  IS(NtQueryInformationProcess(m.process, 0, b, 48, &n), 0); IS(b[0], 0);
+}
 void start(void) {
   U64 basic[6], n64, size = 0x1000; U32 n, old; H mine, t, h, more, event; void *at = 0; EXTENDED e = {64};
   out = RtlGetCurrentPeb()->params->out;
   IS(NtQueryInformationThread(HERE, 0, basic, 48, &n), 0); id[0] = basic[2]; id[1] = basic[3];
+  if (RtlGetCurrentPeb()->params->cmd.len == sizeof L"access.exe boxed" - 2) { boxed(); NtTerminateProcess(ME, bad); }
   IS(NtOpenProcessToken(ME, ALL, &mine), 0);
+  contained(mine);
   // The system itself, and with less integrity: then the label lets it see and end the process, as
   // it only keeps from reading and writing, and the privilege to debug does not help.
   IS(processes(), 0xFFF); IS(threads(), 0x7FF);
@@ -117,7 +150,8 @@ void start(void) {
   act(0); IS(NtSetSecurityObject(ME, 4, empty), 0); empty[4] = 0;
   act(t = made(0x3000, 0)); IS(processes(), 0);
   act(0); IS(NtSetSecurityObject(ME, 4, empty), 0);
-  act(t); IS(processes(), 0xFFF); act(0);
+  // The label counts all the same.
+  act(t); IS(processes(), 0xB01); act(0);
   say(bad ? "FAILED\n" : "all passed\n", 0, 0, 0);
   NtTerminateProcess(ME, bad);
 }
