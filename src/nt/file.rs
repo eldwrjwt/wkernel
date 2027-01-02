@@ -6,7 +6,9 @@ use super::{
     io::{self, Call, Device, Request},
     memory::Landing,
     pipe, put, put_status, redirector, reparse, reply,
+    access::MAXIMUM_ALLOWED,
     rights::{self, file as right},
+    security::spelled,
     ustr, watch,
 };
 use crate::{
@@ -23,6 +25,7 @@ use std::{
     ffi::CString,
     fs::Metadata,
     hash::{Hash, Hasher},
+    io::ErrorKind,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -214,14 +217,19 @@ fn by_name(oa: u64) -> Result<(Metadata, u32)> {
     Ok((m, attributes))
 }
 fn path_of(oa: u64) -> Result<String> {
-    let path = fs::by_letter(Attributes::read(oa).full()?.ok_or(OBJECT_NAME_INVALID)?);
+    let a = Attributes::read(oa);
+    let full = a.full()?.ok_or(OBJECT_NAME_INVALID)?;
+    let base = fs::by_letter(a.base(&full).into());
+    let path = fs::by_letter(full);
     note!("path {path}");
+    file_security::pass(&path, &base)?;
     Ok(path)
 }
 fn at_path(path: &str) -> Result<(PathBuf, Metadata, u32)> {
     let (host, m) = fs::stat(path)?;
     kernel().shares.check(&host, m.as_ref().ok())?;
     let m = m.map_err(from_host)?;
+    file_security::admit(&host, &m, right::READ_ATTRIBUTES, Default::default())?;
     let attributes = shown(&m, catalog::of(&host, &m));
     Ok((host, m, attributes))
 }
@@ -257,8 +265,8 @@ fn all_of(host: &Path, m: &Metadata, attributes: u32, class: u32) -> Blob {
         // A disk, opened with the checks of its file system; then the ids, as FILE_ID_INFORMATION.
         STAT_BASIC => b.d(7).d(0x100).d(0).q(m.dev()).q(m.ino()).q(0),
         // Nothing of Linux is kept with a file.
-        STAT_LX => b.d(file_security::effective_access(host)).zero(24),
-        _ => b.d(file_security::effective_access(host)),
+        STAT_LX => b.d(file_security::effective_access(host, m)).zero(24),
+        _ => b.d(file_security::effective_access(host, m)),
     }
 }
 
@@ -474,6 +482,10 @@ impl Drop for Share {
 }
 
 const DELETE_ON_CLOSE: u32 = 0x1000;
+/// FILE_OPEN_FOR_BACKUP_INTENT
+const BACKUP: u32 = 0x4000;
+/// The rights to replace a file by an empty one.
+const OVERWRITE: u32 = right::WRITE_DATA | 0x10 | right::WRITE_ATTRIBUTES;
 
 /// Whether a file that is there may be opened, as far as its attributes have a say in it:
 /// what is read-only is not written to, and who replaces a hidden or system file has to know that
@@ -481,7 +493,7 @@ const DELETE_ON_CLOSE: u32 = 0x1000;
 fn allowed(now: u32, given: u32, write: bool, replace: bool, options: u32) -> Result<()> {
     let special = now & (catalog::HIDDEN | catalog::SYSTEM);
     match now & catalog::READ_ONLY != 0 {
-        true if write || replace => Err(ACCESS_DENIED),
+        true if write => Err(ACCESS_DENIED),
         true if options & DELETE_ON_CLOSE != 0 => Err(CANNOT_DELETE),
         _ if replace && given & special != special => Err(ACCESS_DENIED),
         _ => Ok(()),
@@ -494,7 +506,10 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     }
     no_transaction()?;
     let mut access = cx.d(1);
-    let path = fs::by_letter(Attributes::read(cx.a(2)).full()?.ok_or(OBJECT_NAME_INVALID)?);
+    let a = Attributes::read(cx.a(2));
+    let full = a.full()?.ok_or(OBJECT_NAME_INVALID)?;
+    let base = fs::by_letter(a.base(&full).into());
+    let path = fs::by_letter(full);
     note!("path {path}");
     if let Some(s) = input::open(cx, &path, options)? {
         return Ok(s);
@@ -514,14 +529,26 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     // What the disk is can be told from the root directory. It is not a file of it.
     let disk = super::disk::is_disk(&path);
     let file = dev.is_none() && !disk;
-    if disk || is_volume(&path) {
+    // These have a descriptor of their own, and not that of the directory.
+    let is_device = dev.is_some() || disk || is_volume(&path);
+    if is_device && dev.is_none() {
         access = super::disk::admit(access)?;
+    }
+    if !is_device {
+        if options & DELETE_ON_CLOSE != 0 && spelled("File", access) & (rights::DELETE | MAXIMUM_ALLOWED) == 0 {
+            return Err(INVALID_PARAMETER);
+        }
+        file_security::pass(&path, &base)?;
+        if access == 0 {
+            return Err(ACCESS_DENIED);
+        }
     }
     let (host, before) = match dev {
         Some(d) => (d.into(), Path::new(d).metadata()),
         None if disk => fs::stat(r"\??\C:\")?,
         None => fs::stat(path.strip_suffix(REPARSE_INDEX).unwrap_or(&path))?,
     };
+    let below_file = before.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotADirectory);
     let before = before.ok();
     let attributes = before.as_ref().filter(|_| file).map_or(0, |m| catalog::of(&host, m));
     if file {
@@ -529,6 +556,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         let trailing = path.ends_with('\\') && before.is_none() && options & 1 == 0;
         match &before {
             _ if trailing => return Err(OBJECT_NAME_INVALID),
+            None if below_file => return Err(OBJECT_PATH_NOT_FOUND),
             None if matches!(disposition, 1 | 4) => return Err(OBJECT_NAME_NOT_FOUND),
             Some(_) if disposition == 2 => return Err(OBJECT_NAME_COLLISION),
             // Who can make something of its data opens the point itself.
@@ -544,26 +572,42 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     }
     let dir = before.as_ref().map_or(options & 1 != 0, Metadata::is_dir);
     let security = if file && before.is_none() {
-        file_security::of_new(Attributes::read(cx.a(2)).security, &host, dir)
+        file_security::of_new(a.security, &host, dir)
     } else {
         None
     };
+    let replace = matches!(disposition, 0 | 4 | 5) && file && !dir;
+    let mut maximum = access & MAXIMUM_ALLOWED != 0;
+    let backup = options & BACKUP != 0;
+    let mut has = match &before {
+        _ if is_device => spelled("File", access),
+        None => file_security::admit_new(&host, dir, access, backup)?,
+        Some(m) => {
+            let write = access & 0x5000_0006 != 0;
+            // What is read-only may be superseded, as another file takes its place.
+            let write = write && !dir || replace && disposition != 0;
+            allowed(attributes, given, write, replace, options)?;
+            let takes = match disposition {
+                _ if !replace => 0,
+                0 => OVERWRITE | rights::DELETE,
+                _ => OVERWRITE,
+            };
+            file_security::admit(&host, m, access, file_security::Way { takes, backup })?
+        }
+    };
+    if maximum && attributes & catalog::READ_ONLY != 0 {
+        has &= !(right::WRITE | right::DELETE_CHILD);
+    }
+    maximum &= has & right::WRITE != 0;
     if dir && before.is_none() {
         std::fs::create_dir(&host).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
     }
-    let read = access & 0xB000_0021 != 0;
-    let write = access & 0x5000_0006 != 0;
-    let replace = matches!(disposition, 0 | 4 | 5) && file && !dir;
-    let mut maximum = access & 0x0200_0000 != 0;
-    let maximum_of_read_only = maximum && attributes & catalog::READ_ONLY != 0;
-    if before.is_some() && file {
-        allowed(attributes, given, write && !dir, replace, options)?;
-        maximum &= attributes & catalog::READ_ONLY == 0;
-    }
+    let read = has & (right::READ_DATA | right::EXECUTE) != 0;
+    let write = has & right::WRITE != 0 && !maximum;
     if options & DELETE_ON_CLOSE != 0 && file && !dir && before.as_ref().is_some_and(super::section::is_mapped) {
         return Err(CANNOT_DELETE);
     }
-    let share_bits = access | if options & DELETE_ON_CLOSE != 0 { 0x1_0000 } else { 0 };
+    let share_bits = has | if options & DELETE_ON_CLOSE != 0 { 0x1_0000 } else { 0 };
     let mask = ShareMask::from(share_bits, share_access);
     let share = |m: &Metadata| Share::acquire(&kernel().shares, m, &host, mask);
     let mut share_guard = before.as_ref().filter(|_| file).map(share).transpose()?;
@@ -602,6 +646,9 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     };
     let gets_empty = before.as_ref().filter(|_| flags & libc::O_TRUNC != 0);
     let still = gets_empty.map(super::section::emptying).transpose()?;
+    if let Some(m) = before.as_ref().filter(|_| replace && attributes & catalog::READ_ONLY != 0) {
+        catalog::change(&host, || host.clone(), m, attributes & !catalog::READ_ONLY).map_err(from_host)?;
+    }
     let mut fd = sys(flags);
     drop(still);
     if fd < 0 && maximum && !write {
@@ -648,7 +695,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         host,
         dir: dir && !disk,
         pos: Mutex::new(0),
-        append: write && access & 0x4000_0006 == 4,
+        append: has & right::WRITE == right::APPEND_DATA,
         shared: ours.is_some(),
         listing: Mutex::new(None),
         watcher: Mutex::new(None),
@@ -664,11 +711,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
             watch::report(watch::MODIFIED, dir, &opened.host);
         }
     }
-    let flags = Attributes::read(cx.a(2)).handle();
-    let mut has = super::security::spelled("File", access);
-    if maximum_of_read_only {
-        has &= !(right::WRITE | right::DELETE_CHILD);
-    }
+    let flags = a.handle();
     cx.put(0, ob::create_as(Object::File(opened.into()), None, has, flags)?.0);
     let info = match (before.is_some(), disposition) {
         (false, _) => 2,
@@ -789,6 +832,9 @@ fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
 /// Host files are read and written at once, whether the guest wants to wait or not.
 fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status, u64)> {
     let (iosb, buf, len) = (cx.a(4), cx.a(5), cx.d(6) as usize);
+    if f.dir {
+        return Err(INVALID_DEVICE_REQUEST);
+    }
     let fd = f.fd.as_raw_fd();
     let mut pos = f.pos.lock();
     let at = place(cx, f, *pos, write)?;
@@ -995,6 +1041,9 @@ fn lock_file(cx: &mut Cx) -> Result<Status> {
     let c = io::begin(cx)?;
     let Object::File(f) = c.object.clone() else { return Err(INVALID_DEVICE_REQUEST) };
     needs(c.access, right::READ_DATA | right::WRITE_DATA)?;
+    if f.dir {
+        return Err(INVALID_PARAMETER);
+    }
     let m = stat(&f)?;
     let l = ByteLock::new(owner(&f), key, start, len, exclusive);
     let locks = &kernel().file_locks;
@@ -1277,6 +1326,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
     })?;
     let host_ok = |r: i32| if r == 0 { Ok(()) } else { Err(host_error()) };
     match class {
+        19 | 20 | 39 if f.dir => return Err(INVALID_PARAMETER),
         4 => {
             let t: [i64; 3] = unsafe { [vm::read(buf), vm::read(buf + 8), vm::read(buf + 16)] };
             let spec = |v: i64| match v {
@@ -1316,6 +1366,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             let w: Vec<u16> =
                 (0..u64::from(n / 2)).map(|i| unsafe { vm::read(buf + 20 + 2 * i) }).collect();
             let name = String::from_utf16_lossy(&w);
+            let moves = root != 0 || name.contains('\\');
             let to = if name.starts_with('\\') && root == 0 {
                 name
             } else if root != 0 {
@@ -1332,9 +1383,16 @@ fn set(cx: &mut Cx) -> Result<Status> {
             if link && f.dir {
                 return Err(FILE_IS_A_DIRECTORY);
             }
+            // A mere name stays in the directory, which nobody is asked about then.
+            if moves {
+                file_security::admit_new(&to, f.dir, rights::DELETE, false)?;
+            }
             if to != from && to.symlink_metadata().is_ok() {
                 if replace & 1 == 0 {
                     return Err(OBJECT_NAME_COLLISION);
+                }
+                if let Ok(m) = to.metadata() {
+                    file_security::admit(&to, &m, rights::DELETE, Default::default())?;
                 }
                 let read_only = |m: Metadata| catalog::of(&to, &m) & catalog::READ_ONLY != 0;
                 if !ignores && to.metadata().is_ok_and(read_only) {

@@ -36,16 +36,21 @@ Processes, threads, tokens and named objects have security descriptors with inte
 one gets what these give to their token, as on Windows: a program with low integrity cannot write to the memory
 of one with more, and only who has the privilege to debug, and high integrity, gets around the descriptor of
 a process. Protected processes give others little more than their name and state. Each call by a handle looks at
-the rights the handle was opened with; for files that is not done yet.
+the rights the handle was opened with.
 
 A new object has the descriptor that its maker gives, or the entries that its directory hands on, or what
 the maker's token says. Names of the kernel itself have those of Windows 11. To pass through a directory without
 the right for it takes a privilege that sandboxes give up, and making something in one takes the right to do so.
 Registry keys have the descriptors of their hives, and new ones inherit in the same way.
+Files have those of the table that came with the image, or what programs gave them since; one that came by another
+way has what its directory hands on. The last ones found are kept by the host's number of the file and its time of
+change, so that opening a file again asks the host nothing more. What the attributes and the directory of a file say
+counts too, as on NTFS: who may list a directory may read the attributes of what is in it.
 What a driver opens by name for a program, as win32k does with window stations and desktops, is not looked at yet.
 
 What is refused can be switched off by kind while it is young (`--refuse`); then it is only logged.
-Files are still opened for everybody, so the sandbox of a browser runs, but does not protect yet.
+Devices, pipes, windows and desktops are still opened for everybody, so the sandbox of a browser runs, but does not
+protect yet.
 
 Our kernel lives in the address space of each guest process. A sandboxed process that runs its own
 machine code to call Linux, or to change the kernel's shared memory, is not stopped by this. So "the
@@ -53,3 +58,14 @@ sandbox protects" will mean against the calls of Windows only, until that border
 A system call instruction in the guest's own code is caught by seccomp and taken for one of Windows; but
 code of the guest can jump into ours, and write to the shared memory, with `--pku` once it has opened
 that lock.
+
+None of what would close the border is begun. Either the kernel stays where it is, and then it takes all of these:
+
+- host calls only from one place in our code that the guest cannot use by jumping into it, and for a sandboxed
+  process only those calls and arguments that it can need; today's filter looks at the address alone;
+- our memory and stacks behind a protection key, in every process and not only with `--pku`, and no instruction
+  that opens the lock in anything the guest may execute, also in what it writes itself.
+
+Or what is shared moves into a helper process, for sandboxed processes at least. These keep no file, memory or right
+of the host's but a channel to the helper, and a filter that allows little else. That needs no protection keys, which
+ARM64 processors mostly lack, but every call that looks at shared state then costs a change of process.

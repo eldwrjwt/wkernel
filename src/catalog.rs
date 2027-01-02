@@ -134,16 +134,14 @@ pub fn short(host: &Path) -> &'static str {
     original(host).map_or("", |e| e.short)
 }
 
-/// The security descriptor that a file came with.
-fn original_security(host: &Path) -> Option<&'static [u8]> {
+/// The security descriptor that a file came with, in one piece.
+pub fn original_security(host: &Path) -> Option<&'static [u8]> {
     original(host).map(|e| e.descriptor).filter(|d| !d.is_empty())
 }
 
-/// The security descriptor of a file that can be reached by `at`, in one piece. `host` tells its
-/// name.
-pub fn security(at: &Path, host: impl Fn() -> PathBuf) -> Option<Vec<u8>> {
-    let own = get(at, SECURITY, MOST).ok();
-    own.or_else(|| TABLE.get().and_then(|_| original_security(&host())).map(<[u8]>::to_vec))
+/// The one that it was given since.
+pub fn own_security(at: &Path) -> Option<Vec<u8>> {
+    get(at, SECURITY, MOST).ok()
 }
 
 pub fn set_security(at: &Path, m: &Metadata, data: &[u8]) -> io::Result<()> {

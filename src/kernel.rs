@@ -55,6 +55,7 @@ pub struct Kernel {
     /// The process that is the local security authority, or 0.
     pub authority: AtomicU32,
     pub names: Mutex<crate::fs::Names>,
+    pub descriptors: crate::nt::file_security::Seen,
     pub images: Mutex<crate::nt::section::Images>,
     pub shares: crate::nt::file::Shares,
     pub file_locks: Arc<crate::nt::file::FileLocks>,
@@ -927,6 +928,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         logons: Mutex::default(),
         authority: AtomicU32::new(0),
         names: Mutex::default(),
+        descriptors: Default::default(),
         images: Mutex::default(),
         shares: Default::default(),
         file_locks: Default::default(),

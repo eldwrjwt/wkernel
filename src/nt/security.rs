@@ -500,17 +500,18 @@ fn directory(t: &Tables, path: &str) -> Option<ObjId> {
 }
 
 /// What is refused; of the rest it is only told.
-static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS | TOKENS | OBJECTS | KEYS);
+static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS | TOKENS | OBJECTS | KEYS | FILES);
 const PROCESSES: u32 = 1;
 const RIGHTS: u32 = 2;
 const TOKENS: u32 = 4;
 const OBJECTS: u32 = 8;
 const KEYS: u32 = 16;
+const FILES: u32 = 64;
 /// Each refusal is told once by each process.
 const TOLD: u32 = 32;
 
 /// `--refuse`: a list of what is refused to who may not have it: processes and threads, tokens, named
-/// objects, keys, and calls by handles without the right.
+/// objects, keys, files, and calls by handles without the right.
 pub fn set_held(list: &str) {
     let bit = |k: &str| match k {
         "processes" => PROCESSES,
@@ -518,6 +519,7 @@ pub fn set_held(list: &str) {
         "tokens" => TOKENS,
         "objects" => OBJECTS,
         "keys" => KEYS,
+        "files" => FILES,
         "told" => TOLD,
         "none" => 0,
         k => {
@@ -581,8 +583,27 @@ fn allowed(t: &mut Tables, id: ObjId) -> u32 {
     if dominates(crate::kernel::me().protection, protection) { !0 } else { rest }
 }
 
+/// The same for a file, which `file_security` decides.
+pub fn settle_file(r: Result<u32>, what: impl Fn() -> String, want: u32) -> Result<u32> {
+    r.or_else(|e| settle(FILES, what(), spelled("File", want), e))
+}
+
+/// The rights that `token` gets by a descriptor in one piece.
+pub fn ask(kind: &str, sd: &[u8], token: &Token, want: u32) -> Result<u32> {
+    if pieces(sd).is_none() {
+        return Err(ACCESS_DENIED);
+    }
+    unsafe { super::access::ask(sd.as_ptr() as u64, token, want, &mapping(kind)) }
+}
+
+/// Whether it goes through all directories without being asked.
+pub fn passes(token: &Token) -> bool {
+    const CHANGE_NOTIFY: u32 = 23;
+    token.enabled(CHANGE_NOTIFY)
+}
+
 /// A token that only tells who somebody is opens nothing.
-fn may_act(token: &Token) -> Result<()> {
+pub fn may_act(token: &Token) -> Result<()> {
     const IMPERSONATION: u32 = 2;
     if token.kind == 2 && token.level < IMPERSONATION { Err(BAD_IMPERSONATION_LEVEL) } else { Ok(()) }
 }
@@ -667,7 +688,7 @@ pub fn admit_key(sd: &[u8], want: u32, backup: bool, name: impl Fn() -> String) 
     }
     let (token, want) = (effective(), want & !VIEWS);
     if backup {
-        return copier(&token).ok_or(ACCESS_DENIED).or_else(|e| settle(KEYS, format_args!("key {} for a backup", name()), want, e));
+        return key_copier(&token).ok_or(ACCESS_DENIED).or_else(|e| settle(KEYS, format_args!("key {} for a backup", name()), want, e));
     }
     let r = match sd {
         _ if want == 0 => Err(ACCESS_DENIED),
@@ -681,13 +702,15 @@ pub fn admit_key(sd: &[u8], want: u32, backup: bool, name: impl Fn() -> String) 
     r.or_else(|e| settle(KEYS, format_args!("key {} for {want:#x}", name()), want, e))
 }
 
-/// What who copies keys may do with them, by his privileges.
-fn copier(token: &Token) -> Option<u32> {
+/// What who copies something may do with it, by his privileges: to read it takes one, to write another.
+pub fn copier(token: &Token, read: u32, write: u32) -> u32 {
     const BACKUP: u32 = 17;
     const RESTORE: u32 = 18;
-    let read = if token.has(BACKUP) { 0x2_0019 | rights::SYSTEM_SECURITY } else { 0 };
-    let write = if token.has(RESTORE) { 0xF_0006 | rights::SYSTEM_SECURITY } else { 0 };
-    Some(read | write).filter(|r| *r != 0)
+    let by = |privilege, rights| if token.has(privilege) { rights | rights::SYSTEM_SECURITY } else { 0 };
+    by(BACKUP, read) | by(RESTORE, write)
+}
+fn key_copier(token: &Token) -> Option<u32> {
+    Some(copier(token, 0x2_0019, 0xF_0006)).filter(|r| *r != 0)
 }
 
 /// The rights to a key that the caller makes in one with the descriptor `parent`, and the descriptor
@@ -696,7 +719,7 @@ pub fn new_key(parent: &[u8], given: Option<Descriptor>, want: u32, link: bool, 
     const CREATE: u32 = 4;
     const CREATE_LINK: u32 = 0x20;
     let token = effective();
-    let copier = if backup { copier(&token) } else { None };
+    let copier = if backup { key_copier(&token) } else { None };
     if copier.is_none() {
         admit_key(parent, CREATE | if link { CREATE_LINK } else { 0 }, false, || format!("{}, to make one in it", name()))?;
     }
@@ -720,13 +743,12 @@ pub fn admit_to(x: &Token, want: u32, token: &Token) -> Result<u32> {
 /// Those up to `base` were passed through before.
 pub fn pass(t: &mut Tables, path: &str, base: &str, new: Option<&str>) -> Result<()> {
     use rights::directory::*;
-    const CHANGE_NOTIFY: u32 = 23;
     if crate::km::is_caller() {
         return Ok(());
     }
     let token = effective();
     let refused = |e, what, d: &str| settle(OBJECTS, format_args!("to {what} directory {d}"), (), e);
-    if !token.enabled(CHANGE_NOTIFY) {
+    if !passes(&token) {
         let base = if path.starts_with(base) { base.len().max(1) } else { 1 };
         for end in path.match_indices('\\').map(|(i, _)| i.max(1)).filter(|i| *i >= base) {
             if let Some(d) = t.lookup(&path[..end]) {
@@ -750,7 +772,8 @@ pub fn lacks(kind: &str, has: u32, need: u32) -> Result<()> {
     if crate::km::is_caller() {
         return Ok(());
     }
-    settle(RIGHTS, format_args!("a handle to a {kind} with {has:#x} needs {need:#x}"), (), ACCESS_DENIED)
+    let bit = if kind == "File" { FILES } else { RIGHTS };
+    settle(bit, format_args!("a handle to a {kind} with {has:#x} needs {need:#x}"), (), ACCESS_DENIED)
 }
 
 /// The rights of a copy of a handle. More than the handle has is for the object's descriptor to
@@ -758,7 +781,12 @@ pub fn lacks(kind: &str, has: u32, need: u32) -> Result<()> {
 pub fn widen(t: &mut Tables, from: &Handle, want: u32, token: &Token) -> Result<u32> {
     let map = mapping(t.object(from.id).kind());
     let spelled = specific(want, &map);
-    if spelled & !specific(from.access, &map) == 0 { Ok(spelled) } else { judge(t, from.id, want, token) }
+    match t.object(from.id).kind() {
+        _ if spelled & !specific(from.access, &map) == 0 => Ok(spelled),
+        // Their descriptors are not the object manager's, which then asks nobody.
+        "File" | "Key" => Err(ACCESS_DENIED),
+        _ => judge(t, from.id, want, token),
+    }
 }
 
 /// The object of a handle, or of a pseudo-handle of the calling process or thread.

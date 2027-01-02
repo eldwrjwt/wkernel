@@ -1,7 +1,7 @@
 //! Access checks: which rights a security descriptor gives to a token.
 //!
-//! Programs that ask are answered from here, and so is who opens an object, or wants more rights with
-//! a copy of a handle. Files are still opened for everybody.
+//! Programs that ask are answered from here, and so is who opens an object or a file, or wants more rights with
+//! a copy of a handle.
 use super::{
     Cx, Handler, rights,
     token::{self, Token},
@@ -117,10 +117,8 @@ unsafe fn check((owner, sacl, dacl): Parts, me: Option<&[u8]>, t: &Token, want: 
     let maximum = want & MAXIMUM_ALLOWED != 0;
     let want = specific(want & !MAXIMUM_ALLOWED, map);
     let mut granted = 0;
-    if want & SYSTEM_SECURITY != 0 {
-        if !privileged(SE_SECURITY) {
-            return Err(PRIVILEGE_NOT_HELD);
-        }
+    let audits = want & SYSTEM_SECURITY != 0;
+    if audits && privileged(SE_SECURITY) {
         granted |= SYSTEM_SECURITY;
     }
     let relabels = if privileged(SE_RELABEL) { WRITE_OWNER } else { 0 };
@@ -130,6 +128,9 @@ unsafe fn check((owner, sacl, dacl): Parts, me: Option<&[u8]>, t: &Token, want: 
     if want & !left != 0 {
         note!("refused: integrity {:#x} leaves {left:#x} of {want:#x}", s.integrity());
         return Err(ACCESS_DENIED);
+    }
+    if audits && granted == 0 {
+        return Err(PRIVILEGE_NOT_HELD);
     }
     if dacl == 0 && t.package.is_some() {
         note!("refused: no list names the app");

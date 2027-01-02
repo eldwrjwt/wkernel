@@ -65,7 +65,7 @@ static void file(const W *name, void *sd) {
   struct { U32 n; void *sd; int i; } a = {24, sd, 0};
   H h = CreateFileW(name, 0x40000000, 7, &a, 2, 0, 0); IS(h != (H)-1, 1); CloseHandle(h);
 }
-static void set(const W *name, U32 info, void *sd) { H h = CreateFileW(name, 0xC0000, 7, 0, 3, 0x2000000, 0); IS(NtSetSecurityObject(h, info, sd), 0); CloseHandle(h); }
+static void set(const W *name, U32 info, void *sd) { H h = CreateFileW(name, 0x40000, 7, 0, 3, 0x2000000, 0); IS(NtSetSecurityObject(h, info, sd), 0); CloseHandle(h); }
 static void entries(int line, const U8 *l, const ACE *a, U32 n) {
   check(line, *(W *)(l + 4), n); l += 8;
   for (U32 i = 0; i < n; i++, l += *(W *)(l + 2)) { check(line, l[0] | l[1] << 8, a[i].kind | a[i].flags << 8); check(line, *(U32 *)(l + 4), a[i].mask); check(line, ((U32 *)l)[2 + (l[9] == 1 ? 2 : 3)], (U32[]){0, 0, 544, 0x1000}[a[i].who]); }
@@ -99,20 +99,20 @@ void start(void) {
   // A list that is given takes nothing from above, and cannot say that it does.
   file(D L"\\sub\\f", make(AUTO, A({0, 0, READ, WORLD}), 0)); SHOWS(D L"\\sub\\f", LABEL_AUTO, A({0, 0, 0x120089, WORLD}), &leaf);
 
-  // Set later. Only who asks for it can say that a list takes after that above.
+  // Set later, by who owns it; CreateFileW also asks for the attributes and to wait. Only who asks for it can say that a list takes after that above.
   set(D L"\\f", 4, make(AUTO, A({0, 0, READ, WORLD}), 0)); SHOWS(D L"\\f", LABEL_AUTO, A({0, 0, 0x120089, WORLD}), &leaf);
-  set(D L"\\f", 4, make(AUTO | 0x100, A({0, ID, 1, WORLD}), 0)); SHOWS(D L"\\f", AUTO | LABEL_AUTO, A({0, ID, 1, WORLD}), &leaf);
-  set(D L"\\f", 0x80000004, make(0, A({0, 0, 1, WORLD}), 0)); SHOWS(D L"\\f", LABEL_AUTO, A({0, 0, 1, WORLD}), &leaf);
-  set(D L"\\f", 0x20000004, make(PROTECTED, A({0, 0, 2, WORLD}), 0)); SHOWS(D L"\\f", PROTECTED | LABEL_AUTO, A({0, 0, 2, WORLD}), &leaf);
+  set(D L"\\f", 4, make(AUTO | 0x100, A({0, ID, 0x100081, WORLD}), 0)); SHOWS(D L"\\f", AUTO | LABEL_AUTO, A({0, ID, 0x100081, WORLD}), &leaf);
+  set(D L"\\f", 0x80000004, make(0, A({0, 0, 0x100081, WORLD}), 0)); SHOWS(D L"\\f", LABEL_AUTO, A({0, 0, 0x100081, WORLD}), &leaf);
+  set(D L"\\f", 0x20000004, make(PROTECTED, A({0, 0, ALL, WORLD}), 0)); SHOWS(D L"\\f", PROTECTED | LABEL_AUTO, A({0, 0, 0x1F01FF, WORLD}), &leaf);
 
   // It stays when the file is emptied, moved or read-only.
   file(D L"\\f", make(0, A({0, 0, READ, ADMINS}), 0)); IS(SetFileAttributesW(D L"\\f", 1), 1);
-  IS(MoveFileExW(D L"\\f", D L"\\moved", 0), 1); SHOWS(D L"\\moved", PROTECTED | LABEL_AUTO, A({0, 0, 2, WORLD}), &leaf);
-  set(D L"\\moved", 4, make(0, A({0, 0, 4, WORLD}), 0)); SHOWS(D L"\\moved", LABEL_AUTO, A({0, 0, 4, WORLD}), &leaf);
+  IS(MoveFileExW(D L"\\f", D L"\\moved", 0), 1); SHOWS(D L"\\moved", PROTECTED | LABEL_AUTO, A({0, 0, 0x1F01FF, WORLD}), &leaf);
+  set(D L"\\moved", 4, make(0, A({0, 0, 0x100084, WORLD}), 0)); SHOWS(D L"\\moved", LABEL_AUTO, A({0, 0, 0x100084, WORLD}), &leaf);
 
   // Below a list that says where it is from, entries say so too.
-  dir(D L"\\auto", mine); set(D L"\\auto", 4, make(AUTO | 0x100, A({0, OI, READ, WORLD}), 0));
-  file(D L"\\auto\\f", mine); SHOWS(D L"\\auto\\f", AUTO | LABEL_AUTO, A({0, ID, 0x120089, WORLD}), &leaf);
+  dir(D L"\\auto", mine); set(D L"\\auto", 4, make(AUTO | 0x100, A({0, OI, ALL, WORLD}), 0));
+  file(D L"\\auto\\f", mine); SHOWS(D L"\\auto\\f", AUTO | LABEL_AUTO, A({0, ID, 0x1F01FF, WORLD}), &leaf);
 
   SetFileAttributesW(D L"\\moved", 0x80);
   text(bad ? "descriptors: FAILED\r\n" : "descriptors: all passed\r\n");

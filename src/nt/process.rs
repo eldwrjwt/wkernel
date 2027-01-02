@@ -614,7 +614,11 @@ fn create(cx: &mut Cx) -> Result<Status> {
     note!("command {}", super::ustr(params + 0x70));
     const BREAKAWAY: u32 = 1;
     let job = super::job::inherited(&parent, pflags & BREAKAWAY != 0)?;
+    super::file_security::pass(&image, "")?;
     let host = crate::fs::resolve(&image)?;
+    if let Ok(m) = host.metadata() {
+        super::file_security::admit(&host, &m, rights::SYNCHRONIZE | rights::file::EXECUTE, Default::default())?;
+    }
     // PS_CREATE_INFO as it came, WriteOutputOnExit. Who does not ask does not close the handles.
     let tells = info != 0 && unsafe { read::<u32>(info + 0x10) } & 1 != 0;
     let exe = match section::image(&host) {

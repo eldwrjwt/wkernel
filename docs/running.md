@@ -63,8 +63,8 @@ What programs change is kept with the files in `STATE` and counts more than the 
 the extended attribute `user.DOSATTRIB`, as text such as `0x26`, and the data of reparse points in
 `user.SmbReparse`. Samba reads both. It writes the first in another form, which `wkernel` takes for
 none, so change attributes from one side only. Security descriptors are in `user.wkernel.security`, in the
-self-relative form of Windows. They are shown and inherited, but nobody is refused a file by them yet. The
-table, in little endian:
+self-relative form of Windows. Without a table nobody is refused a file of the image, as nothing says who may
+have it. The table, in little endian:
 
 | offset | size | |
 |---|---|---|
@@ -163,11 +163,11 @@ the path of the host's `libvulkan.so.1`.
 For finding out what goes wrong there are `--trace` (every system call; slow), `--trace-in` (those of
 some programs), `--clock` (where the time goes) and breakpoints in the drivers, which `src/km/debug.rs` describes.
 
-Who opens a process, a thread, a token, a named object or a registry key needs the rights that its
+Who opens a process, a thread, a token, a named object, a registry key or a file needs the rights that its
 descriptor and label give, and a handle is good only for what it was opened with. If a program fails with
 "access denied", `--refuse none` shows whether that is why: then nothing of this is refused, and each case
 is logged once per process, with who wanted what.
-`--refuse processes,rights,tokens,objects` refuses all but registry keys, which are then only logged.
+`--refuse processes,rights,tokens,objects,keys` refuses all but files, which are then only logged.
 With `told` in the list, what is refused is logged in the same way.
 
 When a service or program of Windows itself crashes, let Windows Error Reporting write a dump:
