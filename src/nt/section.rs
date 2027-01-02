@@ -30,6 +30,8 @@ use std::{
 
 const SEC_IMAGE: u32 = 0x100_0000;
 const SEC_IMAGE_NO_EXECUTE: u32 = 0x1100_0000;
+/// With SEC_IMAGE: below 4 GB, whatever base the file has. This is how wow64cpu.dll is loaded.
+const BELOW: u32 = 0x10_0000;
 
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateSection", create),
@@ -129,7 +131,7 @@ pub fn make(file: Option<Arc<ob::File>>, max: u64, protect: u32, attributes: u32
         return Err(0xC000_0020);
     }
     if attributes & (SEC_IMAGE | SEC_IMAGE_NO_EXECUTE) != 0 {
-        let i = image(&f.host)?;
+        let i = image_of(&kernel().images, &f.host, attributes & BELOW != 0)?;
         s.size = i.pe.image_size.into();
         s.image = Some(i);
     } else {
@@ -147,6 +149,7 @@ fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u
     let want: u64 = unsafe { vm::read(pbase) };
     if let (Some(i), Some(f)) = (s.image.clone(), &s.file) {
         let (path, size) = (f.path.clone(), u64::from(i.pe.image_size));
+        let limit = if s.attributes & BELOW != 0 { limit.min(u32::MAX.into()) } else { limit };
         let (base, status) = p.run(move || map_image(&i, &path, want, limit))??;
         put(pbase, base);
         put(psize, size);
@@ -421,9 +424,9 @@ fn is_low(pe: &Pe) -> bool {
 
 /// The shared copy of an image file, which is made if this is its first use.
 pub fn image(host: &Path) -> Result<Arc<Image>> {
-    image_of(&kernel().images, host)
+    image_of(&kernel().images, host, false)
 }
-fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
+fn image_of(images: &'static Mutex<Images>, host: &Path, low: bool) -> Result<Arc<Image>> {
     let file = std::fs::File::open(host).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => OBJECT_NAME_NOT_FOUND,
         _ => ACCESS_DENIED,
@@ -453,7 +456,7 @@ fn image_of(images: &'static Mutex<Images>, host: &Path) -> Result<Arc<Image>> {
     let size = align_up(pe.image_size.into(), GRAIN);
     let movable = pe.dirs.get(5).is_some_and(|d| d.1 != 0) && pe.dll_characteristics & 0x40 != 0;
     let place = || {
-        let next = if is_low(&pe) { &kernel().next_narrow } else { &kernel().next_image };
+        let next = if low || is_low(&pe) { &kernel().next_narrow } else { &kernel().next_image };
         let below = |n: u64| n.checked_sub(size).filter(|n| *n >= FIRST_IMAGE);
         next.try_update(AcqRel, Acquire, below).ok().map(|n| n - size)
     };
@@ -878,7 +881,7 @@ mod tests {
         // Who writes already may go on, and the image stays as it was.
         let w = Writer::new(images, &m).unwrap();
         assert!(w.is_for(&m));
-        let i = image_of(images, &path).unwrap();
+        let i = image_of(images, &path, false).unwrap();
         assert!(i.same.is_empty() && images.lock().making.is_empty());
         assert_eq!(i.level(), wk_signature::level::UNSIGNED);
         file.write_all_at(b"changed", 0x1100).unwrap();
@@ -891,12 +894,12 @@ mod tests {
 
         // It is mapped from the file when nobody writes any more.
         file.write_all_at(&f, 0).unwrap();
-        let i = image_of(images, &path).unwrap();
+        let i = image_of(images, &path, false).unwrap();
         assert_eq!(i.same.len(), 2);
         // Nobody has signed it, which is found out when somebody asks.
         assert_eq!(i.level.load(Acquire), Image::NOT_ASKED);
         assert_eq!((i.level(), i.level.load(Acquire)), (wk_signature::level::UNSIGNED, wk_signature::level::UNSIGNED));
-        assert!(Arc::ptr_eq(&i, &image_of(images, &path).unwrap()));
+        assert!(Arc::ptr_eq(&i, &image_of(images, &path, false).unwrap()));
         assert_eq!(Writer::new(images, &m).err(), Some(SHARING_VIOLATION));
         drop(i);
         drop(Writer::new(images, &m).unwrap());
