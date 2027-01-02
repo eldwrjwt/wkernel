@@ -194,11 +194,6 @@ struct CreateResource {
   void *primary; // not null: to be shown on a screen
   uint32_t stride, decoder_buffer, layout;
 };
-struct OpenedAllocation {
-  uint32_t allocation;
-  const void *data; // what the driver of the kernel said of it
-  uint32_t size;
-};
 struct OpenResource {
   uint32_t count;
   const OpenedAllocation *allocations;

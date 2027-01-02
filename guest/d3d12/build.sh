@@ -29,7 +29,7 @@ wrap="-Wl,--wrap=vkd3d_get_env_var" # see settings.cpp
 api="-isystem $dir/src/include -isystem $dir/native/include -isystem $dir/src/khronos/Vulkan-Headers/include"
 libs="-Wl,--start-group $(find "$dir/native" -name '*.a' | tr '\n' ' ') -Wl,--end-group -ldl -lpthread"
 for t in core_test draw_test; do
-  g++ -std=c++20 -Wall -Wextra $flags $api "$here/"{create,settings,adapter,core,order,shader,parts,views,$t}.cpp $libs $wrap -o "$dir/out/native/$t"
+  g++ -std=c++20 -Wall -Wextra $flags $api "$here/"{create,settings,adapter,core,order,shader,parts,surface,views,$t}.cpp $libs $wrap -o "$dir/out/native/$t"
 done
 "$dir/out/native/core_test"
 
@@ -41,11 +41,12 @@ ninja -j "${JOBS:-4}" -C "$dir/build"
 warn="-std=c++20 -O2 -Wall -Wextra"
 # What is made of its descriptions of interfaces is with the first library that needed it.
 api="-isystem $dir/src/include -isystem $dir/build/libs/vkd3d-common/libvkd3d_common.a.p -isystem $dir/src/khronos/Vulkan-Headers/include"
-for f in create adapter core order shader parts views windows; do x86_64-w64-mingw32-g++ $warn -flto $api -c "$here/$f.cpp" -o "$dir/out/$f.obj"; done
+for f in create adapter core order shader parts surface views windows; do x86_64-w64-mingw32-g++ $warn -flto $api -c "$here/$f.cpp" -o "$dir/out/$f.obj"; done
 x86_64-w64-mingw32-g++ $warn -c "$here/settings.cpp" -o "$dir/out/settings.obj"
 libs="-Wl,--start-group $(find "$dir/build/libs" "$dir/build/subprojects" -name '*.a' ! -name '*.dll.a' | tr '\n' ' ') -Wl,--end-group"
-x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/"{create,adapter,core,order,shader,parts,views,windows,settings}.obj $libs $wrap \
+x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/"{create,adapter,core,order,shader,parts,surface,views,windows,settings}.obj $libs $wrap \
   -lgdi32 -ldxgi -lole32 -lversion -lpathcch -o "$dir/out/wkgpu12.dll"
 x86_64-w64-mingw32-g++ $warn -static -s "$here/guest_test.cpp" -o "$dir/out/guest_test12.exe" -ldxgi -ldxguid
+x86_64-w64-mingw32-g++ $warn -static -s "$here/window_test.cpp" -o "$dir/out/window_test12.exe" -ld3d12 -ldxgi -ldxguid
 printf 'LIBRARY vulkan-1.dll\nEXPORTS\n  vkGetInstanceProcAddr = wrapped\n  lose_now\n' > "$dir/out/lose.def"
 x86_64-w64-mingw32-g++ $warn $api -shared -static -s "$here/lose.cpp" "$dir/out/lose.def" -o "$dir/out/lose.dll"

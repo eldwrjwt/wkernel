@@ -4,9 +4,9 @@
 [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), which makes Vulkan of them. All but `windows` knows
 nothing of Windows, and its tests run on Linux.
 
-It is not complete: it draws, with buffers, images and samplers for the shaders. Queries,
-tiled resources, ray tracing and showing a picture in a window are not written yet. A function that is not written
-says so once in the log, and fails where it can.
+It is not complete: it draws, with buffers, images and samplers for the shaders, and shows pictures in windows. Queries,
+heaps alone, tiled resources and ray tracing are not written yet. A function that is not written says so once in the log,
+and fails where it can.
 
 | File | |
 | --- | --- |
@@ -15,6 +15,7 @@ says so once in the log, and fails where it can.
 | `core` | the functions that the runtime calls |
 | `missing` | the names of all of them, and what one that is not written yet answers |
 | `order` | the order between a queue and the kernel's fences |
+| `surface` | a picture for the screen, in memory of the system |
 | `shader` | a container of a shader, made again from the code and the signatures that a driver gets |
 | `parts` | root signatures and pipelines, and the checks of what they are made of |
 | `views` | what a view says, in the words of the API |
@@ -23,6 +24,7 @@ says so once in the log, and fails where it can.
 | `core_test`, `draw_test` | tests without and with a GPU. `draw_test bench` measures, `draw_test damage` tries damaged parts. |
 | `scenes`, `runtime` | pictures that `draw_test` and `guest_test` both draw, and how `draw_test` draws them with the tables of the driver. With `WKGPU_PICTURES` both save them into that directory. |
 | `guest_test` | `guest_test12.exe`, for the guest: a triangle and the scenes on the first adapter and on WARP, the order of queues, what is too much, processes that are killed |
+| `window_test` | `window_test12.exe`, for the guest: moving windows on the GPU and on WARP, and which driver drew them. `../d3d11/window_test.py --12` reads pictures of the screen. |
 | `lose` | for tests: a Vulkan that loses the device when it is told to |
 
 `build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler
@@ -50,10 +52,20 @@ the real reason.
 Microsoft's runtime refuses `ResolveSubresourceRegion` for a driver without programmable sample positions, which vkd3d-proton does
 not have. The function is written, but no program gets to it. `ResolveSubresource` works.
 
+## A picture in a window
+
+The GPU's adapter has no screen of its own, so dxgi has the kernel make one surface for each back buffer, in memory of
+the system, and the driver opens it. `Present` is then a list of the runtime's own that copies the back buffer into
+the surface. Vulkan takes the memory as it is, so the GPU writes where dwm reads. Where Vulkan does not take it, the
+processor copies the picture once the GPU is done and before the kernel hears of that, and the log says so.
+
+This needs dwm: Microsoft's runtime makes no swap chain for Direct3D 12 without it, on WARP neither.
+
 ## What a real GPU has to show
 
 So far all this ran on llvmpipe only, which forgives more than others may.
 
+- llvmpipe takes the system's memory for a surface. Whether another driver does, with the alignment of its rows, is not known.
 - The runtime says the same of a cube and of an array of one cube, so the driver takes it for an array where the image
   has more than six slices. If a shader reads the other kind, view and shader do not agree, which Vulkan does not allow:
   a `TextureCubeArray` on an image of six slices, and a `TextureCube` on a larger one. llvmpipe reads both as WARP does.

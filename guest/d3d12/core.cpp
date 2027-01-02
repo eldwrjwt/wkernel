@@ -6,6 +6,7 @@
 #include "missing.h"
 #include "order.h"
 #include "parts.h"
+#include "surface.h"
 #include "views.h"
 
 using namespace ddi;
@@ -26,6 +27,7 @@ struct ddi::Resource {
   ID3D12Resource *p;
   uint32_t dimension;
   Viewed viewed_as;
+  Surface *surface; // not null: a picture for the screen, and `p` is its buffer
 
   static Viewed viewed(const Resource *r) { return r ? r->viewed_as : Viewed{}; }
   static ID3D12Resource *of(const Resource *r) { return r ? r->p : nullptr; }
@@ -52,6 +54,7 @@ struct ddi::CommandList {
   Device *device;
   void *runtime;
   Result failed; // the first thing that did, since the last reset
+  Surface *shown; // what the processor has to copy after the list
 };
 
 ID3D12CommandQueue *queue_of(CommandQueue *q) { return q->p; }
@@ -152,7 +155,7 @@ D3D12_RESOURCE_DESC1 resource_desc(const CreateResource &c) {
 Result create_heap_and_resource(Device *d, const CreateHeap *h, Heap *heap, void *, const CreateResource *c, const ClearValue *clear,
                                 void *session, Resource *r) {
   if (h) heap->whole = nullptr;
-  if (c) r->p = nullptr;
+  if (c) r->p = nullptr, r->surface = nullptr;
   if (!h || !c) return refuse("memory", "a heap or a resource alone is not written yet", NOT_IMPLEMENTED);
   if (session || c->row_major) return refuse("resource", "protected, or with an arrangement of its own", NOT_IMPLEMENTED);
   if (c->flags & ~(RENDER_TARGET | DEPTH_STENCIL | READ_BY_SHADERS | UNORDERED)) return refuse("resource", "flags that we do not know", NOT_IMPLEMENTED);
@@ -178,7 +181,16 @@ Result create_heap_and_resource(Device *d, const CreateHeap *h, Heap *heap, void
   return OK;
 }
 HeapAndResourceSizes heap_and_resource_sizes(Device *, const CreateHeap *, const CreateResource *, void *) { return {sizeof(Heap), sizeof(Resource)}; }
-void destroy_heap_and_resource(Device *, Heap *, Resource *r) {
+Result open_heap_and_resource(Device *d, const OpenHeap *o, Heap *heap, void *runtime, void *session, Resource *r) {
+  if (heap) heap->whole = nullptr;
+  if (!r || session) return refuse("opened resource", "a heap alone, or protected", NOT_IMPLEMENTED);
+  *r = {nullptr, D3D12_RESOURCE_DIMENSION_TEXTURE2D, {}, nullptr};
+  Result result = open_surface(d->p, d->with, o, runtime, &r->surface);
+  if (r->surface) r->p = r->surface->buffer;
+  return result;
+}
+void destroy_heap_and_resource(Device *d, Heap *, Resource *r) {
+  if (r && r->surface) return close_surface(d->with, r->surface);
   if (r && r->p) r->p->Release();
 }
 Result map_heap(Device *, Heap *h, void **out) { return h->whole ? say("map", h->whole->Map(0, nullptr, out)) : INVALID; }
@@ -286,24 +298,25 @@ uint64_t gpu_descriptor_start(Device *, DescriptorHeap *h) {
 }
 // Creating a view cannot fail in the interface, and a program would use what is not there.
 void no_view(Device *d, const char *what) { d->fail(refuse(what, "of a kind that is not written yet", NOT_IMPLEMENTED)); }
+bool can_view(const Resource *r) { return !r || !r->surface; }
 void create_shader_resource_view(Device *d, const CreateShaderResourceView *c, size_t descriptor) {
   D3D12_SHADER_RESOURCE_VIEW_DESC v;
-  if (!shader_resource_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view for shaders");
+  if (!can_view(c->resource) || !shader_resource_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view for shaders");
   d->p->CreateShaderResourceView(Resource::of(c->resource), &v, {descriptor});
 }
 void create_unordered_access_view(Device *d, const CreateUnorderedAccessView *c, size_t descriptor) {
   D3D12_UNORDERED_ACCESS_VIEW_DESC v;
-  if (!unordered_access_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view to write to");
+  if (!can_view(c->resource) || !unordered_access_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view to write to");
   d->p->CreateUnorderedAccessView(Resource::of(c->resource), c->type == BUFFER ? Resource::of(c->buffer.counter) : nullptr, &v, {descriptor});
 }
 void create_render_target_view(Device *d, const CreateRenderTargetView *c, size_t descriptor) {
   D3D12_RENDER_TARGET_VIEW_DESC v;
-  if (!render_target_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "render target");
+  if (!can_view(c->resource) || !render_target_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "render target");
   d->p->CreateRenderTargetView(Resource::of(c->resource), &v, {descriptor});
 }
 void create_depth_stencil_view(Device *d, const CreateDepthStencilView *c, size_t descriptor) {
   D3D12_DEPTH_STENCIL_VIEW_DESC v;
-  if (!depth_stencil_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view for depth");
+  if (!can_view(c->resource) || !depth_stencil_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view for depth");
   d->p->CreateDepthStencilView(Resource::of(c->resource), &v, {descriptor});
 }
 void create_constant_buffer_view(Device *d, const ConstantBufferView *c, size_t descriptor) {
@@ -352,7 +365,10 @@ void execute(CommandQueue *q, uint32_t count, CommandList *const *lists) {
     while (n < AT_ONCE && done < count) all[n++] = lists[done++]->p;
     q->p->ExecuteCommandLists(n, all);
   }
-  if (q->order) after_work(q->order);
+  if (!q->order) return;
+  for (uint32_t i = 0; i < count; i++)
+    if (lists[i]->shown) copy_after(q->order, lists[i]->shown);
+  after_work(q->order);
 }
 
 Result create_command_pool(Device *, const CreateCommandPool *, CommandPool *p) { return p->p = nullptr, OK; }
@@ -365,7 +381,7 @@ Result create_command_recorder(Device *, const CreateCommandRecorder *, CommandR
 void set_command_pool(Device *, CommandRecorder *r, CommandPool *p) { r->pool = p; }
 
 Result create_command_list(Device *d, const CreateCommandList *c, CommandList *l, void *runtime) {
-  *l = {nullptr, d, runtime, OK};
+  *l = {nullptr, d, runtime, OK, nullptr};
   Result r = say("command list", d->p->CreateCommandList1(0, list_type(c->queue_flags), D3D12_COMMAND_LIST_FLAG_NONE, IID_ID3D12GraphicsCommandList7, address(&l->p)));
   if (r >= 0) d->with.callbacks->set_command_list_table(runtime, d->list_table);
   return r;
@@ -378,7 +394,7 @@ void fail(CommandList *l, const char *what, const char *why, Result r) {
   l->device->with.callbacks->set_command_list_error(l->runtime, answer(r));
 }
 void reset(CommandList *l, const ResetCommandList *c) {
-  l->failed = OK;
+  l->failed = OK, l->shown = nullptr;
   CommandPool *pool = c->recorder ? c->recorder->pool : nullptr;
   Result r = pool ? OK : INVALID;
   if (pool && !pool->p) r = l->device->p->CreateCommandAllocator(l->p->GetType(), IID_ID3D12CommandAllocator, address(&pool->p));
@@ -413,6 +429,7 @@ void clear_render_target(CommandList *l, size_t descriptor, const float *color, 
 D3D12_TEXTURE_COPY_LOCATION place(const Placement *p, const Arrangement *a) {
   D3D12_TEXTURE_COPY_LOCATION l = {};
   l.pResource = p->resource->p;
+  if (const Surface *s = p->resource->surface) return l.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, l.PlacedFootprint = {0, s->rows}, l;
   if (a->layout == ROWS && a->footprint) {
     const Footprint &f = *a->footprint;
     l.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -423,10 +440,16 @@ D3D12_TEXTURE_COPY_LOCATION place(const Placement *p, const Arrangement *a) {
   }
   return l;
 }
+void write_to(CommandList *l, Resource *to) {
+  if (!to->surface || !to->surface->instead) return;
+  if (l->shown && l->shown != to->surface) return fail(l, "surface", "more than one in a list", NOT_IMPLEMENTED);
+  l->shown = to->surface;
+}
 void copy_texture_region(CommandList *l, const Placement *to, const Arrangement *to_as, uint32_t x, uint32_t y, uint32_t z, const Placement *from,
                          const Arrangement *from_as, const Box *box) {
   D3D12_TEXTURE_COPY_LOCATION t = place(to, to_as), f = place(from, from_as);
   static_assert(sizeof(Box) == sizeof(D3D12_BOX));
+  write_to(l, to->resource);
   l->p->CopyTextureRegion(&t, x, y, z, &f, reinterpret_cast<const D3D12_BOX *>(box));
 }
 
@@ -464,7 +487,12 @@ void set_render_targets(CommandList *l, uint32_t count, const size_t *descriptor
                            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE *>(depth_stencil));
 }
 
-void copy_resource(CommandList *l, Resource *to, Resource *from) { l->p->CopyResource(to->p, from->p); }
+void copy_resource(CommandList *l, Resource *to, Resource *from) {
+  if (!to->surface && !from->surface) return l->p->CopyResource(to->p, from->p);
+  Placement t = {to, {0}}, f = {from, {0}};
+  Arrangement as = {};
+  copy_texture_region(l, &t, &as, 0, 0, 0, &f, &as, nullptr);
+}
 void copy_buffer_region(CommandList *l, const Placement *to, const Placement *from, uint64_t size) {
   l->p->CopyBufferRegion(to->resource->p, to->offset, from->resource->p, from->offset, size);
 }
@@ -539,6 +567,10 @@ void barrier(CommandList *l, uint32_t count, const Barrier *b) {
       switch (b->type) {
       case Barrier::TEXTURE: {
         const TextureBarrier &t = b->texture;
+        if (t.resource->surface) { // a buffer, which has no layout
+          buffers[groups[1].NumBarriers++] = {sync(t.sync_before), sync(t.sync_after), access(t.access_before), access(t.access_after), t.resource->p, 0, UINT64_MAX};
+          break;
+        }
         D3D12_TEXTURE_BARRIER &o = textures[groups[0].NumBarriers++];
         o = {sync(t.sync_before), sync(t.sync_after), access(t.access_before), access(t.access_after), {}, {}, t.resource->p,
              {t.mip_or_index, t.mips, t.first_slice, t.slices, t.first_plane, t.planes}, D3D12_TEXTURE_BARRIER_FLAGS(t.flags)};
@@ -685,6 +717,7 @@ DeviceTable make_device_table() {
   t.destroy_fence = nothing_to_destroy;
   t.make_resident = make_resident;
   t.evict = evict;
+  t.open_heap_and_resource = Answered<open_heap_and_resource>::call;
   t.opened_heap_and_resource_sizes = opened_heap_and_resource_sizes;
   t.resource_allocation_info = resource_allocation_info;
   t.subresource_info = subresource_info;

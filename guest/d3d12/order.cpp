@@ -1,9 +1,14 @@
 #include "order.h"
+#include "surface.h"
 
+#include <string.h>
+
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <new>
+#include <queue>
 #include <thread>
 
 using namespace ddi;
@@ -76,6 +81,13 @@ struct Order {
   uint64_t turn, work;
   bool told; // that the device is lost
   Watcher arrivals, ends;
+  struct Copy {
+    uint64_t after;
+    const Surface *surface;
+  };
+  std::mutex lock;
+  std::queue<Copy> copies;
+  std::atomic<bool> copying; // whether there ever was one: mostly not
 
   Result make_fence(KernelFence *f) {
     CreateFence c = {};
@@ -87,6 +99,13 @@ struct Order {
   void signal(const KernelFence &f, uint64_t value) {
     SignalFromCpu s = {1, &f.handle, &value, 0};
     kernel->signal_from_cpu(runtime, &s); // if that fails the kernel has lost the device, and nobody waits
+  }
+  void copy(uint64_t n) {
+    std::lock_guard l(lock);
+    for (; !copies.empty() && copies.front().after <= n; copies.pop()) {
+      const Surface *s = copies.front().surface;
+      memcpy(s->memory, s->instead, s->size);
+    }
   }
   // False if there is nothing to wait for.
   bool next_turn() {
@@ -125,6 +144,7 @@ Result start_order(const CreateDevice &c, void *runtime_queue, ID3D12Device *dev
         o->finished->SetEventOnCompletion(n, nullptr); // without an event it waits; a lost device has all
         // vkd3d-proton says it nowhere else. The program hears of it before its own fences come.
         if (o->device->GetDeviceRemovedReason() < 0 && !o->told) o->told = true, o->callbacks->set_error(o->runtime, DEVICE_REMOVED);
+        if (o->copying) o->copy(n);
         o->signal(o->done, n);
         return n;
       });
@@ -139,6 +159,11 @@ void before_work(Order *o) {
   if (!o->next_turn()) return;
   o->queue->Wait(o->go, o->turn);
   o->arrivals.ask(o->turn);
+}
+
+void copy_after(Order *o, const Surface *s) {
+  std::lock_guard l(o->lock);
+  o->copying = true, o->copies.push({o->work + 1, s});
 }
 
 void after_work(Order *o) {

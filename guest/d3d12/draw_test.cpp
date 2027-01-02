@@ -19,6 +19,7 @@
 #include "create.h"
 #include "lose.h"
 #include "runtime.h"
+#include "surface.h"
 #include "scenes.h"
 
 System host;
@@ -177,13 +178,15 @@ struct Driver {
   ddi::Device *d;
   std::vector<std::function<void()>> all;
 
+  static inline void (*on_deallocate)(void *resource);
   Driver(const ddi::KernelCallbacks *kernel = nullptr, decltype(ddi::Callbacks::create_context_virtual) context = nullptr) {
     host.create = [](ID3D12Device **out) -> ddi::Result { return device_here(out); };
     host.log = [](const char *line) { puts(line); };
     static ddi::Callbacks callbacks = {[](void *, ddi::Result r) { if (on_error) return on_error(r); printf("FAILED: the driver reports %08x\n", unsigned(r)), exit(1); },
                                              [](void *, ddi::Result r) { printf("FAILED: the list reports %08x\n", unsigned(r)), exit(1); },
-                                             [](void *, void *table) { table_of_list = table; }, nullptr, nullptr, {}};
+                                             [](void *, void *table) { table_of_list = table; }, nullptr, nullptr, {}, nullptr, {}};
     callbacks.create_context_virtual = context;
+    callbacks.deallocate = [](void *, const ddi::Deallocate12 *d) { return on_deallocate(d->resource), ddi::OK; };
     ddi::OpenAdapter o = {nullptr, nullptr, nullptr, &a};
     DO(open_adapter(&o));
     adapter = o.adapter;
@@ -388,9 +391,9 @@ struct Kernel {
   };
   std::mutex lock;
   std::condition_variable moved;
-  uint64_t fences[16] = {};
+  uint64_t fences[32] = {};
   uint32_t used = 1; // 1 is the program's
-  std::deque<Work> contexts[4]; // two for each queue
+  std::deque<Work> contexts[8]; // two for each queue
   bool idle() { return std::all_of(std::begin(contexts), std::end(contexts), [](auto &c) { return c.empty(); }); }
   uint32_t context_count = 0;
 
@@ -489,6 +492,83 @@ static int order() {
   expect("a queue ends without what never comes", took > 1s && took < 4s);
   f->Release(), api->Release();
   printf("order: %s\n", failed ? "FAILED" : "ok");
+  return failed;
+}
+
+// A picture for the screen, in memory that the kernel gives, as dxgi has it made: a list for copying alone, which a
+// recorder for all queues records, from an image in the common layout.
+static int surfaces() {
+  constexpr uint32_t ALL = 7, W = 50, H = 30, ROW = 256, BYTES = ROW * 32, ROOM = 2 * 4096, GUARD = 0xabababab;
+  static uint32_t *memory;
+  static int locks, allocations;
+  memory = static_cast<uint32_t *>(aligned_alloc(4096, ROOM));
+  Kernel kernel;
+  auto table = kernel.table();
+  table.lock2 = [](void *, ddi::Lock2 *l) { return locks++, l->data = memory, ddi::OK; };
+  table.unlock2 = [](void *, ddi::Unlock2 *) { return locks--, ddi::OK; };
+  Driver::on_deallocate = [](void *resource) { allocations -= resource == &allocations; };
+  int failed = 0;
+  auto expect = [&](const char *what, bool so) { if (!so) failed++, printf("surfaces: %s: FAILED\n", what); };
+  for (bool processor : {false, true}) {
+    surfaces_by_processor = processor;
+    Driver x(&table, kernel.context);
+    const auto &t = x.t;
+    auto open = [&](ddi::Told told, uint32_t size, ddi::Heap *heap, ddi::Resource *r) {
+      ddi::OpenedAllocation a = {7, &told, size};
+      ddi::OpenHeap o = {1, &a, 9, nullptr, 0};
+      return allocations++, t.open_heap_and_resource(x.d, &o, heap, &allocations, nullptr, r);
+    };
+    auto size = t.opened_heap_and_resource_sizes(x.d, nullptr, nullptr);
+    auto *heap = x.memory<ddi::Heap>(size.heap);
+    auto *surface = x.memory<ddi::Resource>(size.resource);
+    for (ddi::Told wrong : {ddi::Told{ROW / 4 + 1, H, ROW, BYTES, 21}, {W, 33, ROW, BYTES, 21}, {W, H, 0, BYTES, 21}, {W, H, ROW + 2, BYTES, 21}, {0, H, ROW, BYTES, 21}, {W, H, ROW, BYTES, 99}})
+      expect("a size that makes no sense", open(wrong, sizeof wrong, heap, surface) < 0), allocations--;
+    expect("something else", open({W, H, ROW, BYTES, 21}, 48, heap, surface) < 0), allocations--;
+    std::fill_n(memory, ROOM / 4, GUARD);
+    DO(open({W, H, ROW, BYTES, 21}, sizeof(ddi::Told), heap, surface));
+    expect("opening changes nothing", std::all_of(memory, memory + ROOM / 4, [](uint32_t v) { return v == GUARD; }));
+    {
+      DriverWay<Driver> w(x);
+      auto *image = w.resource(D3D12_HEAP_TYPE_DEFAULT, {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, {}, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET}, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      auto view = w.cpu(w.heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 0);
+      D3D12_RENDER_TARGET_VIEW_DESC v = {DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RTV_DIMENSION_TEXTURE2D, {}};
+      w.d->CreateRenderTargetView(image, &v, view);
+      constexpr float RED[] = {1, 0, 0, 1}, GREEN[] = {0, 1, 0, 1};
+      D3D12_RECT part = {W - 3, H - 2, W, H};
+      w.l->ClearRenderTargetView(view, RED, 0, nullptr);
+      w.l->ClearRenderTargetView(view, GREEN, 1, &part);
+      D3D12_RESOURCE_BARRIER b = scenes::change(image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+      w.l->ResourceBarrier(1, &b);
+      w.run();
+      auto *q = x.make(ddi::CreateCommandQueue{ddi::QUEUE_COPY, 1, 0, nullptr}, t.command_queue_size, t.create_command_queue, t.destroy_command_queue);
+      auto *pool = x.make(ddi::CreateCommandPool{0}, t.command_pool_size, t.create_command_pool, t.destroy_command_pool);
+      auto *recorder = x.make(ddi::CreateCommandRecorder{ALL, 0}, t.command_recorder_size, t.create_command_recorder, t.destroy_command_recorder);
+      auto *l = x.make(ddi::CreateCommandList{0, ddi::QUEUE_COPY, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
+      t.set_command_pool(x.d, recorder, pool);
+      ddi::ResetCommandList with = {recorder};
+      x.c.reset(l, &with);
+      ddi::Barrier before = {};
+      before.type = ddi::Barrier::TEXTURE, before.texture = {1, 0x200, 0, 0x400, 0, 0, surface, ~0u, 0, 0, 0, 0, 0, 0};
+      x.c.barrier(l, 1, &before);
+      x.c.copy_resource(l, surface, w.of(image)->resource);
+      x.c.close(l);
+      x.u.execute(q, 1, &l);
+      std::unique_lock lock(kernel.lock);
+      expect("the end", kernel.moved.wait_for(lock, std::chrono::seconds(5), [&] { return kernel.idle(); }));
+    }
+    bool right = true;
+    for (uint32_t y = 0; y < ROOM / ROW; y++)
+      for (uint32_t i = 0; i < ROW / 4; i++) {
+        uint32_t c = y < H && i < W ? (y >= H - 2 && i >= W - 3 ? 0xff00ff00 : 0xffff0000) : GUARD;
+        // Without the import the processor copies all rows whole, with what is beside the picture.
+        right &= memory[y * ROW / 4 + i] == c || (processor && c == GUARD && y < 32);
+      }
+    expect(processor ? "the picture, by the processor" : "the picture", right);
+    t.destroy_heap_and_resource(x.d, heap, surface), free(heap), free(surface);
+    expect("nothing is left", !locks && !allocations);
+  }
+  surfaces_by_processor = false, free(memory);
+  printf("surfaces: %s\n", failed ? "FAILED" : "ok");
   return failed;
 }
 
@@ -803,7 +883,7 @@ static int damage(uint32_t count, uint32_t seed, bool code) {
 int main(int n, char **v) {
   if (n > 1 && !strcmp(v[1], "damage")) return damage(n > 2 ? atoi(v[2]) : 200, n > 3 ? atoi(v[3]) : 1, n > 4);
   if (n > 1 && !strcmp(v[1], "bench")) return bench(), 0;
-  int failed = pictures() + refusals() + questions() + order() + lost();
+  int failed = pictures() + refusals() + questions() + order() + surfaces() + lost();
   puts(failed ? "draw_test: FAILED" : "draw_test: ok");
   return failed != 0;
 }

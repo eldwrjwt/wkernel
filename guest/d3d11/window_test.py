@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""window_test.py PICTURE...: reads the numbers of frames that window_test.exe shows from PNG pictures of
-the screen, in the order in which they were taken. Each window must show a higher one in each picture."""
+"""window_test.py [--12] PICTURE...: reads the numbers of frames that window_test.exe, or window_test12.exe, shows
+from PNG pictures of the screen, in the order in which they were taken. Each window must show a higher one in each picture."""
 import sys
 import zlib
 
-LEFT, TOP, STEP_X, STEP_Y = 20, 20, 340, 260  # as in window_test.cpp
+LEFT, TOP, STEP_X, STEP_Y = 20, 20, 340, 260  # as in window_test.h
 SIZES = [(320, 240), (280, 200)]
 DIGITS, PIXEL, AT = 5, 8, 16
 FONT = [0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF]
-NAMES = ["default", "WARP", "no screen"]
+NAMES, MODELS = ["default", "WARP", "no screen"], ["flip", "blt"]
+if sys.argv[1:2] == ["--12"]:
+    NAMES, MODELS = ["GPU", "WARP"], ["discard", "sequential"]
+    del sys.argv[1]
 
 
 def load(path):
@@ -76,9 +79,9 @@ for column, name in enumerate(NAMES):
     if column == 2 and all(n is None for seen in both for n, _ in seen):
         print(f"{name:9} nothing seen")
         continue
-    for model, seen in zip(["flip", "blt"], both):
+    for model, seen in zip(MODELS, both):
         numbers = [n for n, _ in seen]
         good = None not in numbers and all(a < b for a, b in zip(numbers, numbers[1:])) and seen[-1][1] == "280x200"
         bad |= not good
-        print(f"{name:9} {model:4} {'ok    ' if good else 'FAILED'}", *(f"{n}/{s}" for n, s in seen))
+        print(f"{name:9} {model:{max(map(len, MODELS))}} {'ok    ' if good else 'FAILED'}", *(f"{n}/{s}" for n, s in seen))
 sys.exit(bad)

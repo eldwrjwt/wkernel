@@ -11,9 +11,6 @@
 using namespace ddi;
 
 // The form in which the driver in the kernel, src/km/miniport.rs, tells of a surface.
-struct Told {
-  uint32_t width, height, pitch, size, format; // a D3DDDIFORMAT
-};
 // And of an image: our kernel reads the first three, and the rest is for who opens it.
 struct ToldImage {
   int32_t number;
@@ -21,7 +18,6 @@ struct ToldImage {
   uint32_t unused[3];
 };
 static_assert(sizeof(ToldImage) == 48 && sizeof(Told) != sizeof(ToldImage));
-constexpr uint32_t A16B16G16R16F = 113;
 constexpr Result NO_MEMORY = Result(0x8007000E);
 
 Result Sharing::make_fence(Fence *f) {

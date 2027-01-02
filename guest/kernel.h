@@ -28,6 +28,16 @@ struct Deallocate {
   uint32_t count;
   const uint32_t *allocations;
 };
+// What our driver of the kernel says of a surface that the adapter with the screen can read too: miniport.rs.
+struct Told {
+  uint32_t width, height, pitch, size, format; // a D3DDDIFORMAT
+};
+constexpr uint32_t A16B16G16R16F = 113;
+struct OpenedAllocation { // D3DDDI_OPENALLOCATIONINFO, and 2 begins as it does. Observed
+  uint32_t allocation;
+  const void *data; // what the driver of the kernel said of it
+  uint32_t size;
+};
 struct Lock2 {
   uint32_t allocation, flags;
   void *data;

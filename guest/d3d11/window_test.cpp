@@ -13,11 +13,7 @@
 
 #include <vector>
 
-// Known to window_test.py too.
-constexpr int LEFT = 20, TOP = 20, STEP_X = 340, STEP_Y = 260, WIDTH = 320, HEIGHT = 240, SMALL_WIDTH = 280, SMALL_HEIGHT = 200;
-constexpr int DIGITS = 5, PIXEL = 8, AT = 16, PLATE_WIDTH = (DIGITS * 4 + 1) * PIXEL, PLATE_HEIGHT = 7 * PIXEL;
-// Three columns and five rows each, from the top left.
-static const uint16_t FONT[10] = {0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF};
+#include "../window_test.h"
 
 static FILE *log_file = stdout;
 #define LOG(...) (fprintf(log_file, __VA_ARGS__), fflush(log_file))
@@ -57,15 +53,11 @@ static HRESULT draw(Window &w, uint32_t n) {
   ID3D11RenderTargetView *v;
   r = w.device->CreateRenderTargetView(back, nullptr, &v);
   if (r >= 0) {
-    const float color[] = {n % 3 == 0 ? 1.f : .2f, n % 3 == 1 ? 1.f : .2f, n % 3 == 2 ? 1.f : .2f, 1};
+    float color[4];
+    frame_color(color, n);
     w.context->ClearRenderTargetView(v, color), v->Release();
     static uint32_t plate[PLATE_HEIGHT][PLATE_WIDTH];
-    for (int y = 0; y < PLATE_HEIGHT; y++) for (int x = 0; x < PLATE_WIDTH; x++) {
-      int row = y / PIXEL - 1, column = x / PIXEL - 1, digit = column / 4, rest = n;
-      for (int i = digit; i < DIGITS - 1; i++) rest /= 10;
-      bool on = row >= 0 && row < 5 && column >= 0 && column % 4 < 3 && FONT[rest % 10] >> (14 - row * 3 - column % 4) & 1;
-      plate[y][x] = on ? 0xFFFFFFFF : 0xFF000000;
-    }
+    draw_plate(plate[0], PLATE_WIDTH, n);
     D3D11_BOX b = {AT, AT, 0, AT + PLATE_WIDTH, AT + PLATE_HEIGHT, 1};
     w.context->UpdateSubresource(back, 0, &b, plate, sizeof plate[0], 0);
   }

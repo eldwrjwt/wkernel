@@ -5,8 +5,11 @@
 #include "ddi.h"
 
 struct Order;
+struct Surface;
 // Null, and that is no error, where there is no kernel to ask.
 ddi::Result start_order(const ddi::CreateDevice &, void *runtime_queue, ID3D12Device *, ID3D12CommandQueue *, Order **);
 void before_work(Order *);
+// What the processor copies when the next work is done, before anybody hears of that.
+void copy_after(Order *, const Surface *);
 void after_work(Order *);
 void stop_order(Order *);

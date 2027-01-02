@@ -222,6 +222,13 @@ struct HeapAndResourceSizes {
   size_t heap, resource;
 };
 
+struct OpenHeap { // D3D12DDIARG_OPENHEAP_0003. Observed
+  uint32_t count;
+  const OpenedAllocation *allocations; // more than one is not written
+  uint32_t kernel_resource;
+  const void *data;
+  uint32_t size;
+};
 struct AllocationInfo { // D3D12DDI_RESOURCE_ALLOCATION_INFO_0022
   uint64_t size, header_size, more_size;
   uint32_t alignment, header_alignment, more_alignment;
@@ -407,9 +414,17 @@ struct Rect {
   int32_t left, top, right, bottom;
 };
 
-// What the runtime does for a driver: D3D12DDI_CORELAYER_DEVICECALLBACKS_0062.
+struct Deallocate12 { // D3D12DDICB_DEALLOCATE_0022
+  void *resource; // the runtime's: with all its allocations
+  uint32_t count;
+  const uint32_t *allocations;
+  uint32_t flags;
+};
+
 // D3DDDIERR_DEVICEREMOVED. The runtime takes another number for a mistake of the driver's.
 constexpr Result DEVICE_REMOVED = int32_t(0x88760870);
+// What the runtime does for a driver: D3D12DDI_CORELAYER_DEVICECALLBACKS_0062. Observed: without the
+// entries that the documentation calls reserved, so it has 18.
 struct Callbacks {
   void (*set_error)(void *runtime_device, Result);
   void (*set_command_list_error)(void *runtime_list, Result);
@@ -419,9 +434,12 @@ struct Callbacks {
   void *create_context;
   // Of the kernel, for the work of a queue: what a program lets the queue wait for and signal goes there.
   Result (*create_context_virtual)(void *runtime_queue, CreateContextVirtual *);
-  void *others5[23];
+  void *others5[8];
+  // Not the one of KernelCallbacks: the runtime's handle of a resource means nothing to that here.
+  Result (*deallocate)(void *runtime_device, const Deallocate12 *);
+  void *others14[4];
 };
-static_assert(sizeof(Callbacks) == 28 * sizeof(void *));
+static_assert(sizeof(Callbacks) == 18 * sizeof(void *));
 
 // D3D12DDI_DEVICE_FUNCS_CORE_0109. What has no type is not written yet.
 struct DeviceTable {
@@ -491,7 +509,7 @@ struct DeviceTable {
   Result (*make_resident)(Device *, MakeObjectsResident *);
   Result (*evict)(Device *, const void *);
   HeapAndResourceSizes (*opened_heap_and_resource_sizes)(Device *, const void *, void *session);
-  void *open_heap_and_resource;
+  Result (*open_heap_and_resource)(Device *, const OpenHeap *, Heap *, void *runtime, void *session, Resource *);
   // Ranges of one list go to ranges of the other. Without sizes each has one descriptor.
   void (*copy_descriptors)(Device *, uint32_t to_count, const size_t *to, const uint32_t *to_sizes, uint32_t from_count, const size_t *from,
                            const uint32_t *from_sizes, uint32_t type);

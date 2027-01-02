@@ -77,7 +77,7 @@ static Kernel &kernel(void *k) { return *static_cast<Kernel *>(k); }
 static uint32_t number(void *token) { return uint32_t(reinterpret_cast<uintptr_t>(token)); }
 
 constexpr uint32_t W = 301, H = 97, PITCH = 1280, BUFFERS = 3, BYTES = PITCH * 100;
-struct Told { uint32_t width, height, pitch, size, format; };
+using ddi::Told;
 
 static ddi::KernelCallbacks kernel_callbacks() {
   using namespace ddi;

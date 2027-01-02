@@ -3,7 +3,6 @@
 #include "ddi.h"
 #include "surface.h"
 
-struct Told;
 struct Shared {
   Surface *surface; // null: it is an image, which DXVK has
   void *resource; // the runtime's
@@ -92,7 +91,7 @@ private:
   bool ordered; // whether submissions wait, from the first shared image on
 
   ddi::Result make_fence(Fence *);
-  ddi::Result map(const Told &, uint32_t allocation, void *resource, Shared **);
+  ddi::Result map(const ddi::Told &, uint32_t allocation, void *resource, Shared **);
   ddi::Result show(Shared *, const ddi::DxgiCallbacks *, void *arg);
   void forget(const Shared &);
   ddi::Result wait(const Fence &, uint64_t value);
