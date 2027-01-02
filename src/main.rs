@@ -38,7 +38,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               what is refused to who may not have it, and only logged if it is not in the list:
               processes (who opens processes and threads), rights (calls by a handle that was
               opened without the right), tokens (who opens them), objects (named ones such as
-              events, sections and ports, and what is made in a directory), or none of it.
+              events, sections and ports, and what is made in a directory), keys (of the
+              registry), or none of it.
               The first two, if the option is not given
   --trace     log every system call
   --trace-from SECONDS

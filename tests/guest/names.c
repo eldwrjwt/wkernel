@@ -18,6 +18,12 @@ typedef struct { char pad[0x20]; PARAMS *params; } PEB;
 #define API __declspec(dllimport)
 API NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
 API NT RtlAdjustPrivilege(U32, char, char, char *);
+API NT NtCreateKey(H *, U32, OA *, U32, USTR *, U32, U32 *);
+API NT NtOpenKeyEx(H *, U32, OA *, U32);
+API NT NtLoadKeyEx(OA *, OA *, U32, H, H, U32, H *, IOSB *);
+API NT NtUnloadKey(OA *);
+API NT NtDeleteKey(H);
+API NT NtNotifyChangeKey(H, H, void *, void *, IOSB *, U32, char, void *, U32, char);
 API NT NtCreateToken(H *, U32, OA *, U32, U64 *, U64 *, WHO *, void *, void *, void *, void *, void *, void *);
 API NT NtOpenProcessToken(H, U32, H *);
 API NT NtOpenThreadToken(H, U32, U32, H *);
@@ -25,6 +31,7 @@ API NT NtSetInformationThread(H, U32, void *, U32);
 API NT NtImpersonateThread(H, H, QOS *);
 API NT NtOpenProcess(H *, U32, OA *, U64 *);
 API NT NtQueryInformationThread(H, U32, void *, U32, U32 *);
+API NT NtQueryObject(H, U32, void *, U32, U32 *);
 API NT NtQuerySecurityObject(H, U32, void *, U32, U32 *);
 API NT NtSetSecurityObject(H, U32, SD *);
 API NT NtCreateDirectoryObject(H *, U32, OA *);
@@ -93,6 +100,57 @@ static void inherits(const W *name, U32 control, U32 flags) {
   U32 *acl = (U32 *)((char *)sd + sd[4]);
   IS(sd[0] >> 16, 0x8004 | control); IS(acl[1], 1); IS(acl[2], flags << 8 | 0x140000); IS(acl[3], 0x20003);
 }
+#define KEYS L"\\REGISTRY\\MACHINE\\SOFTWARE\\wkernel names"
+static NT reads(const W *name, U32 want, U32 options) { H h; return done(NtOpenKeyEx(&h, want, at(name, 0, 0), options), &h); }
+// Keys that are gone with the system; a link if `options` has 2.
+static NT key(const W *name, SD *sd, U32 want, U32 options) { H h; U32 how; return done(NtCreateKey(&h, want, at(name, sd, 0), 0, 0, options | 1, &how), &h); }
+// Nobody waits for changes of a key that is gone.
+static void watches(void) {
+  H h, e; IOSB io; U32 how;
+  IS(NtCreateKey(&h, 0xF003F, at(KEYS L"\\gone", 0, 0), 0, 0, 1, &how), 0); IS(NtCreateEvent(&e, 0x1F0003, 0, 0, 0), 0);
+  IS(NtNotifyChangeKey(h, e, 0, 0, &io, 4, 0, 0, 0, 1), 0x103); IS(NtDeleteKey(h), 0); IS(NtNotifyChangeKey(h, e, 0, 0, &io, 4, 0, 0, 0, 1), 0xC000017C);
+  NtClose(h); NtClose(e);
+}
+// The root of a new hive is what its maker's token says, or for everybody if it is a program's own.
+static void hives(void) {
+  H h; U32 sd[64], n; USTR name; OA key = *at(L"\\REGISTRY\\USER\\names", only(0, 0, 1, everyone), 0); name = *key.name; key.name = &name;
+  IS(NtLoadKeyEx(&key, at(L"\\??\\C:\\names.dat", 0, 0), 0, 0, 0, 0, 0, 0), 0);
+  IS(NtOpenKeyEx(&h, 0x20019, &key, 0), 0); IS(NtQuerySecurityObject(h, 4, sd, sizeof sd, &n), 0);
+  U32 *acl = (U32 *)((char *)sd + sd[4]); IS(acl[1], 2); IS(acl[2], 0x140000); IS(acl[3], 0xF003F); IS(NtClose(h), 0); IS(NtUnloadKey(&key), 0);
+  key = *at(L"\\REGISTRY\\A\\names", 0, 0); name = *key.name; key.name = &name;
+  IS(NtLoadKeyEx(&key, at(L"\\??\\C:\\own.dat", 0, 0), 0x10, 0, 0, 0xF003F, &h, 0), 0); IS(NtQuerySecurityObject(h, 0x14, sd, sizeof sd, &n), 0);
+  acl = (U32 *)((char *)sd + sd[4]); IS(acl[1], 3); IS(acl[2], 0x140200); IS(acl[3], 0xF003F); IS(acl[5], 0x01000000);
+  acl = (U32 *)((char *)sd + sd[3]); IS(acl[1], 1); IS(acl[2], 0x140011); IS(acl[3], 1); IS(NtClose(h), 0);
+}
+static void keys(void) {
+  enum { ALL = 0xF003F, READ_KEY = 0x20019, CREATE = 4, LINK = 2, BACKUP = 4 };
+  H h; char was; U32 sd[64], n;
+  IS(key(KEYS, only(0, 2, ALL, everyone), ALL, 0), 0);
+  IS(key(KEYS L"\\all", 0, ALL, 0), 0); IS(key(KEYS L"\\read", only(0, 0, READ, everyone), ALL, 0), 0); IS(key(KEYS L"\\make", only(0, 0, CREATE, everyone), ALL, 0), 0);
+  IS(key(KEYS L"\\closed", only(0, 0, ALL, system), ALL, 0), 0); IS(key(KEYS L"\\closed\\all", only(0, 0, ALL, everyone), ALL, 0), 0);
+  act(made(0x2000, 0));
+  IS(reads(KEYS L"\\all", ALL, 0), 0); IS(reads(KEYS L"\\read", 0x80000000, 0), 0); IS(reads(KEYS L"\\read", READ_KEY | 0x100, 0), 0);
+  IS(reads(KEYS L"\\read", 2, 0), DENIED); IS(reads(KEYS L"\\closed", 1, 0), DENIED);
+  IS(reads(KEYS L"\\all", 0, 0), DENIED); IS(reads(KEYS L"\\all", 0x1000000, 0), DENIED); IS(reads(KEYS L"\\all", 0x100000, 0), DENIED);
+  // Those above do not matter, neither to open a key nor to learn that there is none.
+  IS(reads(KEYS L"\\closed\\all", 1, 0), 0); IS(reads(KEYS L"\\closed\\none", 1, 0), MISSING);
+  // To make one takes a right to that above, and a link one more. The maker gets all he wants.
+  IS(key(KEYS L"\\make\\new", 0, ALL, 0), 0); IS(key(KEYS L"\\make\\link", 0, ALL, LINK), DENIED); IS(key(KEYS L"\\all\\link", 0, ALL, LINK), 0);
+  IS(key(KEYS L"\\all\\poor", only(0, 0, 1, everyone), ALL, 0), 0); IS(key(KEYS L"\\all\\poor", 0, ALL, 0), DENIED);
+  IS(key(KEYS L"\\read\\new", 0, 1, 0), DENIED); IS(key(KEYS L"\\closed\\new", 0, 1, 0), DENIED);
+  IS(reads(KEYS L"\\closed", 1, BACKUP), DENIED);
+  act(0);
+  act(made(0x1000, 1)); IS(reads(KEYS L"\\all", READ_KEY, 0), 0); IS(reads(KEYS L"\\all", 2, 0), DENIED); IS(key(KEYS L"\\all\\low", 0, 1, 0), DENIED); act(0);
+  // With the privilege to back up it is read, whatever was wanted.
+  IS(RtlAdjustPrivilege(17, 1, 0, &was), 0);
+  IS(NtOpenKeyEx(&h, ALL, at(KEYS L"\\closed", 0, 0), BACKUP), 0); IS(NtQueryObject(h, 0, sd, 56, &n), 0); IS(sd[1], 0x1020019); IS(NtClose(h), 0);
+  IS(RtlAdjustPrivilege(17, 0, 0, &was), 0);
+  // What is set stays with the key, not with the handle.
+  IS(NtOpenKeyEx(&h, ALL, at(KEYS L"\\read", 0, 0), 0), DENIED); IS(NtOpenKeyEx(&h, 0x40000, at(KEYS L"\\read", 0, 0), 0), 0);
+  IS(NtSetSecurityObject(h, 4, only(0, 0, GENERIC_ALL, everyone)), 0); IS(NtClose(h), 0);
+  IS(NtOpenKeyEx(&h, ALL, at(KEYS L"\\read", 0, 0), 0), 0); IS(NtQuerySecurityObject(h, 4, sd, sizeof sd, &n), 0);
+  IS(((U32 *)((char *)sd + sd[4]))[3], ALL); IS(NtClose(h), 0);
+}
 void start(void) {
   H h, heir, closed; U64 size = 4096;
   out = RtlGetCurrentPeb()->params->out;
@@ -148,6 +206,9 @@ void start(void) {
   inherits(L"\\names\\heir\\a", 0, 0);
   IS(NtSetSecurityObject(heir, 4, only(0x500, 3, READ | 4, everyone)), 0);
   inherits(L"\\names\\heir\\b", 0x400, 0x10);
+  keys();
+  watches();
+  hives();
   say(bad ? "FAILED\n" : "all passed\n", 0, 0, 0);
   NtTerminateProcess(ME, bad);
 }

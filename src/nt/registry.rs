@@ -5,7 +5,7 @@ use super::{
     rights::{self, key as right},
     Attributes, Blob, Cx, Handler, apphive,
     keywatch::{self, Transaction, Undo},
-    put, token, ustr,
+    put, security, token, ustr,
 };
 use crate::{
     fs,
@@ -79,11 +79,17 @@ pub fn look() -> Look {
     drop(registry());
     Look(kernel().registry.read())
 }
-/// Opens a key. Most have been read from their hive before.
+/// Opens a key, for what `then` says of it. Most have been read from their hive before.
 #[track_caller]
-fn find(base: Option<KeyId>, name: &[u16], link: bool) -> Result<KeyId> {
-    let found = look().find_key(base, name, link).map_err(status)?;
-    found.map_or_else(|| registry().open_key(base, name, link).map_err(status), Ok)
+fn find<T>(base: Option<KeyId>, name: &[u16], link: bool, then: impl FnOnce(&Registry, KeyId) -> Result<T>) -> Result<T> {
+    let r = look();
+    if let Some(k) = r.find_key(base, name, link).map_err(status)? {
+        return then(&r, k);
+    }
+    drop(r);
+    let mut r = registry();
+    let k = r.open_key(base, name, link).map_err(status)?;
+    then(&r, k)
 }
 
 /// A program to start on the terminal once the system is up.
@@ -198,6 +204,13 @@ pub(super) fn mount_at(r: &mut Registry, key: &[u16], path: &std::path::Path) ->
     r.load_hive(key, hive()?, None)
 }
 
+/// Gives the root of a new hive its descriptor.
+pub(super) fn secure(r: &mut Registry, root: KeyId, new: impl FnOnce() -> Vec<u8>) {
+    if r.security(root).is_ok_and(<[u8]>::is_empty) {
+        let _ = r.set_security(root, &new());
+    }
+}
+
 /// Writes the changes of the hive mounted at `root` next to its file, if there are new ones.
 pub(super) fn keep(r: &Registry, root: KeyId, path: &std::path::Path) {
     if r.hive_change_count(root) == Ok(0) {
@@ -259,6 +272,12 @@ fn mount() -> Registry {
         };
         if let Err(e) = made {
             gap!("cannot mount {}: {e:?}", String::from_utf16_lossy(&key));
+        }
+    }
+    // Hives come with their own descriptors.
+    for key in [r"\REGISTRY", r"\REGISTRY\MACHINE", r"\REGISTRY\USER"].into_iter().chain(HIVES.map(|h| h.0)) {
+        if let Ok(k) = r.open_key(None, &utf16(key), false) {
+            secure(&mut r, k, security::of_registry);
         }
     }
     let links = [
@@ -417,11 +436,22 @@ fn target_of(a: &Attributes) -> Result<(Option<KeyId>, Vec<u16>)> {
     Ok((if a.root == 0 { None } else { Some(key(a.root, rights::NONE)?) }, utf16(&a.name)))
 }
 
+const BACKUP_RESTORE: u32 = 4;
+const OPEN_LINK: u32 = 8;
+
+fn path_of(r: &Registry, k: KeyId) -> String {
+    r.key_path(k).map(|p| String::from_utf16_lossy(&p)).unwrap_or_default()
+}
+/// The rights of a handle to a key that is there.
+fn admit(r: &Registry, k: KeyId, want: u32, options: u32) -> Result<u32> {
+    security::admit_key(r.security(k).map_err(status)?, want, options & BACKUP_RESTORE != 0, || path_of(r, k))
+}
+
 fn open(cx: &mut Cx, options: u32, t: Option<Arc<Transaction>>) -> Result<Status> {
     let a = Attributes::read(cx.a(2));
     let (base, name) = target_of(&a)?;
-    let k = find(base, &name, options & 8 != 0)?;
-    cx.put(0, ob::create_as(object(k, t, a.root)?, None, cx.d(1), a.handle())?.0);
+    let (k, access) = find(base, &name, options & OPEN_LINK != 0, |r, k| Ok((k, admit(r, k, cx.d(1), options)?)))?;
+    cx.put(0, ob::create_as(object(k, t, a.root)?, None, access, a.handle())?.0);
     Ok(SUCCESS)
 }
 
@@ -430,15 +460,24 @@ fn create(cx: &mut Cx, out: usize, t: Option<Arc<Transaction>>) -> Result<Status
     let a = Attributes::read(cx.a(2));
     let (base, name) = target_of(&a)?;
     let (class, options) = (utf16(&ustr(cx.a(4))), cx.d(5));
-    let o = CreateOptions {
-        volatile: options & 1 != 0,
-        link: options & 2 != 0,
-        open_link: options & 8 != 0,
-        class: (!class.is_empty()).then_some(&class),
-        security: None,
-    };
-    let (k, d) = {
+    let (link, open_link) = (options & 2 != 0, options & OPEN_LINK != 0);
+    let (k, d, access) = {
         let mut r = registry();
+        let (at, there) = r.place(base, &name, link || open_link).map_err(status)?;
+        let (access, new) = if there {
+            (admit(&r, at, cx.d(1), options)?, None)
+        } else {
+            let parent = r.security(at).map_err(status)?;
+            let (access, sd) = security::new_key(parent, a.descriptor(), cx.d(1), link, options & BACKUP_RESTORE != 0, || path_of(&r, at))?;
+            (access, Some(sd))
+        };
+        let o = CreateOptions {
+            volatile: options & 1 != 0,
+            link,
+            open_link,
+            class: (!class.is_empty()).then_some(&class),
+            security: new.as_deref(),
+        };
         let made = r.create_key(base, &name, &o).map_err(status)?;
         if made.1 == Disposition::Created {
             let _ = r.set_last_write(made.0, fs::nt_time(std::time::SystemTime::now()));
@@ -446,10 +485,10 @@ fn create(cx: &mut Cx, out: usize, t: Option<Arc<Transaction>>) -> Result<Status
                 t.did(Undo::Created(made.0));
             }
         }
-        made
+        (made.0, made.1, access)
     };
     cx.put(out, if d == Disposition::Created { 1u32 } else { 2 });
-    cx.put(0, ob::create_as(object(k, t, a.root)?, None, cx.d(1), a.handle())?.0);
+    cx.put(0, ob::create_as(object(k, t, a.root)?, None, access, a.handle())?.0);
     Ok(SUCCESS)
 }
 
@@ -582,7 +621,8 @@ fn load(cx: &mut Cx) -> Result<Status> {
     let mut r = registry();
     let name = full(&r, base, name)?;
     begin(&file)?;
-    mount_at(&mut r, &name, &file).map_err(status)?;
+    let root = mount_at(&mut r, &name, &file).map_err(status)?;
+    secure(&mut r, root, security::of_hive);
     list(&mut r, &name, Some(&path));
     Ok(SUCCESS)
 }
@@ -594,8 +634,8 @@ fn load_and_open(cx: &mut Cx) -> Result<Status> {
     // The caller may want the root of the hive opened as well.
     if cx.a(6) != 0 {
         let (base, name) = target(cx.a(0))?;
-        let k = find(base, &name, false)?;
-        cx.put(6, ob::create(Object::Key(k.0), None, cx.d(5)).0);
+        let (k, access) = find(base, &name, false, |r, k| Ok((k, admit(r, k, cx.d(5), 0)?)))?;
+        cx.put(6, ob::create(Object::Key(k.0), None, access).0);
     }
     Ok(SUCCESS)
 }
@@ -631,8 +671,8 @@ pub fn path(k: u32) -> Result<String> {
 
 /// The data of a value that is configured in the registry.
 pub fn bytes(key: &str, name: &str) -> Option<Vec<u8>> {
-    let k = find(None, &utf16(key), false).ok()?;
-    Some(look().value(k, &utf16(name)).ok()?.data.to_vec())
+    let data = |r: &Registry, k| Ok(r.value(k, &utf16(name)).map_err(status)?.data.to_vec());
+    find(None, &utf16(key), false, data).ok()
 }
 
 /// The same for a number.

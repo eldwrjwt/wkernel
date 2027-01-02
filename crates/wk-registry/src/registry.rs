@@ -615,6 +615,15 @@ impl Registry {
         }
     }
 
+    /// The key that `path` names, and true, or the one that it would be made in, and false.
+    pub fn place(&mut self, base: Option<KeyId>, path: &[u16], open_link: bool) -> Result<(KeyId, bool)> {
+        Ok(match self.walk(base, path, open_link)? {
+            Walk::Found(i) => (KeyId(i), true),
+            Walk::Missing { parent, .. } => (KeyId(parent), false),
+            Walk::Load { .. } => return Err(Error::Corrupt),
+        })
+    }
+
     /// Opens or creates the last component of `path`; earlier components must
     /// exist.
     pub fn create_key(

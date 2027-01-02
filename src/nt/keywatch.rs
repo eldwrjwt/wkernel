@@ -137,6 +137,7 @@ fn notify(cx: &mut Cx, others: Vec<KeyId>, at: usize) -> Result<Status> {
     let (event, routine, context, iosb) = (cx.a(at), cx.a(at + 1), cx.a(at + 2), cx.a(at + 3));
     let (filter, tree, later) = (cx.d(at + 4), cx.d(at + 5) & 0xFF != 0, cx.d(at + 8) & 0xFF != 0);
     let own = key(cx.a(0), super::rights::key::NOTIFY)?;
+    super::registry::look().change_count(own, filter & KINDS, tree).map_err(super::registry::status)?;
     let id = ob::id(cx.a(0))?;
     let event = {
         let mut t = tables();

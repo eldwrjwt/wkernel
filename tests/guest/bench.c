@@ -19,6 +19,7 @@ NT NtClearEvent(H);
 NT NtReadFile(H, H, H, H, IOSB *, void *, unsigned long, long long *, void *);
 NT NtOpenFile(H *, U32, OA *, IOSB *, U32, U32);
 NT NtOpenEvent(H *, U32, OA *);
+NT NtOpenKeyEx(H *, U32, OA *, U32);
 NT NtClose(H);
 NT NtWaitForSingleObject(H, int, long long *);
 NT NtSignalAndWaitForSingleObject(H, H, int, long long *);
@@ -155,6 +156,9 @@ void start(PEB *p) {
   OA ev = named(3);
   MUST(NtCreateEvent(&named_event, 0x1F0003, &ev, 1, 0));
   TIME("NtOpenEvent, NtClose", (NtOpenEvent(&other, 0x100000, &ev), NtClose(other)));
+  USTR key = us(L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Session Manager");
+  OA at = {48, 0, &key, 0x40, 0, 0};
+  TIME("NtOpenKeyEx, NtClose", (MUST(NtOpenKeyEx(&other, 0x20019, &at, 0)), NtClose(other)));
   static char page[65536];
   USTR n = us(L"\\SystemRoot\\System32\\ntdll.dll");
   OA a = {48, 0, &n, 0x40, 0, 0};

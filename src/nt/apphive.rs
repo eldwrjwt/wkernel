@@ -155,6 +155,7 @@ pub fn load(cx: &mut Cx) -> Result<Status> {
         let mut r = registry();
         let k = kernel();
         let (root, used) = mount(&mut r, &mut k.app_hives.lock(), &k.app_hive_left, &name, &file, cx.d(2))?;
+        registry::secure(&mut r, root, super::security::of_app_hive);
         // The name of a hive that was there already stands for nothing.
         if r.open_key(None, &utf16(&name), false).is_ok() {
             registry::list(&mut r, &utf16(&name), Some(&path));

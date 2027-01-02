@@ -11,9 +11,12 @@ use crate::{
     status::*,
     vm,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering::Relaxed},
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 const DACL_PRESENT: u16 = 4;
@@ -52,18 +55,27 @@ unsafe fn read_acl(p: u64) -> Vec<u8> {
 }
 
 /// Entries of an ACL: type, flags, everything from the mask on.
-fn entries(acl: &[u8]) -> Vec<(u8, u8, &[u8])> {
-    let mut v = vec![];
+fn walk(acl: &[u8]) -> impl Iterator<Item = (u8, u8, &[u8])> {
     let mut rest = acl.get(8..).unwrap_or_default();
-    while let [kind, flags, a, b, ..] = *rest {
+    std::iter::from_fn(move || {
+        let [kind, flags, a, b, ..] = *rest else { return None };
         let n = u16::from_le_bytes([a, b]) as usize;
-        if n < 8 || n > rest.len() {
-            break;
-        }
-        v.push((kind, flags, &rest[4..n]));
+        let body = rest.get(4..n).filter(|b| b.len() >= 4)?;
         rest = &rest[n..];
-    }
-    v
+        Some((kind, flags, body))
+    })
+}
+fn entries(acl: &[u8]) -> Vec<(u8, u8, &[u8])> {
+    walk(acl).collect()
+}
+/// Whether the SID of an entry is all there.
+fn names_one((kind, _, body): (u8, u8, &[u8])) -> bool {
+    let at = match kind {
+        // Flags, then up to two GUIDs.
+        5..=8 | 11 | 12 | 15 | 16 => 8 + 16 * body.get(4).map_or(0, |f| (f & 3).count_ones() as usize),
+        _ => 4,
+    };
+    body.get(at + 1).is_some_and(|n| body.len() >= at + 8 + 4 * usize::from(*n))
 }
 pub fn acl(revision: u8, entries: &[(u8, u8, Vec<u8>)]) -> Vec<u8> {
     let size = 8 + entries.iter().map(|e| 4 + e.2.len()).sum::<usize>();
@@ -171,33 +183,12 @@ impl Descriptor {
 
     /// Reads the self-relative form from where anybody may have written it.
     pub fn parse(b: &[u8]) -> Option<Self> {
-        let word = |at: usize| Some(u16::from_le_bytes(*b.get(at..)?.first_chunk()?));
-        let part = |i: usize| {
-            let at = u32::from_le_bytes(*b.get(4 + 4 * i..)?.first_chunk()?) as usize;
-            Some(if at == 0 { None } else { Some((at, b.get(at..)?)) })
-        };
-        let sid = |i| match part(i)? {
-            None => Some(vec![]),
-            Some((_, s)) => s.get(..8 + 4 * usize::from(*s.get(1)?)).map(<[u8]>::to_vec),
-        };
-        let list = |i, bit| match part(i)? {
-            _ if word(2)? & bit == 0 => Some(None),
-            None => Some(Some(vec![])),
-            Some((at, l)) => {
-                let l = l.get(..usize::from(word(at + 2)?)).filter(|l| l.len() >= 8)?;
-                let told = usize::from(u16::from_le_bytes([l[4], l[5]]));
-                (entries(l).len() == told).then(|| Some(l.to_vec()))
-            }
-        };
-        let control = word(2)?;
-        if b[0] != 1 || control & SELF_RELATIVE == 0 {
-            return None;
-        }
+        let (control, owner, group, sacl, dacl) = pieces(b)?;
         Some(Descriptor {
-            owner: sid(0)?,
-            group: sid(1)?,
-            sacl: list(2, SACL_PRESENT)?,
-            dacl: list(3, DACL_PRESENT)?,
+            owner: owner.to_vec(),
+            group: group.to_vec(),
+            sacl: sacl.map(<[u8]>::to_vec),
+            dacl: dacl.map(<[u8]>::to_vec),
             control: control & !(SELF_RELATIVE | SACL_PRESENT | DACL_PRESENT),
         })
     }
@@ -227,6 +218,34 @@ impl Descriptor {
         }
         b.0
     }
+}
+
+/// The control bits, owner, group, SACL and DACL of a descriptor in one piece, if it is sound.
+type Pieces<'a> = (u16, &'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
+fn pieces(b: &[u8]) -> Option<Pieces<'_>> {
+    let word = |at: usize| Some(u16::from_le_bytes(*b.get(at..)?.first_chunk()?));
+    let part = |i: usize| {
+        let at = u32::from_le_bytes(*b.get(4 + 4 * i..)?.first_chunk()?) as usize;
+        Some(if at == 0 { None } else { Some((at, b.get(at..)?)) })
+    };
+    let sid = |i| match part(i)? {
+        None => Some(&b[..0]),
+        Some((_, s)) => s.get(..8 + 4 * usize::from(*s.get(1)?)),
+    };
+    let list = |i, bit| match part(i)? {
+        _ if word(2)? & bit == 0 => Some(None),
+        None => Some(Some(&b[..0])),
+        Some((at, l)) => {
+            let l = l.get(..usize::from(word(at + 2)?)).filter(|l| l.len() >= 8)?;
+            let told = usize::from(u16::from_le_bytes([l[4], l[5]]));
+            (walk(l).filter(|e| names_one(*e)).count() == told).then_some(Some(l))
+        }
+    };
+    let control = word(2)?;
+    if b[0] != 1 || control & SELF_RELATIVE == 0 {
+        return None;
+    }
+    Some((control, sid(0)?, sid(1)?, list(2, SACL_PRESENT)?, list(3, DACL_PRESENT)?))
 }
 
 /// Entries of a new list for an object of a kind: type, flags, everything from the mask on.
@@ -471,6 +490,7 @@ const PROCESSES: u32 = 1;
 const RIGHTS: u32 = 2;
 const TOKENS: u32 = 4;
 const OBJECTS: u32 = 8;
+const KEYS: u32 = 16;
 
 /// `--refuse`: a list of what is refused to who may not have it: processes and threads, tokens, named
 /// objects, and calls by handles without the right.
@@ -480,6 +500,7 @@ pub fn set_held(list: &str) {
         "rights" => RIGHTS,
         "tokens" => TOKENS,
         "objects" => OBJECTS,
+        "keys" => KEYS,
         "none" => 0,
         k => {
             eprintln!("wkernel: --refuse {k} is not known");
@@ -497,8 +518,21 @@ fn settle<T>(bit: u32, what: impl std::fmt::Display, instead: T, e: Status) -> R
     }
     let t = effective();
     let user = super::access::text(&t.user);
-    gap!("would be refused to {user} in {}: {what}: {e:#x}", crate::kernel::me().path);
+    let text = format!("{user} in {}: {what}: {e:#x}", crate::kernel::me().path);
+    if is_news(&text) {
+        gap!("would be refused to {text}");
+    }
     Ok(instead)
+}
+
+/// Whether the process has not said this yet, as far as it remembers: some programs try the same
+/// thousands of times.
+fn is_news(text: &str) -> bool {
+    static SAID: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    let h = h.finish();
+    SAID[h as usize % SAID.len()].swap(h, Relaxed) != h
 }
 
 /// Whether the process that is protected by `other` has nothing to fear from one with `own`:
@@ -568,6 +602,84 @@ pub fn admit(t: &mut Tables, id: ObjId, want: u32) -> Result<u32> {
         };
         settle(bit, format_args!("{what} for {want:#x}"), want, e)
     })
+}
+
+/// The bits of KEY_WOW64_64KEY and KEY_WOW64_32KEY, which are no rights.
+const VIEWS: u32 = 0x300;
+
+/// The descriptor of \REGISTRY and of the keys in it that are no hives. What the kernel makes below
+/// has the same.
+pub fn of_registry() -> Vec<u8> {
+    const ALL: u32 = 0xF_003F;
+    const READ: u32 = 0x2_0019;
+    // Apps, and those of them that may read the registry.
+    let able = [3, 1024, 1065365936, 1281604716, 3511738428, 1654721687, 432734479, 3232135806, 4053264122, 3456934681];
+    let (system, admins) = (sid(5, &[18]), sid(5, &[32, 544]));
+    let list = [(ALL, system.clone()), (ALL, admins), (READ, sid(1, &[0])), (READ, sid(5, &[12])), (READ, sid(15, &[2, 1])), (READ, sid(15, &able))];
+    let list = list.map(|(mask, who)| (0, CONTAINER_INHERIT, Blob::default().d(mask).0.into_iter().chain(who).collect()));
+    Descriptor { owner: system.clone(), group: system, dacl: Some(acl(2, &list)), ..Default::default() }.write(7)
+}
+
+/// The descriptor of the root of a new hive: only what its maker's token says.
+pub fn of_hive() -> Vec<u8> {
+    complete(Descriptor::default(), "Key", true, None, &effective(), 0).write(0x1FF)
+}
+
+/// The same for a hive that a program has for itself. Apps may share it.
+pub fn of_app_hive() -> Vec<u8> {
+    const ALL: u32 = 0xF_003F;
+    let entry = |mask: u32, who: Sid| Blob::default().d(mask).0.into_iter().chain(who).collect::<Vec<u8>>();
+    let list = [sid(1, &[0]), sid(15, &[2, 1]), sid(5, &[12])].map(|who| (0, CONTAINER_INHERIT, entry(ALL, who)));
+    let low = [(0x11, 0, entry(1, sid(16, &[0x1000])))];
+    let t = effective();
+    let s = t.state.lock();
+    Descriptor { owner: s.owner.clone(), group: s.group.clone(), dacl: Some(acl(2, &list)), sacl: Some(acl(2, &low)), ..Default::default() }.write(0x1FF)
+}
+
+/// The rights of a handle to a key with the descriptor `sd`, by its bytes, that the caller opens as
+/// `want`. `backup`: for a copy of it or to put one back, for which the privileges are what counts.
+pub fn admit_key(sd: &[u8], want: u32, backup: bool, name: impl Fn() -> String) -> Result<u32> {
+    if crate::km::is_caller() {
+        return Ok(want);
+    }
+    let (token, want) = (effective(), want & !VIEWS);
+    if backup {
+        return copier(&token).ok_or(ACCESS_DENIED).or_else(|e| settle(KEYS, format_args!("key {} for a backup", name()), want, e));
+    }
+    let r = match sd {
+        _ if want == 0 => Err(ACCESS_DENIED),
+        [] => Ok(spelled("Key", want)),
+        // Anybody can have written the file of a hive.
+        _ if pieces(sd).is_none() => Err(ACCESS_DENIED),
+        _ => may_act(&token).and_then(|()| unsafe { super::access::ask(sd.as_ptr() as u64, &token, want, &mapping("Key")) }),
+    };
+    // For keys a privilege that is missing is no answer of its own.
+    let r = r.map_err(|e| if e == PRIVILEGE_NOT_HELD { ACCESS_DENIED } else { e });
+    r.or_else(|e| settle(KEYS, format_args!("key {} for {want:#x}", name()), want, e))
+}
+
+/// What who copies keys may do with them, by his privileges.
+fn copier(token: &Token) -> Option<u32> {
+    const BACKUP: u32 = 17;
+    const RESTORE: u32 = 18;
+    let read = if token.has(BACKUP) { 0x2_0019 | rights::SYSTEM_SECURITY } else { 0 };
+    let write = if token.has(RESTORE) { 0xF_0006 | rights::SYSTEM_SECURITY } else { 0 };
+    Some(read | write).filter(|r| *r != 0)
+}
+
+/// The rights to a key that the caller makes in one with the descriptor `parent`, and the descriptor
+/// of the new one. Who makes a key gets all that he wants.
+pub fn new_key(parent: &[u8], given: Option<Descriptor>, want: u32, link: bool, backup: bool, name: impl Fn() -> String) -> Result<(u32, Vec<u8>)> {
+    const CREATE: u32 = 4;
+    const CREATE_LINK: u32 = 0x20;
+    let token = effective();
+    let copier = if backup { copier(&token) } else { None };
+    if copier.is_none() {
+        admit_key(parent, CREATE | if link { CREATE_LINK } else { 0 }, false, || format!("{}, to make one in it", name()))?;
+    }
+    let parent = Descriptor::parse(parent);
+    let d = complete(given.unwrap_or_default(), "Key", true, parent.as_ref(), &token, 0);
+    Ok((copier.unwrap_or_else(|| spelled("Key", want & !VIEWS)), d.write(0x1FF)))
 }
 
 /// The same for the token `x`, which `token` opens.
@@ -673,8 +785,16 @@ fn of(h: u64, need: u32) -> Result<(Arc<Descriptor>, &'static str)> {
         let id = object_of(&mut t, h, need)?;
         (of_any(&mut t, id), t.object(id).kind(), file_of(&mut t, id))
     };
-    let d = file.and_then(|f| file_security::get(&f)).or(d);
-    // Keys are not kept with their descriptors yet, nor are all files. What has no name needs none.
+    let d = if kind == "Key" {
+        let k = super::registry::key(h, need)?;
+        let r = super::registry::look();
+        let sd = r.security(k).map_err(super::registry::status)?;
+        Descriptor::parse(sd).map(Arc::new)
+    } else {
+        file.and_then(|f| file_security::get(&f)).or(d)
+    };
+    // Keys of hives that we once made may lack their descriptors, and so do some files. What has no
+    // name needs none.
     if d.is_none() && !matches!(kind, "Key" | "File") {
         return Ok((Default::default(), kind));
     }
@@ -724,6 +844,10 @@ pub const TABLE: &[(&str, Handler)] = &[
             d.sacl = new.sacl;
         }
         d.control = controls(d.control, new.control, info);
+        if kind == "Key" {
+            let k = super::registry::key(h, rights::NONE)?;
+            return super::registry::registry().set_security(k, &d.write(0x1FF)).map(|()| SUCCESS).map_err(super::registry::status);
+        }
         let mut t = tables();
         let id = object_of(&mut t, h, rights::NONE)?;
         if let Some(f) = file_of(&mut t, id) {
@@ -852,6 +976,9 @@ mod tests {
         assert_eq!((&back.owner, &back.group, &back.dacl, &back.sacl), (&d.owner, &d.group, &d.dacl, &d.sacl));
         // Cut anywhere, or with any byte wrong, it is refused or read, but never beyond its end.
         assert!((0..b.len()).all(|n| Descriptor::parse(&b[..n]).is_none()));
+        // The same for a SID that leaves its entry.
+        let long = acl(2, &[(0, 0, Blob::default().d(1).b(1).b(3).0.into_iter().chain([0; 10]).collect())]);
+        assert!(Descriptor::parse(&Descriptor { dacl: Some(long), ..Default::default() }.write(4)).is_none());
         for i in 0..b.len() {
             let mut bad = b.clone();
             bad[i] = 0xFF;
@@ -897,7 +1024,7 @@ mod tests {
         let list = acl(2, &[read(0), read(OBJECT_INHERIT | INHERIT_ONLY), read(CONTAINER_INHERIT | INHERIT_ONLY)]);
         let mut parent = Descriptor { dacl: Some(list), ..Default::default() };
         let of = |p: &Descriptor, kind| {
-            let d = complete(Descriptor::default(), kind, kind == "Directory", Some(p), &t, 0);
+            let d = complete(Descriptor::default(), kind, kind != "Event", Some(p), &t, 0);
             let list = entries(d.dacl.as_ref().unwrap()).iter().map(|e| (e.1, e.2[..4].try_into().map(u32::from_le_bytes).unwrap())).collect::<Vec<_>>();
             (d.control, list)
         };
@@ -907,6 +1034,14 @@ mod tests {
         assert_eq!(of(&parent, "Directory"), (0, vec![(OBJECT_INHERIT | INHERIT_ONLY, 1 << 31), (0, 0x2_0003), (wait, 1 << 31)]));
         parent.control = DACL_INHERITED;
         assert_eq!(of(&parent, "Event"), (DACL_INHERITED, vec![(INHERITED, 0x2_0001)]));
+        // A key keeps what it gets and hands on as one entry, if the kind changes nothing of it, and
+        // with a label goes the mark of the other list.
+        let special = (0, CONTAINER_INHERIT, Blob::default().d(1).0.into_iter().chain(sid(1, &[0])).collect());
+        let low = (0x11, CONTAINER_INHERIT, Blob::default().d(1).0.into_iter().chain(sid(16, &[0x1000])).collect());
+        let above = Descriptor { dacl: Some(acl(2, &[special])), sacl: Some(acl(2, &[low])), control: SACL_INHERITED, ..Default::default() };
+        assert_eq!(of(&above, "Key"), (SACL_INHERITED, vec![(CONTAINER_INHERIT, 1)]));
+        let key = complete(Descriptor::default(), "Key", true, Some(&above), &t, 0);
+        assert_eq!(entries(key.sacl.as_ref().unwrap())[0].1, CONTAINER_INHERIT | INHERITED);
         // Without any, it is as the token says; what is given counts alone.
         assert_eq!(of(&Descriptor::default(), "Event").1.len(), 2);
         let given = complete(parent.clone(), "Event", false, Some(&parent), &t, 0);

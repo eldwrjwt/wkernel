@@ -10,7 +10,7 @@ scripts/guests.sh "$out/guests" x64 "$nano/Windows/System32/ntdll.dll"
 scripts/terminal.sh "$out/terminal" x64 "$nano/Windows/System32"
 scripts/pipes.sh $exe "$out/guests" "$nano"
 for t in tokens unwind access; do scripts/pipes.sh $exe "$out/guests" "$nano" $t; done
-scripts/pipes.sh $exe "$out/guests" "$nano" names --refuse processes,rights,tokens,objects
+scripts/pipes.sh $exe "$out/guests" "$nano" names --refuse processes,rights,tokens,objects,keys
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
   for t in jobs devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks sockets; do echo "$t $nano"; done

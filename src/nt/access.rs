@@ -1,7 +1,7 @@
 //! Access checks: which rights a security descriptor gives to a token.
 //!
 //! Programs that ask are answered from here, and so is who opens an object, or wants more rights with
-//! a copy of a handle. Files and keys are still opened for everybody.
+//! a copy of a handle. Files are still opened for everybody.
 use super::{
     Cx, Handler, rights,
     token::{self, Token},
@@ -90,6 +90,11 @@ unsafe fn left_by_label(sacl: u64, integrity: u32, map: &Mapping) -> u32 {
     if policy & NO_READ_UP == 0 { all } else { all & !map[0] }
 }
 
+/// Whether two SIDs are equal. Most that are not differ in their last number.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.last_chunk::<4>() == b.last_chunk() && a == b
+}
+
 /// The rights granted out of those wanted, or a refusal.
 ///
 /// # Safety
@@ -100,11 +105,11 @@ unsafe fn check((owner, sacl, dacl): Parts, me: Option<&[u8]>, t: &Token, want: 
         if x == SELF { me.unwrap_or(x) } else { x }
     }
     let listed = |list: &[(token::Sid, u32)], x: &[u8], deny: bool| {
-        list.iter().any(|g| g.0 == x && (g.1 & ENABLED != 0 || deny && g.1 & DENY_ONLY != 0))
+        list.iter().any(|g| same(&g.0, x) && (g.1 & ENABLED != 0 || deny && g.1 & DENY_ONLY != 0))
     };
     let has = |x: &[u8], deny: bool| {
         let x = real(x, me);
-        x == t.user && (deny || t.user_enabled()) || listed(&s.groups, x, deny)
+        same(x, &t.user) && (deny || t.user_enabled()) || listed(&s.groups, x, deny)
     };
     let restricted = |x: &[u8], deny: bool| listed(&t.restricted, real(x, me), deny);
     let privileged = |p: u32| s.privileges.iter().any(|x| x.0 == p && x.1 & 2 != 0);
@@ -166,7 +171,12 @@ unsafe fn check((owner, sacl, dacl): Parts, me: Option<&[u8]>, t: &Token, want: 
     if restricted_owns && !limited {
         second |= OWNER_RIGHTS;
     }
+    let whole = !t.is_restricted() && t.package.is_none();
     for (kind, flags, mask, p) in entries {
+        // What is granted once stays so, whatever comes after it.
+        if whole && !maximum && want & !granted == 0 {
+            break;
+        }
         // Entries that are only there to be inherited.
         if flags & 8 != 0 {
             continue;

@@ -159,9 +159,10 @@ some programs), `--clock` (where the time goes) and breakpoints in the drivers, 
 
 Who opens a process or thread needs the rights that its descriptor and label give, and a handle is good
 only for what it was opened with. If a program fails with "access denied", `--refuse none` shows whether
-that is why: then nothing of this is refused, and each case is logged with who wanted what.
-`--refuse processes,rights,tokens,objects` also refuses tokens and named objects, which are only
-logged by default.
+that is why: then nothing of this is refused, and each case is logged once per process, with who
+wanted what.
+`--refuse processes,rights,tokens,objects,keys` also refuses tokens, named objects and registry keys,
+which are only logged by default.
 
 When a service or program of Windows itself crashes, let Windows Error Reporting write a dump:
 
