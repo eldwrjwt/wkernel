@@ -46,3 +46,4 @@ x86_64-w64-mingw32-g++ $warn -c "$here/settings.cpp" -o "$dir/out/settings.obj"
 libs="-Wl,--start-group $(find "$dir/build/libs" "$dir/build/subprojects" -name '*.a' ! -name '*.dll.a' | tr '\n' ' ') -Wl,--end-group"
 x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/"{create,adapter,core,order,shader,parts,windows,settings}.obj $libs $wrap \
   -lgdi32 -ldxgi -lole32 -lversion -lpathcch -o "$dir/out/wkgpu12.dll"
+x86_64-w64-mingw32-g++ $warn -static -s "$here/guest_test.cpp" -o "$dir/out/guest_test12.exe" -ldxgi -ldxguid

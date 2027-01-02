@@ -86,13 +86,26 @@ pub fn want(file: String) {
     owned::prepare();
 }
 
-/// The user-mode driver for Direct3D.
-pub const DRIVER: &str = r"C:\Windows\System32\wkgpu.dll";
+/// The user-mode drivers for Direct3D: that for 9, 10 and 11, and that for 12.
+const DRIVER: &str = r"C:\Windows\System32\wkgpu.dll";
+const DRIVER_12: &str = r"C:\Windows\System32\wkgpu12.dll";
+
+fn is_there(driver: &str) -> bool {
+    crate::fs::resolve(&format!(r"\??\{driver}")).is_ok_and(|f| f.exists())
+}
+/// The drivers' names, as dxgkrnl wants them: for Direct3D 9, 10, 11, and 12 if there is one.
+pub fn drivers() -> Vec<String> {
+    names(is_there(DRIVER_12))
+}
+fn names(has_12: bool) -> Vec<String> {
+    [DRIVER; 3].into_iter().chain(has_12.then_some(DRIVER_12)).map(String::from).collect()
+}
+
 /// Asks what GPU the library has, if guests have a driver for it. Without one an adapter would only
 /// be in the way: programs would take it and fail.
 pub fn look() {
     if let Some(file) = LIBRARY.get().and_then(|f| f.to_str().ok())
-        && crate::fs::resolve(&format!(r"\??\{DRIVER}")).is_ok_and(|f| f.exists())
+        && is_there(DRIVER)
     {
         host::ask(file);
     }
@@ -492,6 +505,12 @@ mod tests {
         assert!(FUNCTIONS.iter().all(|f| f.args <= 15 && f.floats.count_ones() <= 3));
         assert!(FUNCTIONS.is_sorted_by_key(|f| f.name));
         assert!(!allowed(b"VK_KHR_external_semaphore_fd\0") && allowed(b"VK_KHR_external_memory_fd\0") && allowed(b"VK_KHR_maintenance5\0"));
+    }
+
+    #[test]
+    fn the_driver_for_12_is_named_only_if_it_is_there() {
+        assert_eq!(names(false), [DRIVER; 3]);
+        assert_eq!(names(true), [DRIVER, DRIVER, DRIVER, DRIVER_12]);
     }
 
     #[test]

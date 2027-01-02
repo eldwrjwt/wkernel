@@ -148,8 +148,8 @@ fn install(d: &host::Device, device: &str, class: &str) -> std::result::Result<(
         (
             format!(r"Control\Class\{class}"),
             vec![
-                // For Direct3D 9, 10 and 11. Without a name dxgkrnl takes no adapter that draws.
-                ("UserModeDriverName", list(&[gpu::DRIVER; 3].map(String::from))),
+                // Without a name dxgkrnl takes no adapter that draws.
+                ("UserModeDriverName", list(&gpu::drivers())),
                 ("DriverDesc", text(&d.name)), ("ProviderName", text("wkernel")), ("MatchingDeviceId", text(&names[3])),
             ],
         ),

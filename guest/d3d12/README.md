@@ -20,9 +20,16 @@ says so once in the log, and fails where it can.
 | `create`, `settings` | a device of vkd3d-proton's, and its settings |
 | `windows` | the export and the log |
 | `core_test`, `draw_test` | tests without and with a GPU. `draw_test bench` measures, `draw_test damage` tries damaged parts. |
+| `guest_test` | `guest_test12.exe`, for the guest: a triangle on the first adapter and on WARP, and the order of queues |
 
 `build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler
 checks memory in the tests too.
+
+## In the guest
+
+Put `wkgpu12.dll` into `C:\Windows\System32` beside `wkgpu.dll` ([d3d11](../d3d11)) and `vulkan-1.dll`, and start with
+`--vulkan`. Without the file nothing changes: Direct3D 12 stays on WARP. `WKGPU_LOG` names a file for the log of the
+driver. If it ends in `\` it is a directory, with one file for each process.
 
 vkd3d-proton would keep compiled shaders in a file in the program's directory, and write messages to the program's
 standard error. Here it does not, unless `VKD3D_SHADER_CACHE_PATH` says where, and `VKD3D_DEBUG` how much.
