@@ -24,6 +24,8 @@ pub const THREAD_MODE: u64 = 0x232;
 pub const PROCESS_PEB: u64 = 0x2E0;
 /// How far the pc is behind a breakpoint that was reached.
 pub const PAST_BREAKPOINT: u64 = 1;
+/// Code has addresses as they are, so there is nothing to do but what is done for all processors.
+pub fn lower_immediates(_: &mut [u8], _: impl Fn(usize) -> bool) {}
 /// Whether a thread can be made to trap after each instruction.
 pub const CAN_STEP: bool = true;
 /// The size of the instruction for `Trap::Assert`.

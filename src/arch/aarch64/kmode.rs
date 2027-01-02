@@ -30,6 +30,19 @@ pub const THREAD_MODE: u64 = 0x252;
 pub const PROCESS_PEB: u64 = 0x2D0;
 /// How far the pc is behind a breakpoint that was reached.
 pub const PAST_BREAKPOINT: u64 = 0;
+/// `mov xN, #0x7FFF_FFFF_0000`, the end of what belongs to user mode, and the same with `GUEST_END`.
+const USER_END: [u32; 2] = [0xB270_7BE0, 0xB25A_03E0];
+const _: () = assert!(crate::vm::GUEST_END == 1 << 38);
+/// Puts the guest's end into code that has it in an instruction, except where code is not to be changed.
+pub fn lower_immediates(code: &mut [u8], fixed: impl Fn(usize) -> bool) {
+    let [from, to] = USER_END;
+    for (i, c) in code.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let old = u32::from_le_bytes(*c);
+        if old & !31 == from && !fixed(4 * i) {
+            *c = (to | old & 31).to_le_bytes();
+        }
+    }
+}
 /// Whether a thread can be made to trap after each instruction.
 pub const CAN_STEP: bool = false;
 /// The size of the instruction for `Trap::Assert`.
@@ -825,6 +838,18 @@ pub fn callback_frame(number: u32, input: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_user_mode_is_the_guests() {
+        unsafe {
+            let (theirs, ours): (u64, u64);
+            std::arch::asm!(".inst {}", ".inst {}", const USER_END[0] | 3, const USER_END[1] | 4, out("x3") theirs, out("x4") ours);
+            assert_eq!([theirs, ours], [0x7FFF_FFFF_0000, crate::vm::GUEST_END]);
+        }
+        let mut code = [USER_END[0] | 9, USER_END[0] | 8, 0xD65F_03C0].map(u32::to_le_bytes).concat();
+        lower_immediates(&mut code, |at| at == 4);
+        assert_eq!(code, [USER_END[1] | 9, USER_END[0] | 8, 0xD65F_03C0].map(u32::to_le_bytes).concat());
+    }
 
     #[test]
     fn finds_what_code_refers_to() {

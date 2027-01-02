@@ -234,6 +234,7 @@ fn lower(code: &mut [u8], fixed: impl Fn(usize) -> bool) {
         code[at..at + 8].copy_from_slice(&v.to_le_bytes());
         free = at + 8;
     }
+    arch::lower_immediates(code, fixed);
 }
 /// Where these bytes are.
 fn places<'a>(m: &'a [u8], what: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
