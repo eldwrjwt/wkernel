@@ -162,6 +162,10 @@ static void processes(void) {
   debt[0] = 2; IS(NtQueryInformationProcess((H)-1, 65, debt, 32, 0), 0xC0000059); debt[0] = 3; debt[1] = 1; IS(NtQueryInformationProcess((H)-1, 65, debt, 32, 0), 0xC000000D);
 #ifndef __aarch64__
   IS(NtQuerySystemInformation(0xEC, buf, 4, &n), 0xC00000BB);
+  // No file that memory is paged to: one entry, of size 0 and without a name.
+  for (U32 i = 0; i < 0x28; i++) buf[i] = 0xFF;
+  IS(NtQuerySystemInformation(0x12, buf, 0x200, 0), 0);
+  for (U32 i = 0; i < 0x20; i += 4) IS(*(U32 *)(buf + i), 0);
 #endif
   IS(NtQueryInformationThread((H)-2, 30, v, 16, &n), 0); IS(n, 16); IS(v[0] & 1, 1); IS(v[1], 0); IS(NtQueryInformationThread((H)-2, 30, buf, 32, 0), 0xC0000004);
   IS(NtQueryInformationProcess((H)-1, 50, buf, 0, &n), 0xC0000004); IS(n > 8, 1); IS(NtQueryInformationProcess((H)-1, 50, buf, n, 0), 0); IS(*(W *)(buf + 4) + 6, n);

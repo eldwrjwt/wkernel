@@ -434,8 +434,8 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         }
         0x50 => memory_lists(&meminfo()),
         // Files that memory is paged to, in the old form and with their limits: there are none, as
-        // the host sees to that.
-        0x12 | 0x90 => b,
+        // the host sees to that. Programs know it from a first entry of size 0.
+        0x12 | 0x90 => b.zero(if super::narrow::pointer() == 8 { 0x20 } else { 0x18 } + if class == 0x90 { 8 } else { 0 }),
         // SystemPerformanceInformation: idle time, transfers, then memory in pages, page faults, and
         // far behind them the context switches and what could still be used. System calls are not
         // counted, as each would take longer, and nor are the pools.

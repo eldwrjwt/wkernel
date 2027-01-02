@@ -297,6 +297,11 @@ fn mount() -> Registry {
             gap!("cannot link {from}: {e:?}");
         }
     }
+    if r.open_key(None, &utf16(COUNTERS), false).is_ok() {
+        for (name, _) in STAND_INS {
+            let _ = r.create_key(None, &utf16(&format!(r"{COUNTERS}\{name}")), &CreateOptions { volatile: true, ..Default::default() });
+        }
+    }
     hardware(&mut r);
     network(&mut r);
     settings(&mut r);
@@ -475,12 +480,35 @@ fn admit(r: &Registry, k: KeyId, want: u32, options: u32) -> Result<u32> {
     security::admit_key(r.security(k).map_err(status)?, want, options & BACKUP_RESTORE != 0, || path_of(r, k))
 }
 
+/// The names of performance counters, which the keys below are for.
+const COUNTERS: &str = r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib";
+/// Keys there without values of their own, for English and for the language of the system. Who
+/// opens one is to use a handle that is no object but known to all, and finds its number in place
+/// of how many values there are: HKEY_PERFORMANCE_TEXT, HKEY_PERFORMANCE_NLSTEXT.
+const STAND_INS: [(&str, u32); 2] = [("009", 0x8000_0050), ("CurrentLanguage", 0x8000_0060)];
+
+/// `name`: of the key, or the path by which it was found.
+fn stands_for(r: &Registry, k: KeyId, name: &[u16]) -> Option<u32> {
+    // Few are called so, and only for these the whole path matters.
+    let (last, number) = STAND_INS.iter().find(|s| ends_like(name, s.0))?;
+    path_of(r, k).eq_ignore_ascii_case(&format!(r"{COUNTERS}\{last}")).then_some(*number)
+}
+fn ends_like(name: &[u16], end: &str) -> bool {
+    let lower = |c: u8| u16::from(c.to_ascii_lowercase());
+    name.len() >= end.len() && name.iter().rev().zip(end.bytes().rev()).all(|(a, b)| *a < 128 && lower(*a as u8) == lower(b))
+}
+/// How a key was opened.
+fn opened(r: &Registry, k: KeyId, name: &[u16]) -> Status {
+    if stands_for(r, k, name).is_some() { PREDEFINED_HANDLE } else { SUCCESS }
+}
+
 fn open(cx: &mut Cx, options: u32, t: Option<Arc<Transaction>>) -> Result<Status> {
     let a = Attributes::read(cx.a(2));
     let (base, name) = target_of(&a)?;
-    let (k, access) = find(base, &name, options & OPEN_LINK != 0, |r, k| Ok((k, admit(r, k, cx.d(1), options)?)))?;
+    let what = |r: &Registry, k| Ok((k, admit(r, k, cx.d(1), options)?, opened(r, k, &name)));
+    let (k, access, how) = find(base, &name, options & OPEN_LINK != 0, what)?;
     cx.put(0, ob::create_as(object(k, t, a.root)?, None, access, a.handle())?.0);
-    Ok(SUCCESS)
+    Ok(how)
 }
 
 /// `out`: which argument takes how it went.
@@ -489,7 +517,7 @@ fn create(cx: &mut Cx, out: usize, t: Option<Arc<Transaction>>) -> Result<Status
     let (base, name) = target_of(&a)?;
     let (class, options) = (utf16(&ustr(cx.a(4))), cx.d(5));
     let (link, open_link) = (options & 2 != 0, options & OPEN_LINK != 0);
-    let (k, d, access) = {
+    let (k, d, access, how) = {
         let mut r = registry();
         let (at, there) = r.place(base, &name, link || open_link).map_err(status)?;
         let (access, new) = if there {
@@ -513,11 +541,11 @@ fn create(cx: &mut Cx, out: usize, t: Option<Arc<Transaction>>) -> Result<Status
                 t.did(Undo::Created(made.0));
             }
         }
-        (made.0, made.1, access)
+        (made.0, made.1, access, opened(&r, made.0, &name))
     };
     cx.put(out, if d == Disposition::Created { 1u32 } else { 2 });
     cx.put(0, ob::create_as(object(k, t, a.root)?, None, access, a.handle())?.0);
-    Ok(SUCCESS)
+    Ok(how)
 }
 
 /// Copies a variable-length result; one that does not fit is cut off after its fixed part.
@@ -796,7 +824,11 @@ pub const TABLE: &[(&str, Handler)] = &[
             match class {
                 // Of a hundred queries ninety are for the tags of a handle.
                 6.. => r.check(k).map_err(status).and_then(|_| key_constant(class))?,
-                2 | 4 => key_info(&r.key_info(k).map_err(status)?, || Err(INVALID_PARAMETER), class)?,
+                2 | 4 => {
+                    let mut i = r.key_info(k).map_err(status)?;
+                    i.values = stands_for(&r, k, &i.name).unwrap_or(i.values);
+                    key_info(&i, || Err(INVALID_PARAMETER), class)?
+                }
                 _ => key_info(&r.key_summary(k).map_err(status)?, || r.key_path(k).map_err(status), class)?,
             }
         };
@@ -873,6 +905,25 @@ pub const TABLE: &[(&str, Handler)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn some_keys_stand_for_handles() {
+        let mut r = Registry::new();
+        r.load_hive(&utf16(r"\REGISTRY\MACHINE\SOFTWARE"), None, None).unwrap();
+        let mut of = |path: &str| {
+            let mut at = String::from(r"\REGISTRY\MACHINE\SOFTWARE");
+            for part in path.split('\\') {
+                at = format!(r"{at}\{part}");
+                r.create_key(None, &utf16(&at), &CreateOptions::default()).unwrap();
+            }
+            let k = r.open_key(None, &utf16(&at), false).unwrap();
+            stands_for(&r, k, &utf16(path))
+        };
+        const PLACE: &str = r"Microsoft\Windows NT\CurrentVersion\Perflib";
+        assert_eq!(of(&format!(r"{PLACE}\009")), Some(0x8000_0050));
+        assert_eq!(of(&format!(r"{PLACE}\currentlanguage")), Some(0x8000_0060));
+        assert_eq!((of(&format!(r"{PLACE}\1009")), of(PLACE), of(r"Microsoft\009")), (None, None, None));
+    }
 
     #[test]
     fn a_new_hive_is_empty() {
