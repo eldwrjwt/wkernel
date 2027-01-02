@@ -6,6 +6,7 @@
 use crate::{
     arch,
     guard::guarded,
+    libc,
     lock::{Bell, Doorbell, Guard, Mutex, Shared, forget_tid},
     ob::{ObjId, Object, Tables, tables},
     pe::Pe,
@@ -826,8 +827,7 @@ fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
 /// there can hold a lock of the C library at this moment.
 fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
     let parent = unsafe { libc::getpid() };
-    let flags = libc::CLONE_FILES | libc::SIGCHLD;
-    match unsafe { libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0) } {
+    match unsafe { libc::fork_with(libc::CLONE_FILES) } {
         0 => {
             forget_tid();
             crate::gpu::owned::ours();

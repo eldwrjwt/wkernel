@@ -40,6 +40,7 @@
 //! nobody may have them open files for writing in the meantime.
 //! Who has a lock of this file takes no other than one of this file, first the tree's.
 use crate::{
+    libc,
     catalog,
     fs::Host,
     lock::{Bell, Mutex, Reading, Shared, Writing},

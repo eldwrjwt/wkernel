@@ -4,7 +4,7 @@
 //! The Windows kernel itself is loaded too, but only as a library: every function it exports
 //! is replaced, by ours or by one that reports that there is none, except for those that
 //! compute something from their arguments alone.
-use crate::{arch, fs, log, pe::*, status::*, vm::PAGE};
+use crate::{arch, fs, libc, log, pe::*, status::*, vm::PAGE};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{

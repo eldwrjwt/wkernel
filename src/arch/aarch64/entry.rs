@@ -354,8 +354,8 @@ mod tests {
         let signal = libc::SIGRTMAX();
         let send = |x18: u64| unsafe {
             // The signal comes before the call returns.
-            asm!("mov x18, {x}", "svc #0", "mov {x}, x18", x = inout(reg) x18 => _, in("x8") libc::SYS_tgkill,
-                 inout("x0") u64::from(std::process::id()) => _, in("x1") libc::gettid(), in("x2") signal, out("x18") _);
+            asm!("mov {own}, x18", "mov x18, {x}", "svc #0", "mov x18, {own}", x = in(reg) x18, own = out(reg) _, in("x8") libc::SYS_tgkill,
+                 inout("x0") u64::from(std::process::id()) => _, in("x1") libc::gettid(), in("x2") signal);
             SEEN.load(std::sync::atomic::Ordering::Relaxed)
         };
         unsafe {
@@ -364,7 +364,8 @@ mod tests {
             assert_eq!(libc::sigaction(signal, &sa, std::ptr::null_mut()), 0);
             // As long as there is none of ours it stays.
             assert_eq!([ours(), send(0x7000)], [0, 0x7000]);
-            asm!("mov x18, {}", "bl {}", in(reg) 0x50_0000u64, sym wk_keep_ours, out("x9") _, out("x18") _, out("x30") _);
+            asm!("mov {own}, x18", "mov x18, {}", "bl {}", "mov x18, {own}", in(reg) 0x50_0000u64, sym wk_keep_ours, own = out(reg) _,
+                 out("x9") _, out("x30") _);
         }
         assert_eq!(ours(), 0x50_0000);
         // From the guest, from the library, from behind its stack and from before it.

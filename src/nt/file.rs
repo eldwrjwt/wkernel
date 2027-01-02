@@ -12,6 +12,7 @@ use super::{
     ustr, watch,
 };
 use crate::{
+    libc,
     catalog,
     fs::{self, Host, Metadata, Opened},
     kernel::kernel,

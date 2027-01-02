@@ -1,5 +1,6 @@
 //! Large pages, each of which is as 512 of the smallest to the processor and to a new process, that
 //! else gets a fault for every few pages that it touches. All of this may fail without harm.
+use crate::libc;
 use std::ops::Range;
 
 pub const SIZE: usize = 1 << 21;

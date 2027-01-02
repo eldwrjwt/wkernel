@@ -10,6 +10,7 @@
 //! the range, and a block goes back to the part it came from, whoever frees it. There are no
 //! caches of threads or processes, as what one of them has is lost when it is killed.
 use crate::{
+    libc,
     arch, large,
     lock::{self, RawLock},
 };

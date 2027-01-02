@@ -5,6 +5,7 @@ use super::{
     sync, usage,
 };
 use crate::{
+    libc,
     arch, boot,
     kernel::{self, Apc, Process, RUNNING, Thread, guest_thread, me, new_id, thread},
     lock::Mutex,

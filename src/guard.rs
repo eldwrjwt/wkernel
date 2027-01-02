@@ -13,7 +13,6 @@ use std::{
     cell::RefCell,
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::OnceLock,
 };
 
 /// What the unwinding carries to `guarded`.
@@ -142,24 +141,39 @@ pub extern "C-unwind" fn refused(status: u32, kind: u64, at: u64) -> ! {
     }
 }
 
-type Start = extern "C-unwind" fn(*mut Exception) -> i32;
+type Start = unsafe extern "C-unwind" fn(*mut Exception) -> i32;
+
+/// The unwinder's own start: in a library of the host's,
+#[cfg(not(target_os = "android"))]
+fn theirs() -> Start {
+    static THEIRS: std::sync::OnceLock<Start> = std::sync::OnceLock::new();
+    *THEIRS.get_or_init(|| unsafe {
+        let f = libc::dlsym(libc::RTLD_NEXT, c"_Unwind_RaiseException".as_ptr());
+        assert!(!f.is_null());
+        std::mem::transmute::<*mut c_void, Start>(f)
+    })
+}
+/// and in the program itself on Android, where the linker gives it this name.
+#[cfg(target_os = "android")]
+fn theirs() -> Start {
+    unsafe extern "C-unwind" {
+        fn __real__Unwind_RaiseException(e: *mut Exception) -> i32;
+    }
+    __real__Unwind_RaiseException
+}
 
 /// Where the standard library starts to unwind for a panic, here instead of in the unwinder's
 /// library. With a driver among the callers no boundary would be found, and the process would be
 /// ended. So the panic is caught right away, which leaves the library as if there had been none,
 /// and the driver gets an exception.
-#[unsafe(no_mangle)]
-extern "C-unwind" fn _Unwind_RaiseException(e: *mut Exception) -> i32 {
-    static THEIRS: OnceLock<Start> = OnceLock::new();
-    let start = *THEIRS.get_or_init(|| unsafe {
-        let f = libc::dlsym(libc::RTLD_NEXT, c"_Unwind_RaiseException".as_ptr());
-        assert!(!f.is_null());
-        std::mem::transmute::<*mut c_void, Start>(f)
-    });
+#[cfg_attr(not(target_os = "android"), unsafe(export_name = "_Unwind_RaiseException"))]
+#[cfg_attr(target_os = "android", unsafe(export_name = "__wrap__Unwind_RaiseException"))]
+extern "C-unwind" fn start_unwinding(e: *mut Exception) -> i32 {
+    let start = theirs();
     if nearest() != Boundary::Driver {
-        return start(e);
+        return unsafe { start(e) };
     }
-    let _ = catch_unwind(|| start(e));
+    let _ = catch_unwind(|| unsafe { start(e) });
     raise(Raise { status: INTERNAL_ERROR, info: [0; 2] })
 }
 

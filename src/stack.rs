@@ -1,6 +1,6 @@
 //! Kernel stacks. All processes see them at the same addresses: drivers hand out pointers to
 //! what they have on their stack, and threads of other processes follow them.
-use libc::*;
+use crate::libc::*;
 use std::{
     cell::Cell,
     ptr::null_mut,

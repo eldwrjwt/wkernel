@@ -7,6 +7,7 @@ use crate::{
     fs::{Host, Metadata},
     arch,
     kernel::{self, kernel},
+    libc,
     lock::{Guard, Mutex},
     ob::{self, Object, Section},
     pe::Pe,

@@ -1,4 +1,5 @@
 //! The guest address space of this process: NT's reserve/commit model over mmap.
+use crate::libc;
 use crate::status::*;
 use std::{
     collections::{BTreeMap, BTreeSet},

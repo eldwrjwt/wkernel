@@ -13,6 +13,18 @@ mod heap;
 mod kernel;
 mod km;
 mod large;
+#[cfg(not(target_os = "android"))]
+mod libc {
+    pub use ::libc::*;
+
+    /// As `fork`, with more in common, as `flags` of `clone` say.
+    pub unsafe fn fork_with(flags: c_int) -> c_int {
+        unsafe { syscall(SYS_clone, flags | SIGCHLD, 0, 0, 0, 0) as c_int }
+    }
+}
+#[cfg(target_os = "android")]
+#[path = "bionic.rs"]
+mod libc;
 mod lock;
 mod nt;
 mod ob;

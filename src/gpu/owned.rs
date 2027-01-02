@@ -14,7 +14,7 @@ use crate::{
     kernel::kernel,
     vm::guest_end,
 };
-use libc::*;
+use crate::libc::*;
 use std::{
     cell::Cell,
     os::fd::{FromRawFd, OwnedFd},

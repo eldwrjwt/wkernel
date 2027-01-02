@@ -1,6 +1,7 @@
 //! Memory: sections, and views of them that all drivers see.
 use super::{Out as _, exports, image, state};
 use crate::{
+    libc,
     kernel,
     nt::section,
     ob::{ObjId, Object, Section, tables},

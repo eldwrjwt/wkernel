@@ -33,6 +33,7 @@ use super::{
     wfp::{End as Name, Owner, Question},
 };
 use crate::{
+    libc,
     fs,
     kernel::{host_thread, kernel, thread},
     lock::{Bell, Mutex},

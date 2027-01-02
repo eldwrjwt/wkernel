@@ -3,7 +3,7 @@
 //! stubs in images are rewritten to call the kernel directly where `arch` knows how. Seccomp
 //! remains for all other code.
 use crate::{arch, arch::Frame, vm::guest_end};
-use libc::*;
+use crate::libc::*;
 use std::{
     cell::Cell,
     mem::zeroed,
@@ -137,12 +137,13 @@ pub fn enter_kernel(teb: u64) {
     arch::set_teb(teb);
 }
 
-/// Gives up the stack for signals, before the host thread ends.
+/// Gives up the stack for signals, before the host thread ends. Without one from us it may still have
+/// one, as Android's C library gives each thread a small one.
 pub fn leave() {
     unsafe {
         let mut old: stack_t = zeroed();
         let none = stack_t { ss_sp: null_mut(), ss_flags: SS_DISABLE, ss_size: 0 };
-        if sigaltstack(&none, &mut old) == 0 && old.ss_flags & SS_DISABLE == 0 {
+        if sigaltstack(null_mut(), &mut old) == 0 && old.ss_size == STACK && sigaltstack(&none, null_mut()) == 0 {
             munmap(old.ss_sp.sub(4096), STACK + 4096);
         }
     }
@@ -270,6 +271,24 @@ extern "C" fn on_fault(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stack_of_somebody_elses_stays() {
+        std::thread::spawn(|| unsafe {
+            let (mut room, mut before, mut now) = (vec![0u8; 1 << 16], zeroed::<stack_t>(), zeroed::<stack_t>());
+            let theirs = stack_t { ss_sp: room.as_mut_ptr().cast(), ss_flags: 0, ss_size: room.len() };
+            assert_eq!(sigaltstack(&theirs, &mut before), 0);
+            leave();
+            assert_eq!(sigaltstack(&before, &mut now), 0);
+            assert_eq!((now.ss_sp, now.ss_size), (theirs.ss_sp, theirs.ss_size));
+            take_stack();
+            leave();
+            assert_eq!(sigaltstack(null_mut(), &mut now), 0);
+            assert!(now.ss_flags & SS_DISABLE != 0);
+        })
+        .join()
+        .unwrap();
+    }
+
     /// A filter of somebody else's for the calling thread, which stops `nr` and says `data`.
     fn stop(nr: i64, data: u32) {
         let mut f = [
@@ -289,16 +308,16 @@ mod tests {
     fn what_others_stop_is_as_if_the_host_did_not_have_it() {
         expect_filters();
         std::thread::spawn(|| {
-            let ask = || unsafe {
-                *__errno_location() = 0;
-                (syscall(SYS_getpriority, PRIO_PROCESS, 0), *__errno_location())
+            let ask = || {
+                let r = unsafe { syscall(SYS_getpriority, PRIO_PROCESS, 0) };
+                if r < 0 { std::io::Error::last_os_error().raw_os_error().unwrap() } else { 0 }
             };
-            assert!(ask().0 > 0);
+            assert_eq!(ask(), 0);
             stop(SYS_getpriority, 0);
-            assert_eq!(ask(), (-1, ENOSYS));
+            assert_eq!(ask(), ENOSYS);
             // Newer filters are asked first, and of two that stop a call the first counts.
             stop(SYS_getpriority, 7);
-            assert_eq!(ask(), (-1, ENOSYS));
+            assert_eq!(ask(), ENOSYS);
             // A signal that somebody sends changes nothing.
             assert_eq!(unsafe { raise(SIGSYS) }, 0);
         })
