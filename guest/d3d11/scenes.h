@@ -1091,4 +1091,5 @@ template <class A, class B> static void bench(A make_a, B make_b) {
   // which never comes here. In lavapipe each is a mapping, and a process has 65530: stay below.
   run("constant buffer and draw", 101, 250, [](auto &t, int i) { t.bind(i), t.draw(); });
   run("map and unmap", 301, 2000, [](auto &t, int) { t.map(); });
+  run("draw and flush", 101, 50, [](auto &t, int) { t.draw(), t.t.flush(); });
 }

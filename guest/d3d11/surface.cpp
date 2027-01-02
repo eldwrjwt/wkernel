@@ -40,6 +40,8 @@ struct Surfaces {
   dxvk::condition_variable more;
   std::queue<uint64_t> turns;
   bool stopping = false;
+  // Whether all submissions ask for a turn, or the next one.
+  bool ordered = false, all_ask = false, next_asks = false;
 
   DxvkDevice *dxvk() const { return device->GetDXVKDevice().ptr(); }
   D3D11ImmediateContext *context() const { return device->GetContext(); }
@@ -219,11 +221,14 @@ void hold(Surfaces *s, uint64_t turn) {
   Commands::add<false>(s->context(), [fence = s->turn, turn](DxvkContext *c) { c->waitFence(fence, turn); });
 }
 
-void order(Surfaces *s) {
+void order(Surfaces *s, bool all) {
+  (all ? s->all_ask : s->next_asks) = true;
+  if (std::exchange(s->ordered, true)) return;
   // By the thread that draws, so this comes after all that it had the kernel wait for, and before what it
   // has it wait for next. That may be for what is submitted here.
   s->context()->SetSubmissionCallback([s] {
-    if (uint64_t n = turn(s)) hold(s, n);
+    bool asks = std::exchange(s->next_asks, false) || s->all_ask;
+    if (uint64_t n = asks ? turn(s) : 0) hold(s, n);
   });
 }
 

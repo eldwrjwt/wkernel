@@ -67,6 +67,14 @@ struct Sharing {
     return after_gpu(out); // `in` has nothing to add: the signal comes when all the contexts are there
   }
 
+  // For the fences of a program the runtime flushes, and then has the kernel let all contexts of the device
+  // signal or wait. Observed: it does not say which, or that there are fences.
+  template <class F> ddi::Result flush(F submit) {
+    ddi::Result r = give_back(submit);
+    calls->order(surfaces, false);
+    return r;
+  }
+
   Surfaces *surfaces;
 
 private:
@@ -80,6 +88,7 @@ private:
   Fence arrived, done, resident;
   uint32_t paging; // the kernel's queue for that, made when it is needed
   uint64_t turn, frame; // the last ones
+  bool alone; // nobody is waited for any more
   bool ordered; // whether submissions wait, from the first shared image on
 
   ddi::Result make_fence(Fence *);

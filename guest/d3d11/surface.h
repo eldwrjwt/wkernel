@@ -41,8 +41,8 @@ struct SurfaceCalls {
   // Asks the owner for a turn. If there is one, what is asked for from now on can wait for it.
   uint64_t (*turn)(Surfaces *);
   void (*hold)(Surfaces *, uint64_t turn);
-  // From now on each submission waits for the turn that there is when it is asked for.
-  void (*order)(Surfaces *);
+  // The next submission, or from now on each, waits for the turn that there is when it is asked for.
+  void (*order)(Surfaces *, bool all);
   // False: that image does not fit.
   bool (*copy)(Surfaces *, Surface *, uint32_t x, uint32_t y, ID3D11Resource *from, uint32_t index, const SurfaceBox *);
   // Tells the owner when all that was asked for so far is done. The surface may be null.

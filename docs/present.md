@@ -147,9 +147,14 @@ of the GPU's memory, which every device of our adapter can have, in any process.
   and then signals **[M]**. So the driver puts "done" of 3 before that signal, and from the first shared image on
   each submission asks for "arrived". The processor does not wait: 60 rounds between two devices were handed over in 2 to
   3 ms, and the GPU was done 70 to 120 ms later with every number right; without the order the numbers are wrong **[M]**.
-- **Without a mutex** there is no order but what the programs make themselves, as in Windows.
+- **Shared fences** (`ID3D11Fence`): the runtime makes them in the kernel and does not tell the driver. To signal or to
+  wait it flushes, and then has all contexts of the device do it **[M]**. So each flush puts "done" of 3 before what
+  comes, and the next submission asks for "arrived". That costs 4 µs of the processor's time for a flush, also
+  without fences **[M]**, as nothing tells the two apart. The contexts are made with the device: later is too late for the
+  first signal **[M]**. A device that goes while it waits for what never comes is let go after 2 seconds.
+- **Without a mutex or a fence** there is no order but what the programs make themselves, as in Windows.
 - **Possible so far:** textures of two dimensions for drawing and reading, without data at the start, in all formats
-  that the host's Vulkan can share. Buffers and shared fences (`ID3D11Fence`) are not written.
+  that the host's Vulkan can share. Buffers are not written.
 - **Another host:** only `export` and `import` in `src/gpu/share.rs` and `number_of` and `shared` in
   `guest/d3d11/surface.cpp` know what kind of memory it is. A dma-buf or an `AHardwareBuffer` would go there.
 
@@ -175,7 +180,7 @@ Only two adapters make the copy necessary, and dxgi asks for it, not our code. A
 
 - `present_test`, on Linux: pictures, parts of pictures, a picture that the kernel shows, order, refusals of the
   kernel, loss of the device, by import and by fallback. The kernel and dwm are played by the test.
-- `share_test.exe`, in Windows: images between two devices and two processes, with each kind of handle, their order and
-  rights. `share_test.exe kill 20` ends the other processes in the middle. `share_test.exe warp` is the same with WARP.
+- `share_test.exe`, in Windows: images between two devices and two processes, with each kind of handle, their order by
+  mutex and by fence, and rights. `share_test.exe kill 20` ends the other processes in the middle. `share_test.exe warp` is the same with WARP.
 - `window_test.exe`, in Windows: windows with the number of each frame, for three adapters and both models.
   `window_test.py` reads the numbers from pictures of the screen and says whether they go on.

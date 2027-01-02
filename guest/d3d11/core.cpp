@@ -363,11 +363,6 @@ void check_multisample(Device *d, uint32_t format, uint32_t samples, uint32_t fl
 }
 void check_counter_info(Device *, CounterInfo *i) { *i = {}; } // none
 
-int32_t flush(Device *d, uint32_t) {
-  end_frame(d);
-  return 1;
-}
-
 // --- Presenting. The runtime has us copy each picture to a surface that the adapter with the screen can
 // read, between these two.
 
@@ -375,6 +370,12 @@ Result start_sharing(Device *d) {
   if (d->sharing) return OK;
   if (!host.surfaces || !d->kernel) return NOT_IMPLEMENTED;
   return Sharing::start(d->device, d->kernel, d->runtime, host.surfaces, &d->sharing);
+}
+
+int32_t flush(Device *d, uint32_t) {
+  if (!d->sharing) end_frame(d);
+  else say("flush", guarded([&] { return d->sharing->flush([d] { end_frame(d); }); }));
+  return 1;
 }
 
 Result acquire_resource(Device *d, Resource *, void *token, void *) {
@@ -871,6 +872,9 @@ Result create_device(Adapter *, CreateDevice *c) {
   d.device->GetImmediateContext1(&d.context);
   if (r = make_frames(d.device, &d.frames); r < 0) return destroy_device(&d), r;
   *c->device = d;
+  // Observed: the kernel's contexts have to be there before a program can use a fence. Without them
+  // there is only nothing to share.
+  if (d.kernel) say("sharing", start_sharing(c->device));
   fill(c->table);
   if (c->dxgi_table) fill(c->dxgi_table, std::make_integer_sequence<unsigned, DXGI_ENTRIES>());
   return OK;

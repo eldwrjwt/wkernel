@@ -7,7 +7,9 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <memory>
 
 #define EXPECT(x) ((x) ? (void)0 : (printf("FAILED, line %d: %s\n", __LINE__, #x), exit(1)))
 #define DO(x) [&] { HRESULT result = (x); if (result < 0) printf("FAILED, line %d: %s: %08lx\n", __LINE__, #x, (unsigned long)result), exit(1); }()
@@ -104,6 +106,37 @@ struct Turn {
   void give(UINT64 key) { if (m) DO(m->ReleaseSync(key)); }
 };
 
+// A fence that two devices have. Each lets its GPU wait, and no thread.
+struct Line {
+  ID3D11DeviceContext4 *c;
+  ID3D11Fence *f;
+  // Without a handle it makes one.
+  Line(Device &d, HANDLE h = nullptr) : c(as<ID3D11DeviceContext4>(d.c)) {
+    auto *d5 = as<ID3D11Device5>(d.d);
+    auto **out = reinterpret_cast<void **>(&f);
+    if (h) DO(d5->OpenSharedFence(h, __uuidof(ID3D11Fence), out));
+    else DO(d5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence), out));
+    d5->Release();
+  }
+  ~Line() { f->Release(), c->Release(); }
+  HANDLE handle(DWORD access = GENERIC_ALL) {
+    SECURITY_ATTRIBUTES inherited = {sizeof inherited, nullptr, TRUE};
+    HANDLE h;
+    DO(f->CreateSharedHandle(&inherited, access, nullptr, &h));
+    return h;
+  }
+  void take(UINT64 n) { DO(c->Wait(f, n)); }
+  void give(UINT64 n) { DO(c->Signal(f, n)); }
+  // Until the GPU is there.
+  void await(UINT64 n) {
+    HANDLE e = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    DO(f->SetEventOnCompletion(n, e));
+    EXPECT(WaitForSingleObject(e, 20000) == WAIT_OBJECT_0);
+    EXPECT(f->GetCompletedValue() >= n);
+    CloseHandle(e);
+  }
+};
+
 static bool near_to(int a, int b) { return abs(a - b) <= 1; }
 
 // What the other side does: sees what was painted, and paints over it.
@@ -171,28 +204,28 @@ static void exchange(Device &a, Device *b, const Kind &k, DXGI_FORMAT f) {
 
 // Each side adds to what the other has left, with much to do for the GPU before. Nobody waits for it: if the
 // order were wrong, a number would be.
-static void order(Device &a, Device &b) {
+template <class T> static void order(const char *name, UINT misc, Device &a, Device &b, T make) {
   constexpr UINT LARGE = 2048;
   constexpr int ROUNDS = 60;
-  ID3D11Texture2D *t = a.make(DXGI_FORMAT_B8G8R8A8_UNORM, BY_MUTEX), *o = b.open(handle_of(t, BY_MUTEX), false);
+  ID3D11Texture2D *t = a.make(DXGI_FORMAT_B8G8R8A8_UNORM, misc), *o = b.open(handle_of(t, misc), false);
   ID3D11Texture2D *large[] = {a.make(DXGI_FORMAT_R32G32B32A32_FLOAT, 0, LARGE, LARGE), b.make(DXGI_FORMAT_R32G32B32A32_FLOAT, 0, LARGE, LARGE)};
   ID3D11Texture2D *seen[] = {a.make(DXGI_FORMAT_B8G8R8A8_UNORM, 0, ROUNDS, 1), b.make(DXGI_FORMAT_B8G8R8A8_UNORM, 0, ROUNDS, 1)};
   Device *who[] = {&a, &b};
   ID3D11Texture2D *its[] = {t, o};
   double waits = 0, most = 0;
   {
-    Turn turns[] = {{t, BY_MUTEX}, {o, BY_MUTEX}};
+    auto turns = make(t, o);
     for (int i = 0; i < ROUNDS; i++) {
       Device &d = *who[i & 1];
       double from = now();
-      turns[i & 1].take(i);
+      turns[i & 1]->take(i);
       double took = now() - from;
       D3D11_BOX one = {0, 0, 0, 1, 1, 1};
       d.c->CopySubresourceRegion(seen[i & 1], 0, i, 0, 0, its[i & 1], 0, &one);
       for (int k = 0; k < 4; k++) d.paint(large[i & 1], k / 4.f);
       d.paint(its[i & 1], (i + 1) / 255.f);
       from = now();
-      turns[i & 1].give(i + 1);
+      turns[i & 1]->give(i + 1);
       took += now() - from;
       waits += took, most = std::max(most, took);
     }
@@ -213,8 +246,49 @@ static void order(Device &a, Device &b) {
     }
     who[w]->c->Unmap(s, 0), s->Release();
   }
-  printf("order of %d rounds: ok; taking and giving took %.2f ms a round, %.2f at most; then %.0f ms until the GPU was done\n", ROUNDS, waits / ROUNDS, most, now() - from);
+  printf("order of %d rounds by %s: ok; taking and giving took %.2f ms a round, %.2f at most; then %.0f ms until the GPU was done\n", ROUNDS, name, waits / ROUNDS, most, now() - from);
   for (auto *x : {t, o, large[0], large[1], seen[0], seen[1]}) x->Release();
+}
+
+static void fences(Device &a, Device &b) {
+  {
+    Line own(a);
+    own.give(5), own.await(5), own.take(5), own.give(9), own.await(7), own.await(9);
+  }
+  order("fence", D3D11_RESOURCE_MISC_SHARED, a, b, [&](auto, auto) {
+    auto one = std::make_unique<Line>(a);
+    auto two = std::make_unique<Line>(b, one->handle());
+    return std::array{std::move(one), std::move(two)};
+  });
+  // The other process answers each of ours. All is asked for at once, and the kernel refuses a signal that is
+  // behind one that it has in its queue, so each has a fence of its own.
+  Line asks(a), answers(a);
+  char text[100];
+  auto number = [](Line &l) { return (unsigned long long)(uintptr_t)l.handle(); };
+  snprintf(text, sizeof text, "fence %llu %llu", number(asks), number(answers));
+  PROCESS_INFORMATION p = start(text);
+  for (UINT64 i = 1; i <= 20; i++) asks.give(i), answers.take(i);
+  asks.give(21), asks.await(21);
+  EXPECT(answers.f->GetCompletedValue() == 20);
+  EXPECT(end(p) == 0);
+  puts("fence, two processes: ok");
+}
+
+// Nobody ever signals what the device waits for, and it goes all the same.
+static void abandoned() {
+  Device other;
+  Line its(other); // keeps the fence: when that goes, the kernel lets all go on
+  double from = now();
+  {
+    Device a;
+    Line line(a, its.handle());
+    ID3D11Texture2D *t = a.make(DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    a.paint(t, .2f), line.take(7), a.paint(t, .6f), line.give(8), a.c->Flush();
+    Sleep(50);
+    EXPECT(line.f->GetCompletedValue() == 0);
+    t->Release();
+  }
+  printf("a wait for nothing: the device went after %.0f ms\n", now() - from);
 }
 
 // Only what was opened can be used, and as it was opened.
@@ -253,6 +327,8 @@ static void outlives() {
 static void busy() {
   for (;;) {
     Device a, b;
+    Line one(a), two(b, one.handle());
+    for (UINT64 i = 1; i < 20; i += 2) one.give(i), two.take(i), two.give(i + 1), one.take(i + 1);
     for (int i = 0; i < 20; i++) {
       ID3D11Texture2D *t = a.make(DXGI_FORMAT_B8G8R8A8_UNORM, BY_MUTEX, 600, 400), *o = b.open(handle_of(t, 0), false);
       {
@@ -298,15 +374,24 @@ int main(int argc, char **argv) {
     ID3D11Texture2D *t = b.open(handle(), false);
     for (;;) b.paint(t, .4f), b.c->Flush();
   }
+  if (!strcmp(what, "fence")) {
+    Device b;
+    Line asks(b, handle()), answers(b, reinterpret_cast<HANDLE>(uintptr_t(strtoull(argv[3], nullptr, 10))));
+    for (UINT64 i = 1; i <= 20; i++) asks.take(i), answers.give(i);
+    asks.await(21);
+    return 0;
+  }
   if (!strcmp(what, "busy")) busy();
   if (!strcmp(what, "kill")) return killed(argc > 2 ? atoi(argv[2]) : 10), 0;
   {
     Device a, b;
     for (auto &k : KINDS) for (auto f : FORMATS) exchange(a, &b, k, f);
     for (auto &k : KINDS) exchange(a, nullptr, k, DXGI_FORMAT_B8G8R8A8_UNORM);
-    order(a, b);
+    order("mutex", BY_MUTEX, a, b, [](auto *t, auto *o) { return std::array{std::make_unique<Turn>(t, BY_MUTEX), std::make_unique<Turn>(o, BY_MUTEX)}; });
+    fences(a, b);
     rights(a, b);
   }
   outlives();
+  abandoned();
   puts("ok");
 }
