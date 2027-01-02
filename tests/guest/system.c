@@ -23,6 +23,7 @@ API long NtWaitForMultipleObjects(U32, H *, U32, B, I64 *);
 API long NtTerminateProcess(H, long);
 API long NtAllocateVirtualMemory(H, void **, U64, U64 *, U32, U32);
 API long NtFreeVirtualMemory(H, void **, U64 *, U32);
+API long NtProtectVirtualMemory(H, void **, U64 *, U32, U32 *);
 API long NtFlushInstructionCache(H, void *, U64);
 API long NtFlushProcessWriteBuffers(void);
 API I64 RtlGetSystemTimePrecise(void);
@@ -55,6 +56,28 @@ static I64 offset(void) {
   NtQuerySystemTime(&utc);
   RtlSystemTimeToLocalTime(&utc, &local);
   return (utc - local) / MINUTE;
+}
+
+// Where a translator reads which pages have code for the processor, the kernel does as well.
+static void fixed(void) {
+  char *map = *(char **)((char *)peb + 0x368);
+  if (!map) return;
+  for (int i = 0; i < 2; i++) {
+    void *at = map + i * 0x3000;
+    U64 size = 0x1000;
+    U32 old;
+    is("protecting the bitmap", (U32)NtProtectVirtualMemory((H)-1, &at, &size, 1, &old), 0xC0000045);
+    is("decommitting the bitmap", (U32)NtFreeVirtualMemory((H)-1, &at, &size, 0x4000), 0xC0000045);
+    is("committing the bitmap", (U32)NtAllocateVirtualMemory((H)-1, &at, 0, &size, 0x1000, 1), 0xC0000045);
+    is("freeing a part of the bitmap", (U32)NtFreeVirtualMemory((H)-1, &at, &size, 0x8000), 0xC0000045);
+  }
+  U64 size = 0;
+  is("freeing the bitmap", (U32)NtFreeVirtualMemory((H)-1, (void **)&map, &size, 0x8000), 0xC0000045);
+  void *at = 0;
+  size = 0x1000;
+  is("memory after that", (U32)NtAllocateVirtualMemory((H)-1, &at, 0, &size, 0x3000, 4), 0);
+  size = 0;
+  is("and no more", (U32)NtFreeVirtualMemory((H)-1, &at, &size, 0x8000), 0);
 }
 
 static void zone(void) {
@@ -239,6 +262,7 @@ void start(PEB *p) {
   clocks();
   classes();
   waits();
+  fixed();
   resolution();
   if (bad) say("%llu of %llu FAILED\n", bad, done, 0);
   else say("all %llu passed\n", done, 0, 0);

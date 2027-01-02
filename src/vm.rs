@@ -386,9 +386,16 @@ impl Vm {
         Ok((r, ((addr - b) / PAGE) as usize..((align_up(end, PAGE) - b) / PAGE) as usize))
     }
 
+    /// Whether the guest may change how memory is there: not where the kernel itself reads and writes.
+    fn is_changeable(&self, addr: u64, size: u64) -> Result<()> {
+        let fixed = self.find(self.native_code).filter(|_| self.native_code != 0);
+        if fixed.is_some_and(|(b, r)| addr < b + r.size && addr.saturating_add(size) > b) { Err(INVALID_PAGE_PROTECTION) } else { Ok(()) }
+    }
+
     /// Commits whole pages; both ends must be page aligned.
     pub fn commit(&mut self, addr: u64, size: u64, protect: u32) -> Result<()> {
         let protect = protect & !PAGE_TARGETS_INVALID;
+        self.is_changeable(addr, size)?;
         let (r, pages) = self.span(addr, size)?;
         Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect)?;
         r.pages.fill(pages, protect);
@@ -397,6 +404,7 @@ impl Vm {
 
     pub fn protect(&mut self, addr: u64, size: u64, protect: u32) -> Result<u32> {
         let protect = protect & !PAGE_TARGETS_INVALID;
+        self.is_changeable(addr, size)?;
         let (r, pages) = self.span(addr, size)?;
         if r.pages.runs(pages.clone()).any(|p| p.1 == 0) {
             return Err(NOT_COMMITTED);
@@ -419,6 +427,7 @@ impl Vm {
         } else {
             size
         };
+        self.is_changeable(addr, size)?;
         let (r, pages) = self.span(addr, size)?;
         r.pages.fill(pages.clone(), 0);
         if let Some(w) = &mut r.written {
@@ -453,6 +462,7 @@ impl Vm {
 
     /// Takes a part out of a region, whose rest stays. The memory is as before.
     fn cut(&mut self, addr: u64, size: u64) -> Result<Region> {
+        self.is_changeable(addr, size)?;
         let (b, r) = self.find(addr).ok_or(MEMORY_NOT_ALLOCATED)?;
         if addr + size > b + r.size {
             return Err(CONFLICTING_ADDRESSES);
