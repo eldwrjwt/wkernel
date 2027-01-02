@@ -113,3 +113,26 @@ bool render_target_desc(const CreateRenderTargetView &c, Viewed r, D3D12_RENDER_
   }
   return false;
 }
+
+bool depth_stencil_desc(const CreateDepthStencilView &c, Viewed r, D3D12_DEPTH_STENCIL_VIEW_DESC &v) {
+  v = {};
+  v.Format = DXGI_FORMAT(c.format);
+  v.Flags = D3D12_DSV_FLAGS(c.flags);
+  const Slices &s = c.slices;
+  switch (c.type) {
+  case IMAGE_1D:
+    v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+    v.Texture1DArray = {c.mip, s.first_slice, s.slices};
+    return true;
+  case IMAGE_2D:
+    if (r.multisampled) {
+      v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+      v.Texture2DMSArray = {s.first_slice, s.slices};
+    } else {
+      v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+      v.Texture2DArray = {c.mip, s.first_slice, s.slices};
+    }
+    return true;
+  }
+  return false;
+}

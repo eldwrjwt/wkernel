@@ -72,6 +72,11 @@ template <class X> struct DriverWay {
       }
       x.t.create_unordered_access_view(x.d, &c, at.ptr);
     }
+    void CreateDepthStencilView(ID3D12Resource *r, const D3D12_DEPTH_STENCIL_VIEW_DESC *v, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+      ddi::CreateDepthStencilView c = {resource_of(r), uint32_t(v->Format), ddi::IMAGE_2D, uint32_t(v->Flags), v->Texture2D.MipSlice, {0, 1}};
+      if (v->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) c.slices = {v->Texture2DArray.FirstArraySlice, v->Texture2DArray.ArraySize};
+      x.t.create_depth_stencil_view(x.d, &c, at.ptr);
+    }
     void CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *v, D3D12_CPU_DESCRIPTOR_HANDLE at) {
       ddi::ConstantBufferView c = {v->BufferLocation, v->SizeInBytes};
       x.t.create_constant_buffer_view(x.d, &c, at.ptr);
@@ -124,6 +129,8 @@ template <class X> struct DriverWay {
                                       {D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0x10, 0x80, ddi::FROM_PIXEL_RESOURCE},
                                       {D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0x188, 0x80, ddi::FROM_OTHER_RESOURCE},
                                       {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0x9000, 0x10, 3},
+                                      {D3D12_RESOURCE_STATE_DEPTH_WRITE, 0x20, 0x20, 4},
+                                      {uint32_t(D3D12_RESOURCE_STATE_DEPTH_READ) | uint32_t(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), 0x30, 0xc0, 0x13},
                                       {D3D12_RESOURCE_STATE_RENDER_TARGET, 0x40, 8, 2}};
       for (auto &a : ALL)
         if (a.state == uint32_t(s)) return a;
@@ -156,9 +163,13 @@ template <class X> struct DriverWay {
       x.c.barrier(l, count, all.data());
     }
     void OMSetRenderTargets(UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE *targets, BOOL in_a_row, const D3D12_CPU_DESCRIPTOR_HANDLE *depth) {
-      x.c.set_render_targets(l, count, &targets->ptr, in_a_row, depth ? &depth->ptr : nullptr);
+      x.c.set_render_targets(l, count, targets ? &targets->ptr : nullptr, in_a_row, depth ? &depth->ptr : nullptr);
     }
     void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE v, const float *color, UINT count, const D3D12_RECT *r) { x.c.clear_render_target(l, v.ptr, color, count, reinterpret_cast<const ddi::Rect *>(r)); }
+    void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE v, D3D12_CLEAR_FLAGS flags, float depth, UINT8 stencil, UINT count, const D3D12_RECT *r) {
+      x.c.clear_depth_stencil(l, v.ptr, flags, depth, stencil, count, reinterpret_cast<const ddi::Rect *>(r));
+    }
+    void OMSetStencilRef(UINT value) { x.c.set_stencil_ref(l, value); }
     void RSSetViewports(UINT count, const D3D12_VIEWPORT *v) { x.c.set_viewports(l, count, reinterpret_cast<const ddi::Viewport *>(v)); }
     void RSSetScissorRects(UINT count, const D3D12_RECT *r) { x.c.set_scissors(l, count, reinterpret_cast<const ddi::Rect *>(r)); }
     void IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY t) { x.c.set_topology(l, t); }
@@ -205,15 +216,15 @@ template <class X> struct DriverWay {
     x.c.reset(list.l, &with);
     x.defaults(list.l);
   }
-  ID3D12Resource *resource(D3D12_HEAP_TYPE where, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE * = nullptr) {
+  ID3D12Resource *resource(D3D12_HEAP_TYPE where, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear = nullptr) {
     ddi::CreateResource c = {};
     bool buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     c.type = desc.Dimension, c.width = desc.Width, c.height = desc.Height, c.depth_or_slices = desc.DepthOrArraySize, c.mips = desc.MipLevels;
     c.format = desc.Format, c.samples = desc.SampleDesc.Count, c.layout = 1;
     bool target = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    c.flags = ddi::READ_BY_SHADERS | (target ? ddi::RENDER_TARGET : 0) | (buffer || desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ? ddi::UNORDERED : 0);
+    c.flags = ddi::READ_BY_SHADERS | (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ? ddi::DEPTH_STENCIL : 0) | (target ? ddi::RENDER_TARGET : 0) | (buffer || desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ? ddi::UNORDERED : 0);
     c.barrier_layout = where == D3D12_HEAP_TYPE_UPLOAD ? 31 : List::state(state).layout;
-    auto m = x.resource(c, where == D3D12_HEAP_TYPE_DEFAULT ? ddi::NOT_AVAILABLE : ddi::WRITE_BACK);
+    auto m = x.resource(c, where == D3D12_HEAP_TYPE_DEFAULT ? ddi::NOT_AVAILABLE : ddi::WRITE_BACK, reinterpret_cast<const ddi::ClearValue *>(clear));
     auto *made = new Made{m.heap, m.resource, buffer};
     x.all.push_back([=] { delete made; });
     return reinterpret_cast<ID3D12Resource *>(made);
@@ -268,9 +279,17 @@ template <class X> struct DriverWay {
     static_assert(sizeof blend.targets == sizeof desc.BlendState.RenderTarget);
     memcpy(blend.targets, desc.BlendState.RenderTarget, sizeof blend.targets);
     p.blend = x.make(blend, t.blend_state_size, t.create_blend_state, t.destroy_blend_state);
+    if (desc.DSVFormat) {
+      auto &z = desc.DepthStencilState;
+      auto face = [](const D3D12_DEPTH_STENCILOP_DESC &f) { return ddi::DepthStencil::Face{uint32_t(f.StencilFailOp), uint32_t(f.StencilDepthFailOp), uint32_t(f.StencilPassOp), uint32_t(f.StencilFunc)}; };
+      ddi::DepthStencil s = {uint32_t(z.DepthEnable), uint32_t(z.DepthWriteMask), uint32_t(z.DepthFunc), uint32_t(z.StencilEnable), 1, 1, z.StencilReadMask, z.StencilWriteMask,
+                             face(z.FrontFace), face(z.BackFace), {}, 0, z.StencilReadMask, z.StencilWriteMask};
+      p.depth_stencil = x.make(s, t.depth_stencil_state_size, t.create_depth_stencil_state, t.destroy_depth_stencil_state);
+    }
+    p.target_count = desc.NumRenderTargets, p.target_formats[0] = desc.RTVFormats[0], p.depth_format = desc.DSVFormat;
     p.layout = x.make(ddi::CreateElementLayout{nullptr, 0}, t.element_layout_size, t.create_element_layout, t.destroy_element_layout);
     p.vertex = x.shader(static_cast<const unsigned char *>(desc.VS.pShaderBytecode), root, t.create_vertex_shader);
-    p.pixel = x.shader(static_cast<const unsigned char *>(desc.PS.pShaderBytecode), root, t.create_pixel_shader);
+    if (desc.PS.pShaderBytecode) p.pixel = x.shader(static_cast<const unsigned char *>(desc.PS.pShaderBytecode), root, t.create_pixel_shader);
     return reinterpret_cast<ID3D12PipelineState *>(x.make(p, t.pipeline_state_size, t.create_pipeline_state, t.destroy_pipeline_state));
   }
   ID3D12PipelineState *pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc) {

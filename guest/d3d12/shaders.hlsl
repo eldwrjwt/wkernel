@@ -189,3 +189,28 @@ void gathers(uint3 i : SV_DispatchThreadID) { // 64 by 64
   }
   to_picture[i.xy] = c;
 }
+
+// Sixteen large triangles that lie across each other at different slopes.
+struct Slope {
+  float4 place : SV_Position;
+  nointerpolation float4 color : COLOR;
+};
+Slope slopes(uint v : SV_VertexID, uint i : SV_InstanceID) {
+  float a = i * 0.7, turn = v * 2.1;
+  Slope s;
+  s.place = float4(cos(a) * 0.4 + cos(a + turn) * 0.9, sin(a) * 0.4 + sin(a + turn) * 0.9, 0.5 + 0.03 * ((i * 5) % 16) - 0.25 + 0.15 * cos(turn + i), 1);
+  s.color = float4(i % 4, i / 4, (i * 7) % 5, 3) / 3;
+  return s;
+}
+float4 colored(Slope s) : SV_Target { return s.color; }
+
+Texture2D<float> depth_plane : register(t0, space5);
+Texture2D<uint2> stencil_plane : register(t1, space5);
+Texture2DArray<float> depths : register(t2, space5);
+// Over the right half, and the lower one of it shows an image with slices.
+float4 whole(uint v : SV_VertexID) : SV_Position { return float4(v == 1 ? 3 : -1, v == 2 ? -3 : 1, 0.45, 1); }
+float4 sees_depth(float4 place : SV_Position) : SV_Target {
+  int2 at = int2(place.xy);
+  if (at.y < 32) return float4(depth_plane.Load(int3(at * 2 % 64, 0)), stencil_plane.Load(int3(at * 2 % 64, 0)).g / 16.0, 0, 1);
+  return float4(depths.Load(int4(at % 32, 0, 0)), depths.Load(int4(at % 32, 1, 0)), depths.Load(int4(at % 32, 2, 0)), 1);
+}

@@ -63,7 +63,7 @@ constexpr Missing missing_kind(std::string_view name) {
   if (name.starts_with("Calc")) return Missing::SIZE;
   for (auto n : {"GetPresentPrivateDriverDataSize", "CheckResourceAllocationHandle", "GetShaderIdentifier", "GetShaderStackSize", "GetPipelineStackSize"})
     if (name == n) return Missing::NUMBER;
-  for (auto n : {"CreateDepthStencilView", "CreateSamplerFeedbackUnorderedAccessView", "CreateAmplificationShader", "CreateMeshShader"})
+  for (auto n : {"CreateSamplerFeedbackUnorderedAccessView", "CreateAmplificationShader", "CreateMeshShader"})
     if (name == n) return Missing::WITHOUT_RESULT;
   return Missing::FAILURE;
 }

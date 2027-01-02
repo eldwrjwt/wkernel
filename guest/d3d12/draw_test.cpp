@@ -224,14 +224,14 @@ struct Driver {
     ddi::Heap *heap;
     ddi::Resource *resource;
   };
-  Memory resource(const ddi::CreateResource &r, uint32_t cpu_page) {
+  Memory resource(const ddi::CreateResource &r, uint32_t cpu_page, const ddi::ClearValue *clear = nullptr) {
     ddi::AllocationInfo i;
     t.resource_allocation_info(d, &r, 1, 65536, 1, &i);
     if (!i.size || i.size > 1 << 20 || i.alignment > 65536) printf("FAILED: a resource of %llu bytes\n", static_cast<unsigned long long>(i.size)), exit(1);
     ddi::CreateHeap h = {i.size, 65536, ddi::POOL_0, cpu_page, 0x26, 1, 1};
     auto size = t.heap_and_resource_sizes(d, &h, &r, nullptr);
     Memory m = {memory<ddi::Heap>(size.heap), memory<ddi::Resource>(size.resource)};
-    DO(t.create_heap_and_resource(d, &h, m.heap, nullptr, &r, nullptr, nullptr, m.resource));
+    DO(t.create_heap_and_resource(d, &h, m.heap, nullptr, &r, clear, nullptr, m.resource));
     all.push_back([=, this] { t.destroy_heap_and_resource(d, m.heap, m.resource), free(m.heap), free(m.resource); });
     return m;
   }
@@ -615,6 +615,7 @@ static int pictures() {
   };
   compare("views", [](auto &w) { return scenes::views(w); });
   compare("cubes", [](auto &w) { return scenes::cubes(w); });
+  compare("depth", [](auto &w) { return scenes::depth(w); });
   compare("compute", [](auto &w) { return scenes::compute(w); });
   d->Release();
   return failed;

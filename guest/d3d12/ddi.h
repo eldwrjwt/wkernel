@@ -305,6 +305,14 @@ struct CreateRenderTargetView { // not for buffers
   uint32_t format, type;
   ViewedImage image;
 };
+struct CreateDepthStencilView { // Observed
+  Resource *resource;
+  uint32_t format, type;
+  uint32_t flags; // the flags of the API
+  uint32_t mip;
+  Slices slices;
+};
+static_assert(sizeof(CreateDepthStencilView) == 32);
 struct ConstantBufferView {
   uint64_t address;
   uint32_t size;
@@ -470,7 +478,7 @@ struct DeviceTable {
   void (*create_sampler)(Device *, const CreateSampler *, size_t descriptor);
   void (*create_unordered_access_view)(Device *, const CreateUnorderedAccessView *, size_t descriptor);
   void (*create_render_target_view)(Device *, const CreateRenderTargetView *, size_t descriptor);
-  void *create_depth_stencil_view;
+  void (*create_depth_stencil_view)(Device *, const CreateDepthStencilView *, size_t descriptor);
   size_t (*root_signature_size)(Device *, const CreateRootSignature *);
   Result (*create_root_signature)(Device *, const CreateRootSignature *, RootSignature *);
   void (*destroy_root_signature)(Device *, RootSignature *);
@@ -523,7 +531,9 @@ struct CommandListTable {
   void (*clear_unordered_uint)(CommandList *, uint64_t seen, size_t descriptor, Resource *, const uint32_t *values, uint32_t count, const Rect *);
   void (*clear_unordered_float)(CommandList *, uint64_t seen, size_t descriptor, Resource *, const float *values, uint32_t count, const Rect *);
   void (*clear_render_target)(CommandList *, size_t descriptor, const float *color, uint32_t count, const Rect *);
-  void *clear_depth_stencil, *discard;
+  // flags: as in the API, which of both
+  void (*clear_depth_stencil)(CommandList *, size_t descriptor, uint32_t flags, float depth, uint32_t stencil, uint32_t count, const Rect *);
+  void *discard;
   void (*copy_texture_region)(CommandList *, const Placement *to, const Arrangement *, uint32_t x, uint32_t y, uint32_t z,
                               const Placement *from, const Arrangement *, const Box *);
   void *copy_resource, *copy_tiles, *copy_buffer_region, *resolve, *execute_bundle, *execute_indirect, *old_barrier, *blt, *present,

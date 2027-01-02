@@ -302,6 +302,11 @@ void create_render_target_view(Device *d, const CreateRenderTargetView *c, size_
   if (!render_target_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "render target");
   d->p->CreateRenderTargetView(Resource::of(c->resource), &v, {descriptor});
 }
+void create_depth_stencil_view(Device *d, const CreateDepthStencilView *c, size_t descriptor) {
+  D3D12_DEPTH_STENCIL_VIEW_DESC v;
+  if (!depth_stencil_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view for depth");
+  d->p->CreateDepthStencilView(Resource::of(c->resource), &v, {descriptor});
+}
 void create_constant_buffer_view(Device *d, const ConstantBufferView *c, size_t descriptor) {
   static_assert(sizeof(ConstantBufferView) == sizeof(D3D12_CONSTANT_BUFFER_VIEW_DESC));
   d->p->CreateConstantBufferView(reinterpret_cast<const D3D12_CONSTANT_BUFFER_VIEW_DESC *>(c), {descriptor});
@@ -400,6 +405,9 @@ void dispatch(CommandList *l, uint32_t x, uint32_t y, uint32_t z) { l->p->Dispat
 template <auto F, class T>
 void clear_unordered(CommandList *l, uint64_t seen, size_t descriptor, Resource *r, const T *values, uint32_t count, const Rect *rects) {
   (l->p->*F)({seen}, {descriptor}, r->p, values, count, reinterpret_cast<const D3D12_RECT *>(rects));
+}
+void clear_depth_stencil(CommandList *l, size_t descriptor, uint32_t flags, float depth, uint32_t stencil, uint32_t count, const Rect *rects) {
+  l->p->ClearDepthStencilView({descriptor}, D3D12_CLEAR_FLAGS(flags), depth, uint8_t(stencil), count, reinterpret_cast<const D3D12_RECT *>(rects));
 }
 void clear_render_target(CommandList *l, size_t descriptor, const float *color, uint32_t count, const Rect *rects) {
   l->p->ClearRenderTargetView({descriptor}, color, count, reinterpret_cast<const D3D12_RECT *>(rects));
@@ -639,6 +647,7 @@ DeviceTable make_device_table() {
   t.create_sampler = create_sampler;
   t.create_unordered_access_view = create_unordered_access_view;
   t.create_render_target_view = create_render_target_view;
+  t.create_depth_stencil_view = create_depth_stencil_view;
   t.copy_descriptors = copy_descriptors;
   t.copy_descriptors_simple = copy_descriptors_simple;
   t.root_signature_size = size_of<RootSignature>;
@@ -679,6 +688,7 @@ CommandListTable make_command_list_table() {
   t.clear_unordered_uint = clear_unordered<&ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint, uint32_t>;
   t.clear_unordered_float = clear_unordered<&ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat, float>;
   t.clear_render_target = clear_render_target;
+  t.clear_depth_stencil = clear_depth_stencil;
   t.copy_texture_region = copy_texture_region;
   t.set_topology = set_topology;
   t.set_viewports = set_viewports;

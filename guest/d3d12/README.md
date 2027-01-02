@@ -4,7 +4,7 @@
 [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), which makes Vulkan of them. All but `windows` knows
 nothing of Windows, and its tests run on Linux.
 
-It is not complete: it draws, with buffers, images and samplers for the shaders. Compute, indexed drawing, queries,
+It is not complete: it draws, with buffers, images and samplers for the shaders. Indexed drawing, queries,
 tiled resources, ray tracing and showing a picture in a window are not written yet. A function that is not written
 says so once in the log, and fails where it can.
 
@@ -46,6 +46,14 @@ the real reason.
 
 `guest_test12.exe` also loses the device on purpose if `lose.dll` stands in for the Vulkan library: in `System32`, rename
 `vulkan-1.dll` to `vulkan-2.dll` and copy `lose.dll` to `vulkan-1.dll`.
+
+## What a real GPU has to show
+
+So far all this ran on llvmpipe only, which forgives more than others may.
+
+- The runtime says the same of a cube and of an array of one cube, so the driver takes it for an array where the image
+  has more than six slices. If a shader reads the other kind, view and shader do not agree, which Vulkan does not allow:
+  a `TextureCubeArray` on an image of six slices, and a `TextureCube` on a larger one. llvmpipe reads both as WARP does.
 
 ## Licence
 

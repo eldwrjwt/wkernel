@@ -418,6 +418,96 @@ template <class W> Picture compute(W &w) {
   return s.finish(picture, WRITTEN);
 }
 
+// Tests and writes depth and stencil, also without a target, and shows what was written while it is still tested.
+template <class W> Picture depth(W &w) {
+  Stage s(w);
+  constexpr auto VIEWS = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, DEPTHS = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+  constexpr auto WRITTEN = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+  const auto READ = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  constexpr auto DEPTH = D3D12_CLEAR_FLAG_DEPTH, STENCIL = D3D12_CLEAR_FLAG_STENCIL;
+  D3D12_CLEAR_VALUE first = {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, {}}, first_of_slices = {DXGI_FORMAT_D32_FLOAT, {}};
+  first.DepthStencil = {0.75f, 3}, first_of_slices.DepthStencil = {1, 0};
+  auto image = [&](uint32_t side, uint32_t slices, DXGI_FORMAT format, const D3D12_CLEAR_VALUE &c) {
+    return w.resource(D3D12_HEAP_TYPE_DEFAULT, {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, side, side, UINT16(slices), 1, format, {1, 0}, {}, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL}, WRITTEN, &c);
+  };
+  auto *both = image(SIDE, 1, DXGI_FORMAT_R32G8X24_TYPELESS, first), *slices = image(SIDE / 2, 3, DXGI_FORMAT_R32_TYPELESS, first_of_slices);
+  enum { BOTH, ONLY_READ, ALL_SLICES, LAST_SLICE, COUNT };
+  auto *targets = w.heap(DEPTHS, COUNT, false), *seen = w.heap(VIEWS, 3, true);
+  auto target = [&](uint32_t i) { return w.cpu(targets, DEPTHS, i); };
+  D3D12_DEPTH_STENCIL_VIEW_DESC t = {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, D3D12_DSV_DIMENSION_TEXTURE2D, {}, {}};
+  w.d->CreateDepthStencilView(both, &t, target(BOTH));
+  t.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+  w.d->CreateDepthStencilView(both, &t, target(ONLY_READ));
+  t = {DXGI_FORMAT_D32_FLOAT, D3D12_DSV_DIMENSION_TEXTURE2DARRAY, {}, {}};
+  t.Texture2DArray = {0, 0, 3}, w.d->CreateDepthStencilView(slices, &t, target(ALL_SLICES));
+  t.Texture2DArray = {0, 2, 1}, w.d->CreateDepthStencilView(slices, &t, target(LAST_SLICE));
+  D3D12_SHADER_RESOURCE_VIEW_DESC v = {DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, {}};
+  v.Texture2D = {0, 1, 0, 0}, w.d->CreateShaderResourceView(both, &v, w.cpu(seen, VIEWS, 0));
+  v.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, v.Texture2D.PlaneSlice = 1;
+  w.d->CreateShaderResourceView(both, &v, w.cpu(seen, VIEWS, 1));
+  v.Format = DXGI_FORMAT_R32_FLOAT, v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY, v.Texture2DArray = {0, 1, 0, 3, 0, 0};
+  w.d->CreateShaderResourceView(slices, &v, w.cpu(seen, VIEWS, 2));
+
+  D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 5, 0};
+  D3D12_ROOT_PARAMETER p = {};
+  p.DescriptorTable = {1, &range};
+  auto *root = w.root({1, &p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  auto slopes = s.pipeline(root, BYTES(slopes_shader), BYTES(colored_shader));
+  slopes.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  slopes.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS, TRUE, 0xff, 0x0f,
+                              {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_INCR_SAT, D3D12_STENCIL_OP_INCR, D3D12_COMPARISON_FUNC_NOT_EQUAL},
+                              {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_INVERT, D3D12_COMPARISON_FUNC_NOT_EQUAL}};
+  auto *write = w.pipeline(slopes);
+  auto only_depth = s.pipeline(root, BYTES(slopes_shader), {});
+  only_depth.NumRenderTargets = 0, only_depth.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+  only_depth.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+  only_depth.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS_EQUAL, FALSE, 0, 0,
+                                  {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS},
+                                  {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS}};
+  auto *shadow = w.pipeline(only_depth);
+  auto show = s.pipeline(root, BYTES(whole_shader), BYTES(sees_depth_shader));
+  show.DSVFormat = slopes.DSVFormat;
+  show.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_COMPARISON_FUNC_LESS, TRUE, 0x0f, 0,
+                            {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_LESS_EQUAL},
+                            {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_LESS_EQUAL}};
+  auto *read = w.pipeline(show);
+
+  s.begin_drawing();
+  D3D12_RECT nearer[] = {{20, 4, 40, 20}}, marked[] = {{4, 24, 30, 44}, {40, 40, 60, 60}}, corner[] = {{2, 2, 12, 20}};
+  w.l->ClearDepthStencilView(target(BOTH), DEPTH | STENCIL, 0.75f, 3, 0, nullptr);
+  w.l->ClearDepthStencilView(target(BOTH), DEPTH, 0.375f, 99, 1, nearer);
+  w.l->ClearDepthStencilView(target(BOTH), STENCIL, 0.0625f, 7, 2, marked);
+  w.l->ClearDepthStencilView(target(ALL_SLICES), DEPTH, 1, 0, 0, nullptr);
+  w.l->ClearDepthStencilView(target(LAST_SLICE), DEPTH, 0.25f, 0, 1, corner);
+  w.l->SetGraphicsRootSignature(root);
+  auto at = target(BOTH);
+  w.l->OMSetRenderTargets(1, &s.target_view, FALSE, &at);
+  w.l->OMSetStencilRef(7);
+  w.l->SetPipelineState(write);
+  w.l->DrawInstanced(3, 16, 0, 0);
+
+  D3D12_VIEWPORT half = {0, 0, SIDE / 2, SIDE / 2, 0.125f, 0.875f};
+  at = target(LAST_SLICE);
+  w.l->OMSetRenderTargets(0, nullptr, FALSE, &at);
+  w.l->RSSetViewports(1, &half);
+  w.l->SetPipelineState(shadow);
+  w.l->DrawInstanced(3, 5, 0, 0);
+
+  s.barrier({change(both, WRITTEN, READ), change(slices, WRITTEN, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)});
+  D3D12_VIEWPORT all = {0, 0, SIDE, SIDE, 0, 1};
+  D3D12_RECT right = {SIDE / 2, 0, SIDE, SIDE};
+  at = target(ONLY_READ);
+  w.l->OMSetRenderTargets(1, &s.target_view, FALSE, &at);
+  w.l->RSSetViewports(1, &all);
+  w.l->RSSetScissorRects(1, &right);
+  w.l->SetDescriptorHeaps(1, &seen);
+  w.l->SetGraphicsRootDescriptorTable(0, w.gpu(seen, VIEWS, 0));
+  w.l->OMSetStencilRef(4);
+  w.l->SetPipelineState(read);
+  w.l->DrawInstanced(3, 1, 0, 0);
+  return s.finish();
+}
+
 // As a file that common programs show, for who wants to see it.
 inline void save(const Picture &p, const char *directory, const char *name, const char *who) {
   char path[300];
