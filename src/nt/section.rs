@@ -238,6 +238,10 @@ pub struct Image {
 
 impl Image {
     const NOT_ASKED: u8 = u8::MAX;
+    /// Which file it is.
+    pub fn key(&self) -> Option<Key> {
+        self.file.metadata().ok().map(|m| key(&m))
+    }
     /// What the signature in the file is good for, which is verified at the first question. Nobody
     /// writes to the file while it is in use as an image, and who does later makes a new image of it,
     /// so this stays true.
@@ -266,8 +270,8 @@ impl Image {
 }
 
 /// A file, by what the host calls it: device and number.
-type Key = (u64, u64);
-fn key(m: &std::fs::Metadata) -> Key {
+pub type Key = (u64, u64);
+pub fn key(m: &std::fs::Metadata) -> Key {
     (m.dev(), m.ino())
 }
 
@@ -497,7 +501,7 @@ impl View {
     }
     fn of(file: &std::fs::File, len: usize) -> Result<View> {
         if len == 0 {
-            return Err(INVALID_IMAGE_FORMAT);
+            return Err(INVALID_IMAGE_NOT_MZ);
         }
         View::map(len, libc::PROT_READ, 0, file.as_raw_fd())
     }
@@ -765,13 +769,13 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64
     Ok((base, if fits { SUCCESS } else { 0x4000_000E }))
 }
 
-/// A file handle and a section handle for an image, as process creation returns them.
-pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
-    let f = std::fs::File::open(&i.host).map_err(|_| ACCESS_DENIED)?;
+/// The file of a program, or of what should have been one, as process creation returns it.
+pub fn open_program(nt: &str, host: &Path) -> Result<(u64, Arc<ob::File>)> {
+    let f = std::fs::File::open(host).map_err(|_| ACCESS_DENIED)?;
     let f = Arc::new(ob::File {
         fd: f.into(),
         path: nt.into(),
-        host: i.host.clone(),
+        host: host.into(),
         dir: false,
         pos: Default::default(),
         append: false,
@@ -783,8 +787,13 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
         share: Default::default(),
         io: Default::default(),
     });
+    Ok((ob::create(Object::File(f.clone()), None, 0x12_0089).0, f))
+}
+/// A file handle and a section handle for an image, as process creation returns them.
+pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
+    let (file, f) = open_program(nt, &i.host)?;
     let s = Section {
-        file: Some(f.clone()),
+        file: Some(f),
         memfd: None,
         size: i.pe.image_size.into(),
         protect: PAGE_EXECUTE,
@@ -792,7 +801,6 @@ pub fn open_image(nt: &str, i: &Arc<Image>) -> Result<(u64, u64)> {
         image: Some(i.clone()),
         data: None,
     };
-    let file = ob::create(Object::File(f), None, 0x12_0089).0;
     Ok((file, ob::create(Object::Section(s.into()), None, 0xF_001F).0))
 }
 

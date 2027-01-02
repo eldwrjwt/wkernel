@@ -291,7 +291,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
         26 => b.q(super::narrow::peb(&p)),
         // Owner: whoever created it, until a console host takes over. csrss accepts new
         // processes from their owner only.
-        49 => b.q(p.parent.into()),
+        49 => b.q(p.creator.into()),
         // Sequence number: identifiers are never used twice.
         92 => b.q(p.pid.into()),
         30 => return Err(0xC000_0353),
@@ -318,6 +318,15 @@ fn query(cx: &mut Cx) -> Result<Status> {
             };
             let n = p.encode_utf16().count() as u16 * 2;
             b.w(n).w(n + 2).d(0).q(buf + 16).wide(&p).w(0)
+        }
+        // Whether it was started from the file whose handle is given. Who asks the user whether a
+        // program may have more rights makes sure of it.
+        44 => {
+            if len != 8 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let m = super::file::stat(&*crate::ob::file(unsafe { read(buf) })?)?;
+            return if p.file == Some(section::key(&m)) { Ok(SUCCESS) } else { Err(UNSUCCESSFUL) };
         }
         // Execute options: NX is on for good.
         34 => b.d(0xD),
@@ -472,6 +481,7 @@ pub fn start_console_host(params: u64, server: ob::Handle) -> Result<u32> {
         host,
         path: image.into(),
         exe: exe.pe.clone(),
+        file: exe.key(),
         parent: Some(me().clone()),
         inherit: false,
         bare: false,
@@ -549,7 +559,21 @@ fn create(cx: &mut Cx) -> Result<Status> {
     const BREAKAWAY: u32 = 1;
     let job = super::job::inherited(&parent, pflags & BREAKAWAY != 0)?;
     let host = crate::fs::resolve(&image)?;
-    let exe = section::image(&host)?;
+    // PS_CREATE_INFO as it came, WriteOutputOnExit. Who does not ask does not close the handles.
+    let tells = info != 0 && unsafe { read::<u32>(info + 0x10) } & 1 != 0;
+    let exe = match section::image(&host) {
+        // Whether it is a command file is asked only if the file could be opened.
+        Err(INVALID_IMAGE_NOT_MZ) if tells => {
+            let (file, _) = section::open_program(&image, &host)?;
+            unsafe {
+                // PsCreateFailOnSectionCreate
+                write(info + 0x08, 2u32);
+                write(info + 0x10, file);
+            }
+            return Err(INVALID_IMAGE_NOT_MZ);
+        }
+        r => r?,
+    };
     if !super::narrow::runs(&exe.pe) {
         return Err(0xC000_0131);
     }
@@ -594,6 +618,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         host,
         path: image.clone(),
         exe: exe.pe.clone(),
+        file: exe.key(),
         parent: Some(parent.clone()),
         inherit,
         bare: false,
@@ -650,8 +675,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         let b = section::information(&exe.pe).0;
         unsafe { vm::store(image_out, &b) };
     }
-    // PS_CREATE_INFO as it came, WriteOutputOnExit. Who does not ask does not close the handles.
-    if info != 0 && unsafe { read::<u32>(info + 0x10) } & 1 != 0 {
+    if tells {
         let peb = p.peb.load(Acquire);
         let (file, section) = section::open_image(&image, &exe)?;
         // The side-by-side assemblies that the program wants are in its manifest.

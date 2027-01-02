@@ -602,6 +602,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
             host,
             path,
             exe: exe.pe.clone(),
+            file: exe.key(),
             parent: None,
             inherit: false,
             bare,

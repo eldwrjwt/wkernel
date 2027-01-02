@@ -935,7 +935,7 @@ fn place_of(f: &File) -> PathBuf {
     format!("/proc/self/fd/{}", f.fd.as_raw_fd()).into()
 }
 
-fn stat(f: &File) -> Result<Metadata> {
+pub(super) fn stat(f: &File) -> Result<Metadata> {
     // Only borrowed: the file stays open.
     let fd = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(f.fd.as_raw_fd()) });
     fd.metadata().map_err(from_host)

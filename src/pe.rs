@@ -1,5 +1,5 @@
 //! PE32+ and PE32 headers: just what the kernel side of image loading needs.
-use crate::status::{INVALID_IMAGE_FORMAT, Result};
+use crate::status::{INVALID_IMAGE_FORMAT, INVALID_IMAGE_NOT_MZ, Result};
 
 const PAGE: usize = crate::vm::PAGE as usize;
 
@@ -58,8 +58,9 @@ pub fn r64(b: &[u8], off: usize) -> Result<u64> {
 
 impl Pe {
     pub fn parse(b: &[u8]) -> Result<Pe> {
-        if r16(b, 0)? != 0x5A4D {
-            return Err(INVALID_IMAGE_FORMAT);
+        // Command files are told from broken programs by this.
+        if !b.starts_with(b"MZ") {
+            return Err(INVALID_IMAGE_NOT_MZ);
         }
         let nt = r32(b, 0x3C)? as usize;
         let opt = nt.checked_add(24).ok_or(INVALID_IMAGE_FORMAT)?;
@@ -313,5 +314,7 @@ mod tests {
         assert_eq!([0x58 + 28, 0x58 + 32, 0x2040, 0x2044].map(|at| r32(&m, at).unwrap()), [0x7000_0000, 0, 0x7000_2000, 7]);
         f[0x430] = 3;
         assert!(!Pe::parse(&f).unwrap().any_cpu());
+        assert_eq!(Pe::parse(b"@exit").err(), Some(INVALID_IMAGE_NOT_MZ));
+        assert_eq!(Pe::parse(b"MZ").err(), Some(INVALID_IMAGE_FORMAT));
     }
 }

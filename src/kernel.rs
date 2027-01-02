@@ -115,7 +115,9 @@ fn host_time() -> u64 {
 
 pub struct Process {
     pub pid: u32,
+    /// From whom it inherits, which its creator can choose.
     pub parent: u32,
+    pub creator: u32,
     pub id: OnceLock<ObjId>,
     /// The innermost job it is in, which it holds.
     pub job: Mutex<Option<ObjId>>,
@@ -125,6 +127,8 @@ pub struct Process {
     /// It has asked for memory whose writes are watched, which few do.
     pub watches: AtomicBool,
     pub exe: Arc<Pe>,
+    /// The file it was started from.
+    pub file: Option<crate::nt::section::Key>,
     /// `\??\C:\...`
     pub path: String,
     pub peb: AtomicU64,
@@ -464,6 +468,7 @@ pub struct Plan {
     pub host: PathBuf,
     pub path: String,
     pub exe: Arc<Pe>,
+    pub file: Option<crate::nt::section::Key>,
     pub parent: Option<Arc<Process>>,
     pub inherit: bool,
     pub bare: bool,
@@ -483,12 +488,14 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
     let p = Arc::new(Process {
         pid: if plan.system { 4 } else { new_id() },
         parent: plan.parent.as_ref().map_or(0, |p| p.pid),
+        creator: plan.parent.as_ref().map_or(0, |_| me().pid),
         id: OnceLock::new(),
         job: Mutex::default(),
         vm: Mutex::default(),
         frozen: AtomicU32::new(0),
         watches: AtomicBool::new(false),
         exe: plan.exe.clone(),
+        file: plan.file,
         path: plan.path.clone(),
         peb: AtomicU64::new(0),
         image: AtomicU64::new(0),

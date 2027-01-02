@@ -101,6 +101,7 @@ pub fn start_system() -> Result<()> {
         host: Default::default(),
         path: "System".into(),
         exe: Arc::new(super::image::drivers()[0].pe.clone()),
+        file: None,
         parent: None,
         inherit: false,
         bare: true,

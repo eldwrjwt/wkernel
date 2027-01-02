@@ -25,6 +25,10 @@ API H OpenProcess(U32, int, U32);
 API int QueryFullProcessImageNameW(H, U32, W *, U32 *);
 API int GetExitCodeProcess(H, U32 *);
 API int CloseHandle(H);
+API long NtQueryInformationProcess(H, U32, void *, U32, U32 *);
+API H CreateFileW(const W *, U32, U32, void *, U32, U32, H);
+API int InitializeProcThreadAttributeList(void *, U32, U32, U64 *);
+API int UpdateProcThreadAttribute(void *, U32, U64, void *, U64, void *, void *);
 API U32 GetLastError(void);
 API void Sleep(U32);
 API void ExitProcess(U32);
@@ -127,6 +131,23 @@ void start(void) {
   static W path[300]; n = 300; H h = OpenProcess(0x1000, 0, 4);
   IS(h != 0, 1); IS(QueryFullProcessImageNameW(h, 0, path, &n), 0); IS(GetLastError(), 31);
   n = 300; IS(QueryFullProcessImageNameW(SELF, 0, path, &n), 1); IS(n, 11); IS(path[2], '\\');
+  // A command file is run by its interpreter, and no other text is a program.
+  static W file[] = L"C:\\jobs.cmd", line[] = L"C:\\jobs.cmd 7"; const char *what = "@exit %1";
+  for (int i = 0; i < 2; i++) {
+    h = CreateFileW(file, 0x40000000, 0, 0, 2, 0, 0); IS(h != SELF, 1); IS(WriteFile(h, what, 8, &n, 0), 1); CloseHandle(h);
+    if (i == 0) { IS(run(&d, 0, line), 1); IS(code(d.process), 7); }
+    else IS(run(&d, 0, line), 0);
+    file[8] = line[8] = 't';
+  }
+  // One that is made for another as the parent.
+  static struct { START s; void *list; } ex; static U64 list2[16]; U64 room = sizeof list2; W child_of[] = L"C:\\jobs.exe quick";
+  IS(InitializeProcThreadAttributeList(list2, 1, 0, &room), 1);
+  IS(UpdateProcThreadAttribute(list2, 0, 0x20000, &b.process, 8, 0, 0), 1);
+  ex.s.cb = sizeof ex; ex.list = list2;
+  IS(CreateProcessW(0, child_of, 0, 0, 0, 0x80000, 0, 0, &ex.s, &d), 1); IS(code(d.process), 3);
+  // Which file it was started from can be asked for.
+  file[8] = 'c'; h = CreateFileW(file, 0x80000000, 7, 0, 3, 0, 0); H self = CreateFileW(L"C:\\jobs.exe", 0x80000000, 7, 0, 3, 0, 0);
+  IS(NtQueryInformationProcess(d.process, 44, &self, 8, 0), 0); IS(NtQueryInformationProcess(d.process, 44, &h, 8, 0), (int)0xC0000001);
   text(bad ? "jobs: FAILED\r\n" : "jobs: all passed\r\n");
   ExitProcess(bad);
 }
