@@ -495,7 +495,7 @@ fn image_of(images: &'static Mutex<Images>, host: &Path, low: bool) -> Result<Ar
         view = View::of(&file, m.len() as usize)?;
         view.bytes()
     };
-    let pe = Pe::parse(data)?;
+    let pe = Pe::parse(data)?.for_here(data);
     let size = align_up(pe.image_size.into(), GRAIN);
     let movable = pe.dirs.get(5).is_some_and(|d| d.1 != 0) && pe.dll_characteristics & 0x40 != 0;
     let place = || {

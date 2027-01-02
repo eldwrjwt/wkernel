@@ -127,10 +127,32 @@ impl Pe {
         })
     }
 
-    /// What the image is in an x64 process on another processor (ARM64X), and where it has code for
+    /// What the image is in most processes. An image for two processors (ARM64X) can be either in its
+    /// file, and has a table of what is different in the other.
+    pub fn for_here(self, file: &[u8]) -> Pe {
+        if crate::arch::TRANSLATED_MACHINE != Some(self.machine) {
+            return self;
+        }
+        let mut m = self.raw(file);
+        let changes = self.differences(&m).unwrap_or_default();
+        let other = Pe { changes, ..self.clone() };
+        let new = other.change(&mut m).and_then(|_| Pe::parse(&m));
+        match new {
+            Ok(new) if new.machine == crate::arch::MACHINE => Pe { managed: self.managed, changes: other.changes, ..new },
+            _ => self,
+        }
+    }
+
+    /// What the image is in an x64 process on another processor, and where it has code for
     /// that processor then. None if it is the same in all.
     pub fn for_x64(&self, file: &[u8]) -> Result<Option<Pe>> {
         let mut m = self.raw(file);
+        // It is that in its file, and was changed for the others.
+        if self.machine == crate::arch::MACHINE && !self.changes.is_empty() {
+            let mut pe = Pe::parse(file)?;
+            pe.native = pe.native_code(&m)?;
+            return Ok(Some(pe));
+        }
         let mut pe = self.clone();
         pe.changes = self.differences(&m).unwrap_or_default();
         pe.change(&mut m)?;
