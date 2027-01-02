@@ -6,8 +6,10 @@ pub enum Error {
     NotFound,
     /// Enumeration index past the end.
     NoMoreEntries,
-    /// The id refers to a key that has been deleted or whose hive was unloaded.
+    /// The id refers to a key that has been deleted.
     KeyDeleted,
+    /// The id refers to a key whose hive was unloaded.
+    HiveUnloaded,
     /// The id was never handed out by this registry.
     InvalidKeyId,
     AlreadyExists,
@@ -45,6 +47,7 @@ impl Error {
             Error::NotFound => 0xC000_0034,
             Error::NoMoreEntries => 0x8000_001A,
             Error::KeyDeleted => 0xC000_017C,
+            Error::HiveUnloaded => 0xC000_0425,
             Error::InvalidKeyId => 0xC000_0008,
             Error::AlreadyExists => 0xC000_0035,
             Error::CannotDelete | Error::HiveBusy => 0xC000_0121,

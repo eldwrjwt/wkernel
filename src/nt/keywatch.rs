@@ -22,7 +22,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering::*},
 };
-use wk_registry::{CreateOptions, KeyId, Registry};
+use wk_registry::{CreateOptions, Error, KeyId, Registry};
 
 /// What one handle's object watches. The first call fixes what it is about.
 pub struct Watch {
@@ -120,6 +120,7 @@ impl Due {
 
 /// Called with the last handle of an open key.
 pub fn closed(t: &mut Tables, id: ObjId) {
+    super::unload::closed();
     let gone: Vec<Watch> = kernel().key_watches.lock().extract_if(.., |w| w.id == id).collect();
     Due(gone.into_iter().flat_map(|w| w.waiting).map(|w| (w, NOTIFY_CLEANUP)).collect()).tell_in(t);
 }
@@ -137,7 +138,10 @@ fn notify(cx: &mut Cx, others: Vec<KeyId>, at: usize) -> Result<Status> {
     let (event, routine, context, iosb) = (cx.a(at), cx.a(at + 1), cx.a(at + 2), cx.a(at + 3));
     let (filter, tree, later) = (cx.d(at + 4), cx.d(at + 5) & 0xFF != 0, cx.d(at + 8) & 0xFF != 0);
     let own = key(cx.a(0), super::rights::key::NOTIFY)?;
-    super::registry::look().change_count(own, filter & KINDS, tree).map_err(super::registry::status)?;
+    super::registry::look().change_count(own, filter & KINDS, tree).map_err(|e| match e {
+        Error::HiveUnloaded => Error::KeyDeleted.ntstatus(),
+        e => e.ntstatus(),
+    })?;
     let id = ob::id(cx.a(0))?;
     let event = {
         let mut t = tables();

@@ -134,6 +134,8 @@ pub(crate) struct Key {
     pub base: CellOffset,
     pub depth: u16,
     pub deleted: bool,
+    /// Gone with its hive; `deleted` is set as well.
+    pub unloaded: bool,
     pub volatile: bool,
     pub link: bool,
     pub dirty: u8,
@@ -201,6 +203,7 @@ impl Key {
             base: NO_CELL,
             depth,
             deleted: false,
+            unloaded: false,
             volatile,
             link: false,
             dirty: 0,
@@ -257,6 +260,7 @@ impl Registry {
     fn live(&self, id: KeyId) -> Result<&Key> {
         match self.keys.get(id.0 as usize) {
             None => Err(Error::InvalidKeyId),
+            Some(k) if k.unloaded => Err(Error::HiveUnloaded),
             Some(k) if k.deleted => Err(Error::KeyDeleted),
             Some(k) => Ok(k),
         }
@@ -700,7 +704,11 @@ impl Registry {
     /// Deletes a key without subkeys. Its id stays allocated and reports
     /// `KeyDeleted` from now on.
     pub fn delete_key(&mut self, key: KeyId) -> Result<()> {
-        let k = self.live(key)?;
+        let k = match self.live(key) {
+            // It is gone already.
+            Err(Error::HiveUnloaded) => return Ok(()),
+            k => k?,
+        };
         if !k.children.is_empty() || self.is_hive_root(key.0) {
             return Err(Error::CannotDelete);
         }
@@ -1091,8 +1099,14 @@ impl Registry {
         }
     }
 
+    /// Whether two ids are of the same mounted hive, be they deleted or not.
+    pub fn same_hive(&self, a: KeyId, b: KeyId) -> bool {
+        let hive = |k: KeyId| self.keys.get(k.0 as usize).filter(|k| !k.unloaded).map(|k| k.hive);
+        hive(a).is_some() && hive(a) == hive(b)
+    }
+
     /// Unmounts the hive rooted at `key`, discarding unsaved changes. All ids
-    /// into the hive become deleted.
+    /// into the hive then fail with [`Error::HiveUnloaded`].
     pub fn unload_hive(&mut self, key: KeyId) -> Result<()> {
         let k = self.live(key)?;
         let (hive, parent) = (k.hive, k.parent);
@@ -1111,8 +1125,11 @@ impl Registry {
         }
         self.detach(key.0);
         for i in key.0..self.keys.len() as u32 {
-            if self.key(i).hive == hive && !self.key(i).deleted {
-                self.retire(i);
+            if self.key(i).hive == hive && !self.key(i).unloaded {
+                if !self.key(i).deleted {
+                    self.retire(i);
+                }
+                self.key_mut(i).unloaded = true;
             }
         }
         self.mounts[hive as usize] = None;

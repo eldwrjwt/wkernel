@@ -860,15 +860,18 @@ fn load_and_unload() {
         .load_hive(&utf16(&format!(r"{SYSTEM}\Setup\In")), None, None)
         .unwrap();
     assert_eq!(r.hive_root(nested), Ok(nested));
+    assert!(r.same_hive(sys, k) && !r.same_hive(nested, sys));
     let clean = Registry::save_overlay(&r, sys).unwrap();
     assert_eq!(r.unload_hive(sys), Err(Error::HiveBusy));
     r.unload_hive(nested).unwrap();
     assert_eq!(r.save_overlay(sys).unwrap(), clean);
     r.unload_hive(sys).unwrap();
-    assert_eq!(r.key_info(k), Err(Error::KeyDeleted));
+    assert_eq!(r.key_info(k), Err(Error::HiveUnloaded));
     let again = r.load_hive(&path, Some(system()), None).unwrap();
     assert_ne!(again, sys);
-    assert_eq!(r.key_info(k), Err(Error::KeyDeleted));
+    assert_eq!(r.key_info(k), Err(Error::HiveUnloaded));
+    assert!(!r.same_hive(k, again) && !r.same_hive(k, sys));
+    assert_eq!(r.delete_key(k), Ok(()));
 }
 
 #[test]

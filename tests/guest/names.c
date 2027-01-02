@@ -113,6 +113,7 @@ static void watches(void) {
 }
 // The root of a new hive is what its maker's token says, or for everybody if it is a program's own.
 static void hives(void) {
+  char was; IS(RtlAdjustPrivilege(18, 1, 0, &was), 0);
   H h; U32 sd[64], n; USTR name; OA key = *at(L"\\REGISTRY\\USER\\names", only(0, 0, 1, everyone), 0); name = *key.name; key.name = &name;
   IS(NtLoadKeyEx(&key, at(L"\\??\\C:\\names.dat", 0, 0), 0, 0, 0, 0, 0, 0), 0);
   IS(NtOpenKeyEx(&h, 0x20019, &key, 0), 0); IS(NtQuerySecurityObject(h, 4, sd, sizeof sd, &n), 0);

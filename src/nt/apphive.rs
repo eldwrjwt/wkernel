@@ -61,8 +61,9 @@ pub fn used(h: u64) -> Option<Arc<Use>> {
 /// was a call, not a handle, waits for the next key or other handle that anybody closes. The caller
 /// holds no locks.
 pub fn settle() {
-    let left = &kernel().app_hive_left;
+    let left = &kernel().hive_left;
     if left.load(Relaxed) && left.swap(false, Acquire) {
+        super::unload::settle();
         leave(&mut registry(), &mut kernel().app_hives.lock());
     }
 }
@@ -105,12 +106,16 @@ fn leave(r: &mut Registry, all: &mut Vec<AppHive>) {
     }
 }
 
-/// Unmounts the hive whose root is `k`, although keys of it may be open, if it is one of these.
-pub fn unload(r: &mut Registry, k: KeyId) -> Result<bool> {
-    unload_from(r, &mut kernel().app_hives.lock(), k)
+/// Unmounts the hive whose root is `k`, if it is one of these. It goes by itself with the last key
+/// that is open; earlier only by force.
+pub fn unload(r: &mut Registry, k: KeyId, force: bool) -> Result<bool> {
+    unload_from(r, &mut kernel().app_hives.lock(), k, force)
 }
-fn unload_from(r: &mut Registry, all: &mut Vec<AppHive>, k: KeyId) -> Result<bool> {
+fn unload_from(r: &mut Registry, all: &mut Vec<AppHive>, k: KeyId, force: bool) -> Result<bool> {
     let Some(i) = all.iter().position(|h| h.root == k) else { return Ok(false) };
+    if !force && all[i].used.strong_count() != 0 {
+        return Err(TOO_LATE);
+    }
     unmount(r, &all[i])?;
     all.remove(i);
     Ok(true)
@@ -154,7 +159,7 @@ pub fn load(cx: &mut Cx) -> Result<Status> {
     let (root, used) = {
         let mut r = registry();
         let k = kernel();
-        let (root, used) = mount(&mut r, &mut k.app_hives.lock(), &k.app_hive_left, &name, &file, cx.d(2))?;
+        let (root, used) = mount(&mut r, &mut k.app_hives.lock(), &k.hive_left, &name, &file, cx.d(2))?;
         registry::secure(&mut r, root, super::security::of_app_hive);
         // The name of a hive that was there already stands for nothing.
         if r.open_key(None, &utf16(&name), false).is_ok() {
@@ -214,7 +219,8 @@ mod tests {
         let (mut r, mut all, left) = (Registry::new(), vec![], Arc::default());
         let (root, used) = mount(&mut r, &mut all, &left, r"\REGISTRY\A\1", &file, 0).unwrap();
         r.set_value(root, &utf16("n"), 4, &[7, 0, 0, 0]).unwrap();
-        assert_eq!(unload_from(&mut r, &mut all, root), Ok(true));
+        assert_eq!(unload_from(&mut r, &mut all, root, false), Err(TOO_LATE));
+        assert_eq!(unload_from(&mut r, &mut all, root, true), Ok(true));
         assert!(all.is_empty() && r.key_info(root).is_err());
         // A new file in its place is not touched when the last key is closed.
         std::fs::write(&file, wk_registry::empty_hive(7)).unwrap();
@@ -222,7 +228,7 @@ mod tests {
         leave(&mut r, &mut all);
         let (root, _used) = mount(&mut r, &mut all, &left, r"\REGISTRY\A\2", &file, 0).unwrap();
         assert!(r.value(root, &utf16("n")).is_err());
-        assert_eq!(unload_from(&mut r, &mut all, KeyId(0)), Ok(false));
+        assert_eq!(unload_from(&mut r, &mut all, KeyId(0), true), Ok(false));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

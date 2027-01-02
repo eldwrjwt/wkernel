@@ -5,7 +5,9 @@ use super::{
     rights::{self, key as right},
     Attributes, Blob, Cx, Handler, apphive,
     keywatch::{self, Transaction, Undo},
-    put, security, token, ustr,
+    put, security, token,
+    unload::{self, How},
+    ustr,
 };
 use crate::{
     fs,
@@ -432,7 +434,7 @@ fn object(k: KeyId, t: Option<Arc<Transaction>>, base: u64) -> Result<Object> {
 fn target(oa: u64) -> Result<(Option<KeyId>, Vec<u16>)> {
     target_of(&Attributes::read(oa))
 }
-fn target_of(a: &Attributes) -> Result<(Option<KeyId>, Vec<u16>)> {
+pub(super) fn target_of(a: &Attributes) -> Result<(Option<KeyId>, Vec<u16>)> {
     note!("key {:x} {}", a.root, a.name);
     if a.root == 0 && apphive::within(&a.name) {
         return Err(ACCESS_DENIED);
@@ -618,12 +620,20 @@ fn save(cx: &mut Cx, format: u32) -> Result<Status> {
 
 /// Mounts the hive in a file. A file that is not there yet stands for an empty hive.
 fn load(cx: &mut Cx) -> Result<Status> {
+    unload::demand()?;
     let (base, name) = target(cx.a(0))?;
     let path = Attributes::read(cx.a(1)).full()?.ok_or(OBJECT_NAME_INVALID)?;
     note!("hive {path}");
     let file = fs::resolve(&path)?;
     let mut r = registry();
     let name = full(&r, base, name)?;
+    if let Ok(k) = r.open_key(None, &name, false) {
+        if file_of(&mut r, k).as_ref() != Some(&file) {
+            return Err(ACCESS_DENIED);
+        }
+        unload::stay(&r, k);
+        return Ok(SUCCESS);
+    }
     begin(&file)?;
     let root = mount_at(&mut r, &name, &file).map_err(status)?;
     secure(&mut r, root, security::of_hive);
@@ -643,22 +653,25 @@ fn load_and_open(cx: &mut Cx) -> Result<Status> {
     }
     Ok(SUCCESS)
 }
-fn unload(cx: &mut Cx) -> Result<Status> {
-    let (base, name) = target(cx.a(0))?;
-    let mut r = registry();
-    let k = r.open_key(base, &name, false).map_err(status)?;
-    if apphive::unload(&mut r, k)? {
-        return Ok(SUCCESS);
-    }
+/// The file of the hive whose root is `k`.
+fn file_of(r: &mut Registry, k: KeyId) -> Option<std::path::PathBuf> {
+    let path = r.key_path(k).ok()?;
+    let l = r.open_key(None, &utf16(HIVE_LIST), false).ok()?;
+    fs::resolve(&units_of(&r.value(l, &path).ok()?.data)).ok()
+}
+/// Unmounts the hive whose root is `k`. What is changed in it is kept.
+pub(super) fn unmount(r: &mut Registry, k: KeyId) -> Result<()> {
     let path = r.key_path(k).map_err(status)?;
-    let file = r.open_key(None, &utf16(HIVE_LIST), false).ok();
-    let file = file.and_then(|l| r.value(l, &path).ok().map(|v| units_of(&v.data)));
-    if let Some(f) = file.and_then(|f| fs::resolve(&f).ok()) {
-        keep(&r, k, &f);
+    if let Some(f) = file_of(r, k) {
+        keep(r, k, &f);
     }
     r.unload_hive(k).map_err(status)?;
-    list(&mut r, &path, None);
-    Ok(SUCCESS)
+    list(r, &path, None);
+    Ok(())
+}
+/// Whether it is the root of a hive that is there from the start.
+pub(super) fn is_systems(r: &Registry, k: KeyId) -> bool {
+    HIVES.iter().any(|h| h.0.eq_ignore_ascii_case(&path_of(r, k)))
 }
 fn full(r: &Registry, base: Option<KeyId>, name: Vec<u16>) -> Result<Vec<u16>> {
     let Some(b) = base else { return Ok(name) };
@@ -816,9 +829,13 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtLoadKey3", load_and_open),
     ("NtSaveKey", |cx| save(cx, 1)),
     ("NtSaveKeyEx", |cx| save(cx, cx.d(2))),
-    ("NtUnloadKey", unload),
-    ("NtUnloadKey2", unload),
-    ("NtUnloadKeyEx", unload),
+    ("NtUnloadKey", |cx| unload::unload(cx, How::Unused)),
+    ("NtUnloadKey2", |cx| {
+        // REG_FORCE_UNLOAD
+        let how = if cx.d(1) == 1 { How::Forced } else { How::Unused };
+        if cx.d(1) > 1 { Err(INVALID_PARAMETER) } else { unload::unload(cx, how) }
+    }),
+    ("NtUnloadKeyEx", |cx| unload::unload(cx, How::Later)),
     ("NtFlushKey", |cx| {
         key(cx.a(0), rights::NONE)?;
         apphive::flush(cx.a(0));

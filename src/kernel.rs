@@ -34,8 +34,11 @@ pub struct Kernel {
     pub ob: Mutex<Tables>,
     pub registry: Shared<Option<wk_registry::Registry>>,
     pub app_hives: Mutex<Vec<crate::nt::apphive::AppHive>>,
-    /// Set when one of them may have no user any more.
-    pub app_hive_left: Arc<AtomicBool>,
+    /// Hives that are to go with the last open key, and whether there are any.
+    pub hives_leaving: Mutex<Vec<crate::nt::unload::Leaving>>,
+    pub hives_wait: AtomicBool,
+    /// Set when one of all these may have no user any more.
+    pub hive_left: Arc<AtomicBool>,
     pub key_watches: Mutex<Vec<crate::nt::keywatch::Watch>>,
     /// Who offers counter sets.
     pub providers: Mutex<Vec<Arc<crate::nt::counterset::Provider>>>,
@@ -907,7 +910,9 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         ob: Mutex::default(),
         registry: Shared::new(None),
         app_hives: Mutex::default(),
-        app_hive_left: Arc::default(),
+        hives_leaving: Mutex::default(),
+        hives_wait: AtomicBool::new(false),
+        hive_left: Arc::default(),
         key_watches: Mutex::default(),
         providers: Mutex::default(),
         trace: Mutex::default(),

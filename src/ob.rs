@@ -715,6 +715,11 @@ impl Tables {
         self.table(pid).iter().flatten().count() as u32
     }
 
+    /// Whether anybody has a handle to an object that `which` picks.
+    pub fn any_open(&self, which: impl Fn(&Object) -> bool) -> bool {
+        self.objects.iter().flatten().any(|s| s.handles > 0 && which(&s.object))
+    }
+
     /// The values of a process's handles.
     pub fn values(&mut self, pid: u32) -> Vec<u32> {
         self.table(pid).iter().enumerate().filter(|h| h.1.is_some()).map(|h| 4 * (h.0 as u32 + 1)).collect()
