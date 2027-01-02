@@ -1853,7 +1853,14 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
             }
             return pass(cx, c, s, Pass::new(to, out.0, first, names, form)?, out);
         }
+        // Tells when the addresses of the machine change, which they do not. A socket that does not
+        // wait is told so at once, unless the call is one for later.
         0x120B4 => {
+            need(2 * w + 12)?;
+            let later = unsafe { read::<u32>(input.0 + 2 * w + 8) } & 2 != 0;
+            if !later && !s.state.lock().blocks {
+                return Err(DEVICE_NOT_READY);
+            }
             return c.run(cx, s.clone(), (0, 0), (None, false), |r| {
                 s.state.lock().patient.extend(r.cloned());
                 Err(PENDING)

@@ -123,6 +123,9 @@ static void without_waiting(void) {
   S l, c, s; U32 yes = 1; IN4 a = server(&l, 0); char b[4]; TV now = {0, 0}, second = {1, 0};
   SET r = {1, {l}};
   IS(ioctlsocket(l, 0x8004667E, &yes), 0);
+  // No change of the addresses: now, and for who asks to be told later.
+  U32 n; OV o = {0}; o.event = CreateEventW(0, 1, 0, 0);
+  FAILS(WSAIoctl(l, 0x28000017, 0, 0, 0, 0, &n, 0, 0), 10035); FAILS(WSAIoctl(l, 0x28000017, 0, 0, 0, 0, &n, &o, 0), 997);
   FAILS(accept(l, 0, 0), 10035); IS(select(0, &r, 0, 0, &now), 0); IS(r.count, 0);
   c = tcp(); IS(ioctlsocket(c, 0x8004667E, &yes), 0); FAILS(connect(c, &a, sizeof a), 10035);
   SET w = {1, {c}}; IS(select(0, 0, &w, 0, &second), 1);
