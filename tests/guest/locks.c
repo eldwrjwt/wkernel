@@ -21,6 +21,12 @@ API H GetStdHandle(U32);
 API int WriteFile(H, const void *, U32, U32 *, void *);
 API int ReadFile(H, void *, U32, U32 *, O *);
 API void ExitProcess(U32);
+API const W *GetCommandLineW(void);
+API int SetHandleInformation(H, U32, U32);
+API int GetExitCodeProcess(H, U32 *);
+typedef struct { U32 size; U64 a[3]; U32 b[8]; U64 c[5]; } START;
+typedef struct { H process, thread; U32 pid, tid; } MADE;
+API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, START *, MADE *);
 
 static int bad;
 static void text(const char *s) { U32 n = 0, w; while (s[n]) n++; WriteFile(GetStdHandle(-11), s, n, &w, 0); }
@@ -45,8 +51,27 @@ static int get(H h, U32 at, U32 n) { O o = part(at, 0); char b[32]; return ReadF
 static int put(H h, U32 at, U32 n) { O o = part(at, 0); static char b[32]; return WriteFile(h, b, n, &n, &o); }
 static U32 waits(void *h) { lock(h, ALONE, 0, 10); return 7; }
 
+// A process with the handle of another is not the owner of that one's locks, and ends with its own.
+static void heir(H a) {
+  IS(get(a, 40, 1), 0); IS(GetLastError(), 33); IS(put(a, 40, 1), 0); IS(unlock(a, 40, 10), 0); IS(GetLastError(), 158);
+  IS(lock(a, AT_ONCE, 40, 1), 0); IS(lock(a, AT_ONCE | ALONE, 50, 10), 1); IS(put(a, 50, 1), 1);
+  ExitProcess(bad);
+}
+static void inherited(H a) {
+  static W line[] = L"C:\\locks.exe 0000"; START s = {sizeof s}; MADE m; U32 c = 1;
+  for (U32 i = 0, v = (U32)(U64)a; i < 4; i++, v >>= 4) line[16 - i] = L"0123456789abcdef"[v & 15];
+  IS(SetHandleInformation(a, 1, 1), 1); IS(lock(a, AT_ONCE | ALONE, 40, 10), 1);
+  IS(CreateProcessW(0, line, 0, 0, 1, 0, 0, 0, &s, &m), 1); IS(WaitForSingleObject(m.process, 10000), 0);
+  IS(GetExitCodeProcess(m.process, &c), 1); IS(c, 0); CloseHandle(m.process); CloseHandle(m.thread);
+  IS(lock(a, AT_ONCE | ALONE, 50, 10), 1); IS(unlock(a, 50, 10), 1); IS(unlock(a, 40, 10), 1);
+}
+
 void start(void) {
-  U32 n;
+  U32 n; const W *l = GetCommandLineW(); U64 v = 0;
+  while (*l && *l != ' ') l++;
+  while (*l == ' ') l++;
+  for (; *l; l++) v = v << 4 | (*l <= '9' ? *l - '0' : *l - 'a' + 10);
+  if (v) heir((H)v);
   // What the first allows and what it does itself both count.
   H a = file(READ | WRITE, 0, 0), b; IS(a != NONE, 1);
   IS(file(READ, 7, 0) == NONE, 1); IS(GetLastError(), 32);
@@ -68,6 +93,7 @@ void start(void) {
   IS(get(a, 0, 32), 1); IS(put(a, 8, 8), 1); IS(get(c, 20, 4), 1); IS(put(c, 20, 1), 0); IS(put(a, 23, 1), 0); IS(GetLastError(), 33);
   IS(unlock(a, 8, 8), 1); IS(unlock(a, 20, 4), 1); IS(get(c, 0, 32), 1); IS(put(c, 0, 32), 1); CloseHandle(c);
   IS(lock(a, AT_ONCE, 0, 10), 1);
+  inherited(a);
   // One that waits gets it from the other handle.
   H e = CreateEventW(0, 1, 0, 0); O o = part(0, e);
   IS(LockFileEx(b, ALONE, 0, 10, 0, &o), 0); IS(GetLastError(), 997); IS(WaitForSingleObject(e, 50), 258);

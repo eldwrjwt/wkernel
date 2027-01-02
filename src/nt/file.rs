@@ -522,7 +522,7 @@ fn unlocked(f: &File, key: u64, start: u64, len: u64, write: bool) -> Result<()>
     }
     let key = if key == 0 { 0 } else { unsafe { vm::read(key) } };
     let m = stat(f)?;
-    let l = ByteLock::new(f as *const File as usize, key, start, len, write);
+    let l = ByteLock::new(owner(f), key, start, len, write);
     let map = locks.map.lock();
     if map.get(&(m.dev(), m.ino())).is_some_and(|all| all.hinders(&l)) { Err(FILE_LOCK_CONFLICT) } else { Ok(()) }
 }
@@ -624,16 +624,22 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
     Ok((SUCCESS, n as u64))
 }
 
+/// Whose a byte-range lock is: a file object and a process, as others may have inherited the handle.
+type Owner = (usize, u32);
+fn owner(f: &File) -> Owner {
+    (f as *const File as usize, crate::kernel::me().pid)
+}
+
 #[derive(Clone, Copy)]
 struct ByteLock {
-    owner: usize,
+    owner: Owner,
     key: u32,
     start: u64,
     end: u64,
     exclusive: bool,
 }
 impl ByteLock {
-    fn new(owner: usize, key: u32, start: u64, len: u64, exclusive: bool) -> ByteLock {
+    fn new(owner: Owner, key: u32, start: u64, len: u64, exclusive: bool) -> ByteLock {
         ByteLock { owner, key, start, end: start.saturating_add(len), exclusive }
     }
 }
@@ -708,7 +714,7 @@ impl FileLocks {
     }
 
     /// Returns the calls that have their lock because of this, to be given to `finish`.
-    fn unlock(&self, file: Key, owner: usize, key: u32, start: u64, len: u64) -> Result<Vec<Arc<Request>>> {
+    fn unlock(&self, file: Key, owner: Owner, key: u32, start: u64, len: u64) -> Result<Vec<Arc<Request>>> {
         if len == 0 {
             return Ok(vec![]);
         }
@@ -726,8 +732,9 @@ impl FileLocks {
         Ok(done)
     }
 
-    /// Takes all locks from a file object whose last handle is gone, and ends its waiting calls.
-    fn unlock_all(&self, owner: usize) -> Vec<Arc<Request>> {
+    /// Takes the locks from a file object without handles, or those of one process without, and ends
+    /// the calls that wait for one.
+    fn unlock_all(&self, file: usize, pid: Option<u32>) -> Vec<Arc<Request>> {
         let mut done = vec![];
         if self.files.load(Acquire) == 0 {
             return done;
@@ -735,9 +742,10 @@ impl FileLocks {
         let mut map = self.map.lock();
         map.retain(|_, all| {
             let before = all.held.len() + all.waiting.len();
-            all.held.retain(|l| l.owner != owner);
+            let other = |l: &ByteLock| l.owner.0 != file || pid.is_some_and(|p| p != l.owner.1);
+            all.held.retain(other);
             all.waiting.retain(|(r, l)| {
-                let other = l.owner != owner;
+                let other = other(l);
                 if !other {
                     r.settle(RANGE_NOT_LOCKED, 0, &[]);
                     done.push(r.clone());
@@ -779,7 +787,7 @@ fn lock_file(cx: &mut Cx) -> Result<Status> {
     let c = io::begin(cx)?;
     let Object::File(f) = c.object.clone() else { return Err(INVALID_DEVICE_REQUEST) };
     let m = stat(&f)?;
-    let l = ByteLock::new(Arc::as_ptr(&f) as usize, key, start, len, exclusive);
+    let l = ByteLock::new(owner(&f), key, start, len, exclusive);
     let locks = &kernel().file_locks;
     c.run(cx, locks.clone(), (0, 0), (None, false), |r| {
         locks.lock((m.dev(), m.ino()), l, at_once, r).map(|()| (SUCCESS, 0))
@@ -792,13 +800,23 @@ fn unlock_file(cx: &mut Cx) -> Result<Status> {
     let len: u64 = cx.at(3)?;
     let key = cx.d(4);
     let m = stat(&f)?;
-    io::finish(kernel().file_locks.unlock((m.dev(), m.ino()), Arc::as_ptr(&f) as usize, key, start, len)?);
+    io::finish(kernel().file_locks.unlock((m.dev(), m.ino()), owner(&f), key, start, len)?);
     done(cx.a(1), 0)
+}
+
+/// Called with the last handle that a process has, if others have some.
+pub fn left(t: &mut ob::Tables, f: &File, pid: u32) {
+    let done = kernel().file_locks.unlock_all(f as *const File as usize, Some(pid));
+    done.iter().for_each(|r| io::finish_in(t, r));
+}
+/// Whether there are any byte-range locks.
+pub fn has_locks() -> bool {
+    kernel().file_locks.files.load(Acquire) != 0
 }
 
 /// Called with the last handle.
 pub fn closed(t: &mut ob::Tables, f: &File) {
-    let done = kernel().file_locks.unlock_all(f as *const File as usize);
+    let done = kernel().file_locks.unlock_all(f as *const File as usize, None);
     done.iter().for_each(|r| io::finish_in(t, r));
     f.share.lock().take();
     watch::closed(t, f);
@@ -1466,7 +1484,7 @@ mod tests {
         let locks = FileLocks::default();
         let fk = (1u64, 42u64);
         let lock = |owner, key, start, len, at_once, exclusive| {
-            locks.lock(fk, ByteLock::new(owner, key, start, len, exclusive), at_once, None)
+            locks.lock(fk, ByteLock::new((owner, 4), key, start, len, exclusive), at_once, None)
         };
 
         // Overlapping shared locks succeed across distinct handles.
@@ -1480,30 +1498,36 @@ mod tests {
         lock(2, 0, 129, 1, true, true).unwrap();
 
         // Unlocking non-existent lock returns RANGE_NOT_LOCKED.
-        assert_eq!(locks.unlock(fk, 1, 0, 200, 1).err(), Some(RANGE_NOT_LOCKED));
+        assert_eq!(locks.unlock(fk, (1, 4), 0, 200, 1).err(), Some(RANGE_NOT_LOCKED));
 
         // Unlocking owner 1's shared lock and owner 2's shared lock allows owner 2 to acquire exclusive.
-        locks.unlock(fk, 1, 0, 128, 1).unwrap();
+        locks.unlock(fk, (1, 4), 0, 128, 1).unwrap();
         assert_eq!(lock(2, 0, 128, 1, true, true).err(), Some(LOCK_NOT_GRANTED));
-        locks.unlock(fk, 2, 0, 128, 1).unwrap();
+        locks.unlock(fk, (2, 4), 0, 128, 1).unwrap();
         lock(2, 0, 128, 1, true, true).unwrap();
 
         // Who does not want an answer at once waits.
         assert_eq!(lock(1, 0, 128, 1, false, false).err(), Some(PENDING));
 
+        // A process with the same file object is another owner, and leaves the locks of this one.
+        assert_eq!(locks.unlock(fk, (2, 8), 0, 128, 1).err(), Some(RANGE_NOT_LOCKED));
+        locks.unlock_all(2, Some(8));
+        assert_eq!(locks.map.lock()[&fk].held.len(), 2);
+
         // unlock_all releases all locks held by that owner.
-        locks.unlock_all(2);
+        locks.unlock_all(2, None);
         lock(1, 0, 128, 2, true, true).unwrap();
-        locks.unlock_all(1);
+        locks.unlock_all(1, Some(4));
         assert!(locks.map.lock().is_empty());
     }
     #[test]
     fn transfers_keep_out_of_locked_ranges() {
-        let all = Locked { held: vec![ByteLock::new(1, 0, 10, 10, true), ByteLock::new(1, 0, 30, 10, false)], waiting: vec![] };
-        let fails = |owner, key, start, len, write| all.hinders(&ByteLock::new(owner, key, start, len, write));
+        let all = Locked { held: vec![ByteLock::new((1, 4), 0, 10, 10, true), ByteLock::new((1, 4), 0, 30, 10, false)], waiting: vec![] };
+        let fails = |owner, key, start, len, write| all.hinders(&ByteLock::new((owner, 4), key, start, len, write));
         // Held by one alone.
         assert!(fails(2, 0, 19, 5, false) && fails(2, 0, 5, 6, true) && fails(1, 7, 12, 1, false));
         assert!(!fails(1, 0, 0, 25, true) && !fails(2, 0, 20, 10, true) && !fails(2, 0, 0, 10, false));
+        assert!(all.hinders(&ByteLock::new((1, 8), 0, 12, 1, false)));
         // Shared: everybody reads and nobody writes.
         assert!(fails(1, 0, 35, 1, true) && fails(2, 0, 35, 1, true) && !fails(2, 0, 35, 1, false));
     }

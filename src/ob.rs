@@ -503,6 +503,17 @@ impl Tables {
         self.hold(process);
         self.announce(News::Closed(id, process, [own, all]));
     }
+    /// Takes the locks that a process has through a file object with its last handle to that.
+    fn leaves(&mut self, pid: u32, id: ObjId) {
+        if let Object::File(f) = &self.slot(id).object
+            && crate::nt::file::has_locks()
+        {
+            let f = f.clone();
+            if self.handles_to(pid, id) == 0 {
+                crate::nt::file::left(self, &f, pid);
+            }
+        }
+    }
     fn handles_to(&mut self, pid: u32, id: ObjId) -> u32 {
         self.table(pid).iter().flatten().filter(|h| h.id == id).count() as u32
     }
@@ -587,6 +598,7 @@ impl Tables {
         let old = self.handle(pid, h)?;
         self.loses(pid, old.id);
         self.table(pid)[(h / 4) as usize - 1] = None;
+        self.leaves(pid, old.id);
         self.drop_handle(old.id);
         Ok(())
     }
@@ -608,6 +620,7 @@ impl Tables {
             if let Some(h) = self.table(pid)[i] {
                 self.loses(pid, h.id);
                 self.table(pid)[i] = None;
+                self.leaves(pid, h.id);
                 self.drop_handle(h.id);
             }
         }
