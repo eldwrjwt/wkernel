@@ -27,6 +27,9 @@ before it ends. Without names all are run. The machine's console is in `OUT/mach
 More in the environment: `OPTS` for options of wkernel such as `--slow`, `SECONDS_MAX` for all tests
 together, and `QEMU`, `CPU`, `SMP`, `MEM` and `APPEND` (for the kernel's command line), see `vm.sh`.
 
+On an ARM64 host the same command runs the tests without a machine, in a root directory of its own, and
+needs neither `KERNEL` nor `LINUX`, but user namespaces.
+
 ## A machine with disks
 
 Windows 11 does not fit into memory. For it there is a machine that keeps its files on disks:

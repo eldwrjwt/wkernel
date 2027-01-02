@@ -3,10 +3,10 @@
 # link against.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); out=$1; arch=$2; ntdll=$3
-case $arch in x64) t=x86_64 m=x64;; arm64) t=aarch64 m=arm64;; esac
+case $arch in x64) t=x86_64 m=i386:x86-64;; arm64) t=aarch64 m=arm64;; esac
 mkdir -p "$out"
 { echo "LIBRARY ntdll.dll"; echo EXPORTS; llvm-readobj --coff-exports "$ntdll" | sed -n 's/^ *Name: \([A-Za-z_].*\)/\1/p'; } > "$out/ntdll.def"
-llvm-lib /def:"$out/ntdll.def" /machine:$m /out:"$out/ntdll.lib" >/dev/null
+llvm-dlltool -m $m -d "$out/ntdll.def" -l "$out/ntdll.lib"
 cflags="--target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -fasynchronous-unwind-tables -mno-stack-arg-probe"
 clang $cflags -c "$here/tests/guest/bare.S" -o "$out/bare.obj"
 lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:"$out/bare.exe" "$out/bare.obj"
@@ -19,7 +19,7 @@ done
 # A driver, and the kernel's exports it is linked against.
 kernel=$(dirname "$ntdll")/ntoskrnl.exe
 { echo "LIBRARY ntoskrnl.exe"; echo EXPORTS; llvm-readobj --coff-exports "$kernel" | sed -n 's/^ *Name: \([A-Za-z_].*\)/\1/p'; } > "$out/ntoskrnl.def"
-llvm-lib /def:"$out/ntoskrnl.def" /machine:$m /out:"$out/ntoskrnl.lib" >/dev/null
+llvm-dlltool -m $m -d "$out/ntoskrnl.def" -l "$out/ntoskrnl.lib"
 clang --target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -mno-stack-arg-probe -c "$here/tests/guest/driver.c" -o "$out/driver.obj"
 lld-link /nologo /nodefaultlib /driver /entry:entry /subsystem:native /out:"$out/driver.sys" "$out/driver.obj" "$out/ntoskrnl.lib"
 # A program for the 32-bit ntdll, if there is one. Names of functions have the size of the arguments.

@@ -81,235 +81,235 @@ static void check(int ok, const char *what) {
 // calls f(a, b), and returns 0 if they all came back.
 int call_checked(void *f, void *a, void *b, long *status);
 #ifdef __aarch64__
-__asm__(R"(
-        .globl call_checked
-call_checked:
-        sub  sp, sp, #192
-        stp  x19, x20, [sp]
-        stp  x21, x22, [sp, #16]
-        stp  x23, x24, [sp, #32]
-        stp  x25, x26, [sp, #48]
-        stp  x27, x28, [sp, #64]
-        stp  x29, x30, [sp, #80]
-        stp  d8, d9, [sp, #96]
-        stp  d10, d11, [sp, #112]
-        stp  d12, d13, [sp, #128]
-        stp  d14, d15, [sp, #144]
-        mrs  x9, fpcr
-        stp  x3, x9, [sp, #160]
-        str  x18, [sp, #176]
-        mov  x29, sp
-        mov  w9, #0x1C00000                     // flush to zero, round to zero
-        msr  fpcr, x9
-        mov  x9, #0x1111111111111111
-        mov  x10, #0x0101010101010101
-        .irp r, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
-        add  x9, x9, x10
-        mov  x\r, x9
-        .endr
-        .irp r, 8, 9, 10, 11, 12, 13, 14, 15
-        add  x9, x9, x10
-        fmov d\r, x9
-        .endr
-        mov  x9, x0
-        mov  x0, x1
-        mov  x1, x2
-        blr  x9
-        mov  x11, sp
-        eor  x11, x11, x29                      // what differs
-        mov  sp, x29
-        ldp  x3, x12, [sp, #160]
-        str  w0, [x3]
-        ldr  x9, [sp, #176]
-        eor  x9, x9, x18
-        orr  x11, x11, x9
-        mrs  x9, fpcr
-        mov  w10, #0x1C00000
-        eor  x9, x9, x10
-        orr  x11, x11, x9
-        msr  fpcr, x12
-        mov  x9, #0x1111111111111111
-        mov  x10, #0x0101010101010101
-        .irp r, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
-        add  x9, x9, x10
-        eor  x12, x\r, x9
-        orr  x11, x11, x12
-        .endr
-        .irp r, 8, 9, 10, 11, 12, 13, 14, 15
-        add  x9, x9, x10
-        fmov x12, d\r
-        eor  x12, x12, x9
-        orr  x11, x11, x12
-        .endr
-        cmp  x11, #0
-        cset w0, ne
-        ldp  x19, x20, [sp]
-        ldp  x21, x22, [sp, #16]
-        ldp  x23, x24, [sp, #32]
-        ldp  x25, x26, [sp, #48]
-        ldp  x27, x28, [sp, #64]
-        ldp  x29, x30, [sp, #80]
-        ldp  d8, d9, [sp, #96]
-        ldp  d10, d11, [sp, #112]
-        ldp  d12, d13, [sp, #128]
-        ldp  d14, d15, [sp, #144]
-        add  sp, sp, #192
-        ret
+__asm__(
+  "        .globl call_checked\n"
+  "call_checked:\n"
+  "        sub  sp, sp, #192\n"
+  "        stp  x19, x20, [sp]\n"
+  "        stp  x21, x22, [sp, #16]\n"
+  "        stp  x23, x24, [sp, #32]\n"
+  "        stp  x25, x26, [sp, #48]\n"
+  "        stp  x27, x28, [sp, #64]\n"
+  "        stp  x29, x30, [sp, #80]\n"
+  "        stp  d8, d9, [sp, #96]\n"
+  "        stp  d10, d11, [sp, #112]\n"
+  "        stp  d12, d13, [sp, #128]\n"
+  "        stp  d14, d15, [sp, #144]\n"
+  "        mrs  x9, fpcr\n"
+  "        stp  x3, x9, [sp, #160]\n"
+  "        str  x18, [sp, #176]\n"
+  "        mov  x29, sp\n"
+  "        mov  w9, #0x1C00000                     // flush to zero, round to zero\n"
+  "        msr  fpcr, x9\n"
+  "        mov  x9, #0x1111111111111111\n"
+  "        mov  x10, #0x0101010101010101\n"
+  "        .irp r, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28\n"
+  "        add  x9, x9, x10\n"
+  "        mov  x\\r, x9\n"
+  "        .endr\n"
+  "        .irp r, 8, 9, 10, 11, 12, 13, 14, 15\n"
+  "        add  x9, x9, x10\n"
+  "        fmov d\\r, x9\n"
+  "        .endr\n"
+  "        mov  x9, x0\n"
+  "        mov  x0, x1\n"
+  "        mov  x1, x2\n"
+  "        blr  x9\n"
+  "        mov  x11, sp\n"
+  "        eor  x11, x11, x29                      // what differs\n"
+  "        mov  sp, x29\n"
+  "        ldp  x3, x12, [sp, #160]\n"
+  "        str  w0, [x3]\n"
+  "        ldr  x9, [sp, #176]\n"
+  "        eor  x9, x9, x18\n"
+  "        orr  x11, x11, x9\n"
+  "        mrs  x9, fpcr\n"
+  "        mov  w10, #0x1C00000\n"
+  "        eor  x9, x9, x10\n"
+  "        orr  x11, x11, x9\n"
+  "        msr  fpcr, x12\n"
+  "        mov  x9, #0x1111111111111111\n"
+  "        mov  x10, #0x0101010101010101\n"
+  "        .irp r, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28\n"
+  "        add  x9, x9, x10\n"
+  "        eor  x12, x\\r, x9\n"
+  "        orr  x11, x11, x12\n"
+  "        .endr\n"
+  "        .irp r, 8, 9, 10, 11, 12, 13, 14, 15\n"
+  "        add  x9, x9, x10\n"
+  "        fmov x12, d\\r\n"
+  "        eor  x12, x12, x9\n"
+  "        orr  x11, x11, x12\n"
+  "        .endr\n"
+  "        cmp  x11, #0\n"
+  "        cset w0, ne\n"
+  "        ldp  x19, x20, [sp]\n"
+  "        ldp  x21, x22, [sp, #16]\n"
+  "        ldp  x23, x24, [sp, #32]\n"
+  "        ldp  x25, x26, [sp, #48]\n"
+  "        ldp  x27, x28, [sp, #64]\n"
+  "        ldp  x29, x30, [sp, #80]\n"
+  "        ldp  d8, d9, [sp, #96]\n"
+  "        ldp  d10, d11, [sp, #112]\n"
+  "        ldp  d12, d13, [sp, #128]\n"
+  "        ldp  d14, d15, [sp, #144]\n"
+  "        add  sp, sp, #192\n"
+  "        ret\n"
 
         // The same calls without the stub: jump to its svc instruction, which is the first or,
         // after a jump to the kernel, the third.
-        .globl past_stub
-past_stub:
-        ldr  w9, [x1]
-        lsr  w9, w9, #21
-        cmp  w9, #0x6A0
-        add  x10, x1, #8
-        csel x9, x1, x10, eq
-        br   x9
+  "        .globl past_stub\n"
+  "past_stub:\n"
+  "        ldr  w9, [x1]\n"
+  "        lsr  w9, w9, #21\n"
+  "        cmp  w9, #0x6A0\n"
+  "        add  x10, x1, #8\n"
+  "        csel x9, x1, x10, eq\n"
+  "        br   x9\n"
 
         // Faults with every register that matters in use; the handler skips an instruction.
-        .globl fault
-fault:
-        mov  x0, xzr
-        str  w0, [x0]
-        ret
-)");
+  "        .globl fault\n"
+  "fault:\n"
+  "        mov  x0, xzr\n"
+  "        str  w0, [x0]\n"
+  "        ret\n"
+);
 #else
-__asm__(R"(
-        .intel_syntax noprefix
-        .globl call_checked
-call_checked:
-        push rbx
-        push rbp
-        push rsi
-        push rdi
-        push r12
-        push r13
-        push r14
-        push r15
-        sub  rsp, 0xE8
-        movaps [rsp + 0x40], xmm6
-        movaps [rsp + 0x50], xmm7
-        movaps [rsp + 0x60], xmm8
-        movaps [rsp + 0x70], xmm9
-        movaps [rsp + 0x80], xmm10
-        movaps [rsp + 0x90], xmm11
-        movaps [rsp + 0xA0], xmm12
-        movaps [rsp + 0xB0], xmm13
-        movaps [rsp + 0xC0], xmm14
-        movaps [rsp + 0xD0], xmm15
-        mov  [rsp + 0x20], r9
-        stmxcsr [rsp + 0x28]
-        fnstcw  [rsp + 0x2C]
-        mov  dword ptr [rsp + 0x30], 0xFF80     // flush to zero, round to zero
-        mov  dword ptr [rsp + 0x34], 0x0F7F
-        ldmxcsr [rsp + 0x30]
-        fldcw   [rsp + 0x34]
-        mov  rax, 0x1111111111111111
-        mov  r10, 0x0101010101010101
-        .irp r, rbx, rbp, rsi, rdi, r12, r13, r14, r15
-        add  rax, r10
-        mov  \r, rax
-        .endr
-        .irp x, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-        add  rax, r10
-        movq xmm\x, rax
-        punpcklqdq xmm\x, xmm\x
-        .endr
-        mov  rax, rcx
-        mov  rcx, rdx
-        mov  rdx, r8
-        call rax
-        mov  r9, [rsp + 0x20]
-        mov  [r9], eax
-        xor  ecx, ecx
-        pushfq
-        pop  rdx
-        and  edx, 0x400                         // direction
-        or   ecx, edx
-        mov  rax, 0x1111111111111111
-        mov  r10, 0x0101010101010101
-        .irp r, rbx, rbp, rsi, rdi, r12, r13, r14, r15
-        add  rax, r10
-        xor  \r, rax
-        or   rcx, \r
-        .endr
-        .irp x, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-        add  rax, r10
-        movq rdx, xmm\x
-        xor  rdx, rax
-        or   rcx, rdx
-        movhlps xmm0, xmm\x
-        movq rdx, xmm0
-        xor  rdx, rax
-        or   rcx, rdx
-        .endr
-        stmxcsr [rsp + 0x38]
-        mov  edx, [rsp + 0x38]
-        and  edx, 0xFFC0
-        xor  edx, 0xFF80
-        or   rcx, rdx
-        fnstcw [rsp + 0x38]
-        movzx edx, word ptr [rsp + 0x38]
-        xor  edx, 0x0F7F
-        or   rcx, rdx
-        ldmxcsr [rsp + 0x28]
-        fldcw   [rsp + 0x2C]
-        xor  eax, eax
-        test rcx, rcx
-        setne al
-        movaps xmm6, [rsp + 0x40]
-        movaps xmm7, [rsp + 0x50]
-        movaps xmm8, [rsp + 0x60]
-        movaps xmm9, [rsp + 0x70]
-        movaps xmm10, [rsp + 0x80]
-        movaps xmm11, [rsp + 0x90]
-        movaps xmm12, [rsp + 0xA0]
-        movaps xmm13, [rsp + 0xB0]
-        movaps xmm14, [rsp + 0xC0]
-        movaps xmm15, [rsp + 0xD0]
-        add  rsp, 0xE8
-        pop  r15
-        pop  r14
-        pop  r13
-        pop  r12
-        pop  rdi
-        pop  rsi
-        pop  rbp
-        pop  rbx
-        ret
+__asm__(
+  "        .intel_syntax noprefix\n"
+  "        .globl call_checked\n"
+  "call_checked:\n"
+  "        push rbx\n"
+  "        push rbp\n"
+  "        push rsi\n"
+  "        push rdi\n"
+  "        push r12\n"
+  "        push r13\n"
+  "        push r14\n"
+  "        push r15\n"
+  "        sub  rsp, 0xE8\n"
+  "        movaps [rsp + 0x40], xmm6\n"
+  "        movaps [rsp + 0x50], xmm7\n"
+  "        movaps [rsp + 0x60], xmm8\n"
+  "        movaps [rsp + 0x70], xmm9\n"
+  "        movaps [rsp + 0x80], xmm10\n"
+  "        movaps [rsp + 0x90], xmm11\n"
+  "        movaps [rsp + 0xA0], xmm12\n"
+  "        movaps [rsp + 0xB0], xmm13\n"
+  "        movaps [rsp + 0xC0], xmm14\n"
+  "        movaps [rsp + 0xD0], xmm15\n"
+  "        mov  [rsp + 0x20], r9\n"
+  "        stmxcsr [rsp + 0x28]\n"
+  "        fnstcw  [rsp + 0x2C]\n"
+  "        mov  dword ptr [rsp + 0x30], 0xFF80     // flush to zero, round to zero\n"
+  "        mov  dword ptr [rsp + 0x34], 0x0F7F\n"
+  "        ldmxcsr [rsp + 0x30]\n"
+  "        fldcw   [rsp + 0x34]\n"
+  "        mov  rax, 0x1111111111111111\n"
+  "        mov  r10, 0x0101010101010101\n"
+  "        .irp r, rbx, rbp, rsi, rdi, r12, r13, r14, r15\n"
+  "        add  rax, r10\n"
+  "        mov  \\r, rax\n"
+  "        .endr\n"
+  "        .irp x, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+  "        add  rax, r10\n"
+  "        movq xmm\\x, rax\n"
+  "        punpcklqdq xmm\\x, xmm\\x\n"
+  "        .endr\n"
+  "        mov  rax, rcx\n"
+  "        mov  rcx, rdx\n"
+  "        mov  rdx, r8\n"
+  "        call rax\n"
+  "        mov  r9, [rsp + 0x20]\n"
+  "        mov  [r9], eax\n"
+  "        xor  ecx, ecx\n"
+  "        pushfq\n"
+  "        pop  rdx\n"
+  "        and  edx, 0x400                         // direction\n"
+  "        or   ecx, edx\n"
+  "        mov  rax, 0x1111111111111111\n"
+  "        mov  r10, 0x0101010101010101\n"
+  "        .irp r, rbx, rbp, rsi, rdi, r12, r13, r14, r15\n"
+  "        add  rax, r10\n"
+  "        xor  \\r, rax\n"
+  "        or   rcx, \\r\n"
+  "        .endr\n"
+  "        .irp x, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+  "        add  rax, r10\n"
+  "        movq rdx, xmm\\x\n"
+  "        xor  rdx, rax\n"
+  "        or   rcx, rdx\n"
+  "        movhlps xmm0, xmm\\x\n"
+  "        movq rdx, xmm0\n"
+  "        xor  rdx, rax\n"
+  "        or   rcx, rdx\n"
+  "        .endr\n"
+  "        stmxcsr [rsp + 0x38]\n"
+  "        mov  edx, [rsp + 0x38]\n"
+  "        and  edx, 0xFFC0\n"
+  "        xor  edx, 0xFF80\n"
+  "        or   rcx, rdx\n"
+  "        fnstcw [rsp + 0x38]\n"
+  "        movzx edx, word ptr [rsp + 0x38]\n"
+  "        xor  edx, 0x0F7F\n"
+  "        or   rcx, rdx\n"
+  "        ldmxcsr [rsp + 0x28]\n"
+  "        fldcw   [rsp + 0x2C]\n"
+  "        xor  eax, eax\n"
+  "        test rcx, rcx\n"
+  "        setne al\n"
+  "        movaps xmm6, [rsp + 0x40]\n"
+  "        movaps xmm7, [rsp + 0x50]\n"
+  "        movaps xmm8, [rsp + 0x60]\n"
+  "        movaps xmm9, [rsp + 0x70]\n"
+  "        movaps xmm10, [rsp + 0x80]\n"
+  "        movaps xmm11, [rsp + 0x90]\n"
+  "        movaps xmm12, [rsp + 0xA0]\n"
+  "        movaps xmm13, [rsp + 0xB0]\n"
+  "        movaps xmm14, [rsp + 0xC0]\n"
+  "        movaps xmm15, [rsp + 0xD0]\n"
+  "        add  rsp, 0xE8\n"
+  "        pop  r15\n"
+  "        pop  r14\n"
+  "        pop  r13\n"
+  "        pop  r12\n"
+  "        pop  rdi\n"
+  "        pop  rsi\n"
+  "        pop  rbp\n"
+  "        pop  rbx\n"
+  "        ret\n"
 
         // The same calls without the stub: jump to its syscall instruction.
-        .globl past_stub
-past_stub:
-        mov  r10, rcx
-        mov  eax, [rdx + 4]
-        add  rdx, 18
-        jmp  rdx
+  "        .globl past_stub\n"
+  "past_stub:\n"
+  "        mov  r10, rcx\n"
+  "        mov  eax, [rdx + 4]\n"
+  "        add  rdx, 18\n"
+  "        jmp  rdx\n"
 
         // Calls rcx() while single-stepping.
-        .globl stepped
-stepped:
-        sub  rsp, 0x28
-        pushfq
-        or   dword ptr [rsp], 0x100
-        popfq
-        call rcx
-        nop
-        pushfq
-        and  dword ptr [rsp], 0xFFFFFEFF
-        popfq
-        add  rsp, 0x28
-        ret
+  "        .globl stepped\n"
+  "stepped:\n"
+  "        sub  rsp, 0x28\n"
+  "        pushfq\n"
+  "        or   dword ptr [rsp], 0x100\n"
+  "        popfq\n"
+  "        call rcx\n"
+  "        nop\n"
+  "        pushfq\n"
+  "        and  dword ptr [rsp], 0xFFFFFEFF\n"
+  "        popfq\n"
+  "        add  rsp, 0x28\n"
+  "        ret\n"
 
         // Faults with every register that matters in use; the handler skips 2 bytes.
-        .globl fault
-fault:
-        xor  eax, eax
-        mov  [rax], eax
-        ret
-        .att_syntax
-)");
+  "        .globl fault\n"
+  "fault:\n"
+  "        xor  eax, eax\n"
+  "        mov  [rax], eax\n"
+  "        ret\n"
+  "        .att_syntax\n"
+);
 #endif
 long past_stub(void *arg, void *stub);
 long stepped(void *f);
