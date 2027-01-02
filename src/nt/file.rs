@@ -615,7 +615,7 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
     if n == 0 && len != 0 && !write {
         let file = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } >= 0;
         let s = if file { END_OF_FILE } else { PIPE_BROKEN };
-        put(iosb, [u64::from(s), 0]);
+        put_status(iosb, s, 0);
         return Err(s);
     }
     if !write {
@@ -1022,7 +1022,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
             return Err(INFO_LENGTH_MISMATCH);
         }
         unsafe { vm::store(buf, &b.0[..len as usize]) };
-        put(iosb, [u64::from(BUFFER_OVERFLOW), len.into()]);
+        put_status(iosb, BUFFER_OVERFLOW, len.into());
         return Ok(BUFFER_OVERFLOW);
     }
     reply(buf, len, 0, &b.0)?;
@@ -1207,7 +1207,7 @@ fn volume(cx: &mut Cx) -> Result<Status> {
     };
     if class == 5 && len >= 12 && (len as usize) < b.0.len() {
         unsafe { vm::store(buf, &b.0[..len as usize]) };
-        put(iosb, [u64::from(BUFFER_OVERFLOW), len.into()]);
+        put_status(iosb, BUFFER_OVERFLOW, len.into());
         return Ok(BUFFER_OVERFLOW);
     }
     reply(buf, len, 0, &b.0)?;

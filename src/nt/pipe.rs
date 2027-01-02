@@ -6,7 +6,7 @@
 use super::{
     Attributes, Blob, Cx, Handler,
     io::{self, Call, Device, Io, Request},
-    put,
+    put, put_status,
     registry::registry,
     reply,
     sync::deadline,
@@ -1018,11 +1018,11 @@ pub fn query(cx: &mut Cx, e: &End) -> Result<Status> {
     let n = b.0.len();
     if class == 9 && (8..n).contains(&(len as usize)) {
         unsafe { vm::store(buf, &b.0[..len as usize]) };
-        put(iosb, [u64::from(BUFFER_OVERFLOW), len.into()]);
+        put_status(iosb, BUFFER_OVERFLOW, len.into());
         return Ok(BUFFER_OVERFLOW);
     }
     reply(buf, len, 0, &b.0)?;
-    put(iosb, [0, n as u64]);
+    put_status(iosb, SUCCESS, n as u64);
     Ok(SUCCESS)
 }
 
