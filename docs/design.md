@@ -44,8 +44,8 @@ the right for it takes a privilege that sandboxes give up, and making something 
 Registry keys have the descriptors of their hives, and new ones inherit in the same way.
 What a driver opens by name for a program, as win32k does with window stations and desktops, is not looked at yet.
 
-What may be refused is switched on by kind while it is young (`--refuse`). For processes, threads, tokens
-and handles that is so by default; for named objects and registry keys what would be refused is only logged.
+What may be refused is switched on by kind while it is young (`--refuse`). By default that is so for
+processes, threads, tokens, named objects and handles; for registry keys what would be refused is only logged.
 Files are still opened for everybody, so the sandbox of a browser runs, but does not protect yet.
 
 Our kernel lives in the address space of each guest process. A sandboxed process that runs its own

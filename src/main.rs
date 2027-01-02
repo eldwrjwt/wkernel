@@ -41,7 +41,7 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               events, sections and ports, and what is made in a directory), keys (of the
               registry), or none of it. With told, what is refused is logged too, once by each
               process.
-              The first three, if the option is not given
+              All but keys, if the option is not given
   --trace     log every system call
   --trace-from SECONDS
               as --trace, but only from so long after the start
