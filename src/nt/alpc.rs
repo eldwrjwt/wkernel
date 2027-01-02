@@ -191,6 +191,8 @@ fn acting(token: &Arc<Token>, level: u32) -> Arc<Token> {
 
 #[derive(Clone)]
 struct View {
+    /// The port that it was made for, whose end is the end of this note at the other side.
+    of: Weak<Port>,
     section: Arc<Section>,
     offset: u64,
     size: u64,
@@ -531,6 +533,13 @@ fn disconnect(p: &Arc<Port>) {
     }
 }
 
+/// The views that `peer` got through `p` are its own affair from now on: a server may have unmapped
+/// them without a word to ALPC, as csrss does, and the port it listens on would keep their memory.
+fn forget_views(p: &Arc<Port>, peer: &Arc<Port>) {
+    let gone: Vec<_> = peer.queue().state.lock().views.extract_if(|_, v| v.of.as_ptr() == Arc::as_ptr(p)).collect();
+    drop(gone);
+}
+
 /// Called when the last handle to a port is gone.
 pub fn closed(t: &mut Tables, p: &Arc<Port>) {
     // The id may soon be another object's.
@@ -552,6 +561,9 @@ pub fn closed(t: &mut Tables, p: &Arc<Port>) {
         (s.peer.upgrade(), s.connected)
     };
     readers.iter().for_each(|r| r.bell.ring());
+    if let Some(peer) = &peer {
+        forget_views(p, peer);
+    }
     let mut news = vec![];
     for m in lost {
         m.give_up(t);
@@ -1152,6 +1164,7 @@ fn lpc_connect(cx: &mut Cx, server_view: usize) -> Result<Status> {
     } else {
         unsafe { vm::bytes(info, len as usize) }
     };
+    let p = Port::new(0x1000, None);
     let mut c = Cargo::default();
     let mut base = 0;
     if cv != 0 {
@@ -1159,12 +1172,11 @@ fn lpc_connect(cx: &mut Cx, server_view: usize) -> Result<Status> {
             unsafe { (vm::read(cv + 8), vm::read(cv + 0x10), vm::read(cv + 0x18)) };
         let Object::Section(section) = ob::get(h)? else { return Err(OBJECT_TYPE_MISMATCH) };
         base = super::section::map_view(&section, 0, offset.into(), size, PAGE_READWRITE)?;
-        c.view = Some(View { section, offset: offset.into(), size });
+        c.view = Some(View { of: Arc::downgrade(&p), section, offset: offset.into(), size });
     }
     if sv != 0 {
         put(sv + 8, [0u64, 0]);
     }
-    let p = Port::new(0x1000, None);
     p.state.lock().client = Client::new(cx.a(2));
     let (m, a) = connect(&p, &name, data, c, true, None)?;
     if cv != 0 {
@@ -1369,7 +1381,7 @@ pub const TABLE: &[(&str, Handler)] = &[
                 .ok_or(NO_MEMORY)?
         };
         let base = super::section::map_view(&section, 0, offset, size, PAGE_READWRITE)?;
-        p.state.lock().views.insert(base, View { section, offset, size });
+        p.state.lock().views.insert(base, View { of: Arc::downgrade(&p), section, offset, size });
         put(a + 0x10, [base, size]);
         Ok(SUCCESS)
     }),
@@ -1473,6 +1485,22 @@ mod tests {
         let (second, client) = (port(Some(first)), port(None));
         link(&second, &client).unwrap();
         assert!(Arc::ptr_eq(other_end(&client).unwrap().queue(), &listening));
+    }
+    #[test]
+    fn a_closed_client_leaves_no_view_at_the_listening_port() {
+        let port = |of| Port::with_owner(1, 0x1000, of);
+        let listening = port(None);
+        let (server, first, second) = (port(Some(listening.clone())), port(None), port(None));
+        link(&server, &first).unwrap();
+        let mut sections = vec![];
+        for (base, p) in [(0x1_0000, &first), (0x2_0000, &second)] {
+            let section: Arc<Section> = crate::nt::section::anonymous(0x1000).unwrap().into();
+            sections.push(Arc::downgrade(&section));
+            let view = View { of: Arc::downgrade(p), section, offset: 0, size: 0x1000 };
+            listening.state.lock().views.insert(base, view);
+        }
+        forget_views(&first, &other_end(&first).unwrap());
+        assert_eq!(sections.iter().map(|s| s.strong_count()).collect::<Vec<_>>(), [0, 1]);
     }
     #[test]
     fn kinds_in_messages() {
