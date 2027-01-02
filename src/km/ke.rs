@@ -79,7 +79,7 @@ fn wait(objects: &[u64], all: bool, user: bool, alertable: bool, timeout: *const
     let wait = |until| {
         let mut t = tables();
         let ids: Vec<ObjId> = objects.iter().map(|p| waitable(&mut t, *p)).collect();
-        ob::wait_for(t, &ids, until, ob::How { all, alertable: alertable && user, must: !user })
+        ob::wait_for(t, &ids, until, ob::How { all, alertable: alertable && user, must: !user && !alertable })
     };
     if crate::log::trace() && until.is_none() {
         // Says who waits for long.
@@ -89,15 +89,17 @@ fn wait(objects: &[u64], all: bool, user: bool, alertable: bool, timeout: *const
                 note!("waits for {objects:x?}");
                 super::callers(&raw const until as u64);
             }
-            r => return answer(r),
+            r => return answer(r, user),
         }
     }
-    answer(wait(until))
+    answer(wait(until), user)
 }
-/// What ends a thread is a procedure call to user mode, and that is how a wait is told.
-fn answer(r: Result<Status>) -> Status {
+/// What ends a thread is a procedure call to user mode, and that is how a wait is told. One of the
+/// kernel's own that is alertable ends too, as an alert: drivers ask then whether the thread is to end.
+fn answer(r: Result<Status>, user: bool) -> Status {
     match r {
-        Err(THREAD_IS_TERMINATING) => USER_APC,
+        Err(THREAD_IS_TERMINATING) if user => USER_APC,
+        Err(THREAD_IS_TERMINATING) => ALERTED,
         r => r.unwrap_or_else(|e| e),
     }
 }

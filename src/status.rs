@@ -8,6 +8,7 @@ statuses! {
     WAIT_0 = 0;
     ABANDONED_WAIT_0 = 0x80;
     USER_APC = 0xC0;
+    ALERTED = 0x101;
     TIMEOUT = 0x102;
     PENDING = 0x103;
     MORE_ENTRIES = 0x105;

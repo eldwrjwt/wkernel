@@ -71,7 +71,12 @@ pub fn end_soon(p: &Process, code: u32) {
                 let all = me().threads();
                 all.iter().for_each(|t| t.kill(code));
                 if all.iter().all(|t| crate::gpu::leave_behind(t)) {
-                    unsafe { libc::syscall(libc::SYS_exit_group, 0) };
+                    // What a process has of drivers ends with a thread of it, and none can do that.
+                    if super::thread::spawn_kernel(false, move || super::thread::leave(code, true)).is_err() {
+                        crate::km::visit::close();
+                        unsafe { libc::syscall(libc::SYS_exit_group, 0) };
+                    }
+                    return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }

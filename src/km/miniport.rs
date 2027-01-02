@@ -31,11 +31,11 @@ pub struct State {
     /// What dxgkrnl has given us to call: DXGKRNL_INTERFACE.
     interface: AtomicU64,
     /// Work that is done and not yet reported.
-    done: Mutex<Vec<Done>>,
+    done: Mutex<Finished>,
     /// The last work that is done.
     fence: AtomicU32,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Done {
     Work(u32),
     /// It was asked to stop what it does, which is nothing any more.
@@ -348,28 +348,52 @@ struct Notice {
 const DMA_COMPLETED: u32 = 1;
 const DMA_PREEMPTED: u32 = 2;
 
-/// The DPC: reports what has been done since the last time.
-extern "efiapi" fn report() {
-    let done = std::mem::take(&mut *own().done.lock());
-    for d in done {
-        let mut n = Notice::default();
-        match d {
-            Done::Work(fence) => {
-                own().fence.store(fence, Release);
-                n.kind = DMA_COMPLETED;
-                n.numbers[0] = fence;
-            }
-            Done::Stopped(fence) => {
-                n.kind = DMA_PREEMPTED;
-                n.numbers[..2].copy_from_slice(&[fence, own().fence.load(Acquire)]);
-            }
+/// What was done and is still to be reported, and whether somebody reports.
+#[derive(Default)]
+struct Finished {
+    done: Vec<Done>,
+    reporting: bool,
+}
+impl Finished {
+    /// All there is, for a thread that wants to report or goes on with it. If it gets nothing, it is done.
+    fn next(&mut self, goes_on: bool) -> Vec<Done> {
+        if self.reporting && !goes_on {
+            return vec![];
         }
-        tell(NOTIFY_INTERRUPT, &raw const n as u64);
+        self.reporting = !self.done.is_empty();
+        std::mem::take(&mut self.done)
     }
-    tell(NOTIFY_DPC, 0);
+}
+/// The DPC: reports what has been done since the last time. Several threads may run it at once, but dxgkrnl
+/// takes the last fence it hears of for the last that was reached. So one of them reports for all.
+extern "efiapi" fn report() {
+    let mut goes_on = false;
+    loop {
+        let done = own().done.lock().next(goes_on);
+        if done.is_empty() {
+            return;
+        }
+        goes_on = true;
+        for d in done {
+            let mut n = Notice::default();
+            match d {
+                Done::Work(fence) => {
+                    own().fence.store(fence, Release);
+                    n.kind = DMA_COMPLETED;
+                    n.numbers[0] = fence;
+                }
+                Done::Stopped(fence) => {
+                    n.kind = DMA_PREEMPTED;
+                    n.numbers[..2].copy_from_slice(&[fence, own().fence.load(Acquire)]);
+                }
+            }
+            tell(NOTIFY_INTERRUPT, &raw const n as u64);
+        }
+        tell(NOTIFY_DPC, 0);
+    }
 }
 fn finished(d: Done) {
-    own().done.lock().push(d);
+    own().done.lock().done.push(d);
     tell(QUEUE_DPC, 0);
 }
 
@@ -917,6 +941,17 @@ mod tests {
         assert_eq!((&s[..4], &s[8..12], &s[0x2C..0x30]), (&[0x34, 0x12, 0x78, 0x56][..], &[0x9A, 0, 2, 3][..], &[1, 0xEF, 0xCD, 0xAB][..]));
     }
 
+    #[test]
+    fn one_thread_reports() {
+        let (a, b) = (Done::Work(1), Done::Work(2));
+        let mut f = Finished { done: vec![a], ..Default::default() };
+        assert_eq!(f.next(false), [a]);
+        f.done.push(b);
+        assert_eq!(f.next(false), []);
+        assert_eq!((f.next(true), f.next(true)), (vec![b], vec![]));
+        f.done.push(a);
+        assert_eq!(f.next(false), [a]);
+    }
     #[test]
     fn layouts() {
         // As observed from BasicRender.sys.
