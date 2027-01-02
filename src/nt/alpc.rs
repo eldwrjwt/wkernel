@@ -1319,6 +1319,27 @@ pub const TABLE: &[(&str, Handler)] = &[
                 };
                 reply(buf, len, ret, &user)
             }
+            // Session and process of the server.
+            12 => {
+                let p = port(cx.a(0))?;
+                let (peer, connected) = {
+                    let s = p.state.lock();
+                    (s.peer.clone(), s.connected)
+                };
+                let server = if p.of.is_some() || peer.ptr_eq(&Weak::new()) {
+                    p
+                } else {
+                    peer.upgrade().filter(|_| connected).ok_or(INVALID_PARAMETER)?
+                };
+                let pid = if server.kernel.is_some() { 4 } else { server.pid };
+                let session = tables().processes.get(&pid).map_or(0, |p| p.session.load(Relaxed));
+                if len < 8 {
+                    put(ret, 8u32);
+                    return Err(INFO_LENGTH_MISMATCH);
+                }
+                reply(buf, len, ret, &Blob::default().d(session).d(pid).0)
+            }
+            1 | 2 | 4..=11 | 13..=15 => Err(INVALID_PARAMETER),
             c => {
                 gap!("NtAlpcQueryInformation class {c}");
                 Err(INVALID_INFO_CLASS)

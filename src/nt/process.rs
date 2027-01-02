@@ -358,6 +358,14 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let n = line.encode_utf16().count() as u16 * 2;
             b.w(n).w(n + 2).d(0).q(buf + 16).wide(&line).w(0)
         }
+        // Wx86Information takes no other length, and is 0 for 32-bit programs too.
+        19 if len != 4 => return Err(INFO_LENGTH_MISMATCH),
+        19 => b.d(0),
+        // How its first window is to be shown, and the title for that.
+        50 => {
+            let (flags, title) = window(&p)?;
+            b.d(flags).w(title.encode_utf16().count() as u16 * 2).wide(&title)
+        }
         // What was done with each handle, which is kept for nobody.
         32 => return Err(INVALID_PARAMETER),
         // How long it has run, in three clocks, and whether it hangs. It is never suspended as a
@@ -397,6 +405,18 @@ fn command_line(p: &Process) -> Result<String> {
     p.run(move || match unsafe { read::<u64>(peb + 0x20) } {
         0 => String::new(),
         parameters => super::ustr(parameters + 0x70),
+    })
+}
+
+/// What a process was started with for its first window.
+fn window(p: &Process) -> Result<(u32, String)> {
+    let peb = p.peb.load(Acquire);
+    if peb == 0 {
+        return Ok((0, String::new()));
+    }
+    p.run(move || match unsafe { read::<u64>(peb + 0x20) } {
+        0 => (0, String::new()),
+        parameters => (unsafe { read(parameters + 0xA4) }, super::ustr(parameters + 0xB0)),
     })
 }
 

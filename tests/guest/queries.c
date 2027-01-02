@@ -134,9 +134,25 @@ static void list(void) {
     IS(listed(p, i & 1 ? 57 : 5) >= now, 1);
   }
 }
+static void processes(void) {
+  U64 v[2]; U32 n;
+  IS(NtQueryInformationThread((H)-2, 30, v, 16, &n), 0); IS(n, 16); IS(v[0] & 1, 1); IS(v[1], 0); IS(NtQueryInformationThread((H)-2, 30, buf, 32, 0), 0xC0000004);
+  IS(NtQueryInformationProcess((H)-1, 50, buf, 0, &n), 0xC0000004); IS(n > 8, 1); IS(NtQueryInformationProcess((H)-1, 50, buf, n, 0), 0); IS(*(W *)(buf + 4) + 6, n);
+  IS(NtQueryInformationProcess((H)-1, 19, buf, 4, 0), 0); IS(*(U32 *)buf, 0); IS(NtQueryInformationProcess((H)-1, 19, buf, 8, 0), 0xC0000004);
+}
+
+static void server(H h) { U32 v[2], n; IS(NtAlpcQueryInformation(h, 12, v, 8, &n), 0); IS(n, 8); IS(v[1], GetCurrentProcessId()); }
+static void ports(void) {
+  STR n; OA o = {sizeof o, 0, 0, &n}; PORT a = {0x10000, {12, 2, 1}, 0x100}; H s, c, mine; MESSAGE m = {0}; U64 size = sizeof m; I64 soon = -50000000; U32 v[2], got = 0;
+  RtlInitUnicodeString(&n, L"\\RPC Control\\queries test"); IS(NtAlpcCreatePort(&s, &o, &a), 0);
+  IS(NtAlpcConnectPort(&c, &n, 0, &a, 0, 0, 0, 0, 0, 0, 0), 0); IS(NtAlpcSendWaitReceivePort(s, 0, 0, 0, &m, &size, 0, &soon), 0);
+  server(s); IS(NtAlpcQueryInformation(c, 12, v, 8, 0), 0xC000000D);
+  IS(NtAlpcAcceptConnectPort(&mine, s, 0, 0, 0, 0, &m, 0, 1), 0); server(s); server(c); server(mine);
+  IS(NtAlpcQueryInformation(c, 12, v, 4, &got), 0xC0000004); IS(got, 8); IS(NtAlpcQueryInformation(c, 1, v, 8, 0), 0xC000000D);
+}
 
 void start(void) {
-  files(); pipes(); identifiers(); list();
+  files(); pipes(); identifiers(); list(); processes(); ports();
   text(bad ? "FAILED\r\n" : "all passed\r\n");
   ExitProcess(bad);
 }

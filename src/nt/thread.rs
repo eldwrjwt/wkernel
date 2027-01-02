@@ -165,11 +165,16 @@ pub const TABLE: &[(&str, Handler)] = &[
             return part_of_teb(&t, buf, len, ret);
         }
         let b = Blob::default();
+        // It may run on all of them.
+        let processors = u64::MAX >> (64 - super::sysinfo::processors());
         let b = match class {
+            // ThreadGroupInformation takes no other length.
+            30 if len != 16 => return Err(INFO_LENGTH_MISMATCH),
+            30 => b.q(processors).q(0),
             0 => {
                 let level = t.priority.load(Relaxed);
                 let code = if exit == RUNNING { 0x103 } else { exit as u32 };
-                b.d(code).d(0).q(t.teb).q(t.pid.into()).q(t.tid.into()).q(1).d((8 + level).clamp(1, 31) as u32).d(level as u32)
+                b.d(code).d(0).q(t.teb).q(t.pid.into()).q(t.tid.into()).q(processors).d((8 + level).clamp(1, 31) as u32).d(level as u32)
             }
             1 => {
                 let u = usage::of_thread(&t);
