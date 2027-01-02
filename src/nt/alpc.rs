@@ -86,6 +86,8 @@ const REQUESTS_NOT_ALLOWED: Status = 0xC000_0707;
 /// A message is canceled that the receiver has read already.
 const READ_ALREADY: Status = 0x4000_002E;
 const MESSAGE_TOO_LONG: Status = 0xC000_002F;
+/// SecurityIdentification: a server may see who the client is, but not act as it.
+const IDENTIFICATION: u32 = 1;
 /// SecurityImpersonation: a server may do all on this machine that the client may.
 const IMPERSONATION: u32 = 2;
 /// In place of the number of a security context: who the sender is now.
@@ -109,6 +111,8 @@ pub struct Port {
     waitable: AtomicBool,
     /// Its owner asks for the handles of a message one by one and is only told how many there are.
     fetches: AtomicBool,
+    /// It has a name where the endpoints of RPC are.
+    endpoint: AtomicBool,
     /// A client that only gets answers.
     quiet: AtomicBool,
     /// Disconnected: no more messages come in or go out. Set under the lock of the queue that the
@@ -375,6 +379,7 @@ impl Port {
             waitable: AtomicBool::new(false),
             fetches: AtomicBool::new(false),
             pid,
+            endpoint: AtomicBool::new(false),
             quiet: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -498,6 +503,36 @@ impl Service {
             Service::Power => gap!("message to the power manager: {head:02x?}"),
         }
         vec![0; data.len()]
+    }
+}
+
+/// The ports that a process has as endpoints of RPC.
+pub fn endpoints(pid: u32) -> Vec<Arc<Port>> {
+    tables().ports(pid).into_iter().filter(|p| p.endpoint.load(Acquire)).collect()
+}
+
+/// A connection of the kernel's own to a server. That may see who asks, but not take his place: it
+/// would be the system itself.
+pub struct Line(Arc<Port>);
+impl Line {
+    pub fn new(server: &Arc<Port>, until: Instant) -> Result<Line> {
+        let p = Port::new(0x1000, None);
+        p.quiet.store(true, Release);
+        p.state.lock().client.level = IDENTIFICATION;
+        // If it cannot be reached, it is disconnected there.
+        reach(&p, server, vec![], Cargo::default(), true, Some(until))?;
+        Ok(Line(p))
+    }
+    /// Sends a request and waits for the answer.
+    pub fn ask(&self, data: Vec<u8>, until: Instant) -> Result<Vec<u8>> {
+        let raw = Raw { id: 0, kind: 0, data };
+        call(&self.0, raw, Cargo::default(), Some(until)).map(|r| r.2.data)
+    }
+}
+impl Drop for Line {
+    fn drop(&mut self) {
+        // As when the last handle is closed: the server hears of it.
+        closed(&mut tables(), &self.0);
     }
 }
 
@@ -638,6 +673,8 @@ fn create(oa: u64, max: u64, attrs: u64) -> Result<u64> {
     note!("port {name:?} messages of {max:#x}");
     let p = Port::new(max as usize, None);
     p.set(attrs);
+    let endpoint = name.as_ref().is_some_and(|n| n.to_lowercase().starts_with(r"\rpc control\"));
+    p.endpoint.store(endpoint, Release);
     publish(&p, name, a.handle(), a.descriptor())
 }
 
@@ -1089,15 +1126,20 @@ fn connect(p: &Arc<Port>, name: &str, own: bool, data: Vec<u8>, c: Cargo, wait: 
         }
         p
     };
+    reach(p, &server, data, c, wait, until)
+}
+
+/// Connects a client to a port that was found.
+fn reach(p: &Arc<Port>, server: &Arc<Port>, data: Vec<u8>, c: Cargo, wait: bool, until: Option<Instant>) -> Result<(Arc<Message>, Option<Answer>)> {
     let kind = CONNECTION_REQUEST | CONTINUATION;
     if server.kernel.is_some() {
-        join(&server, p)?;
-        let m = Message::new(message_id(), kind, vec![], p, &server);
+        join(server, p)?;
+        let m = Message::new(message_id(), kind, vec![], p, server);
         let a = Answer { number: p.count(), kind: CONNECTION_REPLY, data, from: (SYSTEM_PROCESS, 0), handles: vec![], view: None };
         return Ok((m.into(), wait.then_some(a)));
     }
-    p.state.lock().peer = Arc::downgrade(&server);
-    let m = new_message(p, &server, kind, data, c, wait);
+    p.state.lock().peer = Arc::downgrade(server);
+    let m = new_message(p, server, kind, data, c, wait);
     let a = push(&m).and_then(|_| if wait { answer(&m, until).map(Some) } else { Ok(None) });
     // Who gave up cannot be accepted any more.
     Ok((m, a.inspect_err(|_| disconnect(p))?))

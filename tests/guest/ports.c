@@ -57,11 +57,13 @@ static H client(U32 level, int dynamic) {
   IS(NtAlpcAcceptConnectPort(&c, server, 0, 0, 0, 0, &m, 0, 1), 0);
   return h;
 }
-// Sends a message, and sees as whom the server acts.
+// Sends a message, and sees as whom the server acts. The message says that it is the kernel's, which
+// services trust, and that must not get through.
 static void send(int line, H h, SECURITY *a, U32 level, U32 privileges) {
-  MESSAGE m = {8, sizeof m - 80}, in = {0}; U64 n = sizeof in; long long soon = -50000000; H none = 0;
+  MESSAGE m = {8, sizeof m - 80, 0x8000}, in = {0}; U64 n = sizeof in; long long soon = -50000000; H none = 0;
   check(line, NtAlpcSendWaitReceivePort(h, 0, &m, a, 0, 0, 0, 0), 0); act(none);
   check(line, NtAlpcSendWaitReceivePort(server, 0, 0, 0, &in, &n, 0, &soon), 0);
+  check(line, in.kind & 0x8000, 0);
   check(line, NtAlpcImpersonateClientOfPort(server, &in, 0), 0);
   check(line, about((H)-6, TYPE), 2); check(line, about((H)-6, LEVEL), level); check(line, about((H)-6, PRIVILEGES), privileges);
   act(none);

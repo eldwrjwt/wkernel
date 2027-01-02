@@ -9,7 +9,7 @@ use super::{
     adapter::{self, Adapter, Limits, adapter},
     afd::{self, LISTENS, Seen},
     narrow,
-    news::{self, Wish},
+    news::{self, Kind, Wish},
     sddl,
     security::{self, mapping},
     token::effective,
@@ -162,10 +162,22 @@ fn write(module: u32, table: u32, key: &[u8], at: usize, data: &[u8]) -> Result<
     let mut new = vec![0xFF; now.len()];
     new.get_mut(at..at + data.len()).ok_or(INVALID_PARAMETER)?.copy_from_slice(data);
     let kept = &mut all[usize::from(v6)];
+    let before = *kept;
     *kept = kept.with(&now, &new)?;
+    let same = *kept == before;
     note!("network store: version {} has {kept:x?}", if v6 { 6 } else { 4 });
+    drop(all);
+    if !same {
+        kernel().news.changed(module, table, key, Kind::Changed);
+    }
     Ok(())
 }
+/// The part of a row that can be changed, as it is now.
+pub fn changeable(module: u32, table: u32, key: &[u8]) -> Option<Vec<u8>> {
+    let all = rows(module, table, adapter(), &kernel().network.lock());
+    all.into_iter().find(|r| r.0 == key).map(|r| r.1[0].clone())
+}
+
 /// The services of the network do, and who may set up the network.
 fn may_write() -> Result<()> {
     let d = sddl::parse("O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LS)(A;;FA;;;NS)(A;;FA;;;NO)")?;
@@ -421,6 +433,7 @@ fn register(code: u32, b: &[u8]) -> Result<()> {
     // Before it is kept, as writing may fail.
     super::put(to, 0u64);
     super::put(to, kernel().news.add(me, wish)?);
+    news::start();
     Ok(())
 }
 

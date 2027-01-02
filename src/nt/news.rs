@@ -1,8 +1,32 @@
 //! Who wants to hear of changes in the network store. Programs do not ask here themselves: they
 //! ask the service nsi, and that registers with the kernel for each of them.
-use super::token::sid;
-use crate::{kernel::me, lock::Mutex, status::*};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+//!
+//! What has changed is told to the service, and it tells the programs. A thread of the system
+//! process calls it, so that nobody else ever waits for it: whoever changes something leaves a note
+//! here and goes on. Without wishes there are neither notes nor the thread.
+use super::{
+    alpc, nsi,
+    rpc::{Binding, Interface, Parameters},
+    token::sid,
+};
+use crate::{
+    kernel::{kernel, me, thread},
+    lock::{Bell, Mutex},
+    status::*,
+};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
+    time::{Duration, Instant},
+};
+
+/// What the service offers, and the procedure that only the kernel may call.
+const SERVICE: Interface =
+    Interface([0xCF, 0x0B, 0xA7, 0x7E, 0xAF, 0x48, 0x6A, 0x4F, 0x89, 0x68, 0x6A, 0x44, 0x07, 0x54, 0xD5, 0xFA], [1, 0]);
+const TELL: u32 = 8;
+/// How long the service may take for one call. It is long, as too short would be worse: only the
+/// thread here waits.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The longest list that a service gets. Each program that waits has a few.
 const MOST: usize = 0x1_0000;
@@ -48,6 +72,21 @@ impl Wish {
     }
 }
 
+/// What has happened to a row, as in MIB_NOTIFICATION_TYPE.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Changed = 0,
+}
+
+/// Something to tell. What the row says now is looked up when it is told.
+#[derive(Clone, PartialEq, Debug)]
+struct Note {
+    module: u32,
+    table: u32,
+    key: Vec<u8>,
+    kind: Kind,
+}
+
 /// What is known of the service that registers.
 #[derive(Default)]
 struct State {
@@ -55,12 +94,26 @@ struct State {
     service: u32,
     last: u64,
     wishes: Vec<(u64, Wish)>,
+    notes: VecDeque<Note>,
+}
+impl State {
+    fn wants(&self, n: &Note) -> bool {
+        self.wishes.iter().any(|(_, w)| (w.module, w.table) == (n.module, n.table) && w.kinds & 1 != 0)
+    }
+    fn clear(&mut self, service: u32) {
+        self.service = service;
+        self.wishes.clear();
+        self.notes.clear();
+    }
 }
 #[derive(Default)]
 pub struct News {
     state: Mutex<State>,
     /// How many wishes there are, for those who have something to tell.
     count: AtomicU64,
+    bell: Bell,
+    /// Whether there is a thread that tells.
+    served: AtomicBool,
 }
 
 impl News {
@@ -69,8 +122,7 @@ impl News {
         let mut s = self.state.lock();
         if s.service != service {
             // One that came after another has none of its wishes.
-            s.wishes.clear();
-            s.service = service;
+            s.clear(service);
         }
         if s.wishes.len() >= MOST {
             return Err(INSUFFICIENT_RESOURCES);
@@ -90,6 +142,40 @@ impl News {
         self.count.store(s.wishes.len() as u64, Release);
         Ok(())
     }
+    /// Notes that a row has changed, for who wants to hear of it. Not to be called with a lock that
+    /// reading the row takes.
+    pub fn changed(&self, module: u32, table: u32, key: &[u8], kind: Kind) {
+        if self.count.load(Acquire) == 0 {
+            return;
+        }
+        let n = Note { module, table, key: key.into(), kind };
+        let mut s = self.state.lock();
+        // One that is not told yet will tell this as well.
+        if !s.wants(&n) || s.notes.contains(&n) {
+            return;
+        }
+        s.notes.push_back(n);
+        drop(s);
+        self.bell.ring();
+    }
+    /// The next note, and the process to tell it to.
+    fn next(&self) -> Option<(u32, Note)> {
+        let mut s = self.state.lock();
+        loop {
+            let n = s.notes.pop_front()?;
+            if s.wants(&n) {
+                return Some((s.service, n));
+            }
+        }
+    }
+    /// Takes back a note that may not have arrived, unless the service is another one by now.
+    fn again(&self, service: u32, n: Note) {
+        let mut s = self.state.lock();
+        if s.service == service && !s.notes.contains(&n) {
+            s.notes.push_front(n);
+        }
+    }
+
     /// A process has ended.
     pub fn forget(&self, pid: u32) {
         if self.count.load(Acquire) == 0 {
@@ -98,11 +184,111 @@ impl News {
         let mut s = self.state.lock();
         if s.service == pid {
             note!("the service nsi is gone, and with it {} wishes for news", s.wishes.len());
-            s.service = 0;
-            s.wishes.clear();
+            s.clear(0);
             self.count.store(0, Release);
         }
     }
+}
+
+/// Sees to it that there is a thread that tells.
+pub fn start() {
+    let n = &kernel().news;
+    if n.served.load(Acquire) {
+        return;
+    }
+    // Without drivers there is no such process.
+    let Some(system) = kernel().km.work.system.get() else { return };
+    if !n.served.swap(true, AcqRel) {
+        system.later(|| {
+            if super::thread::spawn_kernel(false, serve).is_err() {
+                gap!("no thread to tell of changes in the network");
+                kernel().news.served.store(false, Release);
+            }
+        });
+    }
+}
+
+fn serve() {
+    let news = &kernel().news;
+    let mut binding: Option<(u32, Binding)> = None;
+    let mut pause = Duration::ZERO;
+    while !thread().dying() {
+        let count = news.bell.count();
+        let Some((service, n)) = news.next() else {
+            news.bell.sleep(count, None);
+            continue;
+        };
+        let r = tell(&mut binding, service, &n);
+        note!("the service nsi is told of {n:x?}: {r:x?}");
+        let Err(e) = r else {
+            pause = Duration::ZERO;
+            continue;
+        };
+        binding = None;
+        if pause.is_zero() {
+            gap!("the service nsi cannot be told of a change in the network: {e:#x}");
+        }
+        news.again(service, n);
+        pause = (pause * 2).clamp(Duration::from_secs(1), PATIENCE);
+        let until = Instant::now() + pause;
+        // New notes do not make it better.
+        while !thread().dying() && news.bell.sleep(news.bell.count(), Some(until)) {}
+    }
+    news.served.store(false, Release);
+}
+
+/// Calls the service.
+fn tell(binding: &mut Option<(u32, Binding)>, service: u32, n: &Note) -> Result<()> {
+    let until = Instant::now() + PATIENCE;
+    if binding.as_ref().is_none_or(|b| b.0 != service) {
+        *binding = None;
+        // Where it listens has a name by chance. That the process is the one which was seen to be
+        // the service is more than a name would say.
+        let mut last = Err(OBJECT_NAME_NOT_FOUND);
+        for p in alpc::endpoints(service) {
+            last = Binding::new(&p, &SERVICE, until);
+            if last.is_ok() {
+                break;
+            }
+        }
+        *binding = Some((service, last?));
+    }
+    let (_, b) = binding.as_mut().unwrap();
+    let row = nsi::changeable(n.module, n.table, &n.key);
+    let answer = b.call(TELL, &parameters(n, row.as_deref()), until)?;
+    match answer.first_chunk().map(|a| u32::from_le_bytes(*a)) {
+        Some(0) => Ok(()),
+        r => {
+            // It was understood and refused. Saying it again would not help.
+            gap!("the service nsi does not want to hear of a change in the network: {r:x?}");
+            Ok(())
+        }
+    }
+}
+
+/// The part of a row's identifier that names the module, all but the first word of which is the
+/// same for those of the system.
+fn module(id: u32) -> [u8; 16] {
+    let mut g = [0, 0, 0, 0, 0x1A, 0x9B, 0xD4, 0x11, 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xBC];
+    g[..4].copy_from_slice(&id.to_le_bytes());
+    g
+}
+fn parameters(n: &Note, row: Option<&[u8]>) -> Vec<u8> {
+    const GUID: u16 = 1;
+    let mut p = Parameters::default();
+    // The module and the table. The first number is not known, and always 0.
+    p.long(0).pointer(true).long(n.table);
+    p.short(0x18).short(GUID).short(GUID).guid(&module(n.module));
+    p.pointer(true).long(n.key.len() as u32).bytes(&n.key);
+    // Which part has changed, its content and the place of that: all that can be changed.
+    let row = row.unwrap_or_default();
+    p.short(0).pointer(!row.is_empty()).long(row.len() as u32).long(0);
+    if !row.is_empty() {
+        p.bytes(row);
+    }
+    // In whose compartment: for everybody, as there is one.
+    p.long(0).short(n.kind as u16);
+    p.data
 }
 
 /// Only the service may register: it is told what others do with the network, for all of them. It
@@ -150,6 +336,53 @@ mod tests {
         n.add(20, wish(1, 100)).unwrap();
         n.forget(16);
         assert_eq!(n.count.load(Relaxed), 1);
+    }
+    #[test]
+    fn notes() {
+        let n = News::default();
+        let changed = |n: &News, table, key: &[u8]| n.changed(0xEB00_4A00, table, key, Kind::Changed);
+        // Nobody wants to know, or only of another table.
+        changed(&n, 7, &[1]);
+        let w = n.add(8, wish(7, 100)).unwrap();
+        changed(&n, 10, &[1]);
+        assert_eq!(n.next(), None);
+        // Two changes of a row are told once, those of another one on their own.
+        changed(&n, 7, &[1]);
+        changed(&n, 7, &[2]);
+        changed(&n, 7, &[1]);
+        let (service, first) = n.next().unwrap();
+        assert_eq!((service, &first.key[..]), (8, &[1][..]));
+        // It changes again while the service is told.
+        changed(&n, 7, &[1]);
+        n.again(8, first);
+        assert_eq!(n.state.lock().notes.len(), 2);
+        // What is for a service that is gone is not for the next one.
+        let (_, other) = n.next().unwrap();
+        n.forget(8);
+        n.add(16, wish(7, 100)).unwrap();
+        n.again(8, other);
+        assert_eq!(n.next(), None);
+        // Nobody wants it any more.
+        n.add(8, wish(7, 100)).unwrap();
+        changed(&n, 7, &[1]);
+        assert_eq!(n.remove(8, 0xEB00_4A00, 7, w), Err(NOT_FOUND));
+        let last = n.state.lock().wishes[0].0;
+        n.remove(8, 0xEB00_4A00, 7, last).unwrap();
+        assert_eq!(n.next(), None);
+    }
+    #[test]
+    fn what_the_service_is_sent() {
+        let n = Note { module: 0xEB00_4A11, table: 1, key: vec![1, 2, 3, 4, 5, 6, 7, 8], kind: Kind::Changed };
+        let p = parameters(&n, None);
+        let words: Vec<u32> = p.as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        // The beginning is as in the messages of programs that register for a table.
+        let start = [0, 0x2_0000, 1, 0x1_0018, 1, 0xEB00_4A11, 0x11D4_9B1A, 0x5000_2391, 0xBC59_7704];
+        assert_eq!(words[..9], start);
+        assert_eq!(words[9..14], [0x2_0004, 8, 8, 0x0403_0201, 0x0807_0605]);
+        assert_eq!((&words[14..], p.len()), (&[0, 0, 0, 0, 0][..], 78));
+        let p = parameters(&n, Some(&[9, 9, 9, 9]));
+        let words: Vec<u32> = p.as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        assert_eq!(words[14..], [0, 0x2_0008, 4, 0, 4, 0x0909_0909, 0]);
     }
     #[test]
     fn requests() {
