@@ -61,7 +61,7 @@ int main() {
 
   uint32_t data[3] = {9, 9, 9};
   ddi::GetCaps c = {ddi::PIPELINE, nullptr, data, 4};
-  EXPECT(t.get_caps(o.adapter, &c) == ddi::OK && data[0] == 7 && data[1] == 9);
+  EXPECT(t.get_caps(o.adapter, &c) == ddi::OK && data[0] == 15 && data[1] == 9);
   host.level = [] { return 0xa000u; };
   EXPECT(t.get_caps(o.adapter, &c) == ddi::OK && data[0] == 1);
   c = {ddi::OPTIONS, nullptr, data, 8};
