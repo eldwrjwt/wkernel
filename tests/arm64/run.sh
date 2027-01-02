@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd); top=$(cd "$here/../.." && pwd); nano=$(real
 [ -v CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER ] || export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 : "$KERNEL" "$LINUX"
 systems="jobs devmake transact writes conopen counters ports disconnect sockets"
-[ $# -gt 0 ] || set -- unit hello system faults entry pipes driver $systems last
+[ $# -gt 0 ] || set -- unit hello system faults entry pipes tokens unwind access driver $systems last
 files=$out/root/files; system=$nano/Windows/System32; target=aarch64-unknown-linux-gnu; mkdir -p "$files" "$out/tests"
 
 cd "$top"
@@ -33,7 +33,7 @@ for t in $systems; do
   lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:"$files/$t.exe" "$out/tests/$t.obj" $libs
 done
 cp "$out/terminal/terminal.exe" "$files/"
-for t in hello system faults entry pipes contend; do cp "$out/guests/$t.exe" "$files/"; done
+for t in hello system faults entry pipes tokens unwind access contend; do cp "$out/guests/$t.exe" "$files/"; done
 cp "$out/guests/load.exe" "$out/guests/driver.sys" scripts/driver.sh "$files/"
 
 [ -e "$out/windows.size" ] || "$here/windows.sh" "$nano" "$out/windows"

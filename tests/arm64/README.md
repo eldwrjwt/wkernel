@@ -19,8 +19,8 @@ The build needs what `docs/running.md` names, Rust's target `aarch64-unknown-lin
 for it: `aarch64-linux-gnu-gcc`, or what `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` and
 `..._RUSTFLAGS` say.
 
-The tests are `unit`, `hello`, `system`, `faults`, `entry`, `pipes` and `driver`, which need wkernel
-only; `jobs`, `devmake`, `transact`, `writes`, `conopen`, `counters`, `ports`, `disconnect` and
+The tests are `unit`, `hello`, `system`, `faults`, `entry`, `pipes`, `tokens`, `unwind`, `access` and
+`driver`, which need wkernel only; `jobs`, `devmake`, `transact`, `writes`, `conopen`, `counters`, `ports`, `disconnect` and
 `sockets`, for which Windows starts each time; and `last`, which looks for what a program writes right
 before it ends. Without names all are run. The machine's console is in `OUT/machine.txt`.
 
