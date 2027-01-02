@@ -1298,7 +1298,7 @@ mod tests {
         }
         fn with(&self, changes: &str) -> Layer {
             // A child of another test may still have the one before.
-            let all = (0..200).map(|_| Layer::new(&self.0.join("image"), &self.0.join(changes), |_, _| {}));
+            let all = (0..3000).map(|_| Layer::new(&self.0.join("image"), &self.0.join(changes), |_, _| {}));
             let wait = |r: &io::Result<_>| if r.is_err() { std::thread::sleep(std::time::Duration::from_millis(10)) };
             all.inspect(wait).find_map(Result::ok).unwrap()
         }

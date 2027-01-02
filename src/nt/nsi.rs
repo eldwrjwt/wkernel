@@ -726,6 +726,8 @@ mod tests {
 
     #[test]
     fn what_changes_with_the_adapter() {
+        // So that it does not change meanwhile: another test has it so.
+        LOOPBACK_6.store(true, Relaxed);
         let (a, kept) = (one(), Default::default());
         let of = |m, t, how| differences(m, t, how, &kept).into_iter().map(|d| d.1).collect::<Vec<_>>();
         assert_eq!(of(VERSION_4, ADDRESSES, [&a, &a]), []);

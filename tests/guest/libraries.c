@@ -110,10 +110,11 @@ static void cryptography(void) {
 }
 
 static void network(void) {
-  U32 size = 0;
+  static unsigned long long all[1024]; U32 size = 0;
   IS(GetDefaultCompartmentId(), 1); IS(GetCurrentThreadCompartmentId(), 1);
-  // There are no adapters.
-  IS(GetAdaptersAddresses(0, 0, 0, 0, &size), 232);
+  // There is only the loopback interface.
+  IS(GetAdaptersAddresses(0, 0, 0, 0, &size), 111); size = sizeof all;
+  IS(GetAdaptersAddresses(0, 0, 0, (void *)all, &size), 0); IS(((U32 *)all)[1], 1); IS(*(void **)(all + 1) == 0, 1);
 }
 
 static void devices(void) {
