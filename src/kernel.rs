@@ -705,6 +705,7 @@ fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
         0 => {
             forget_tid();
             crate::gpu::owned::ours();
+            crate::lock::will_fence_threads();
             unsafe {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 // Let sibling guest processes copy directly between each other's memory under Yama.

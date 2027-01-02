@@ -90,16 +90,27 @@ fn wake_at(word: *mut u32, n: i32) {
     unsafe { libc::syscall(libc::SYS_futex, word, libc::FUTEX_WAKE, n) };
 }
 
+fn membarrier(what: libc::c_int) -> bool {
+    unsafe { libc::syscall(libc::SYS_membarrier, what, 0, 0) == 0 }
+}
+/// Says that this process will want `fence_threads`. With one thread that costs nothing; once there
+/// are more, the host waits until all processors have been through its scheduler, some 10 ms.
+pub fn will_fence_threads() {
+    membarrier(libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
+    if crate::arch::CODE_IS_SEPARATE {
+        membarrier(libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE);
+    }
+}
 /// Makes each running thread of this process do what a memory barrier does or, with `code`, look at
 /// its instructions again.
 pub fn fence_threads(code: bool) {
     use libc::*;
-    let ask = |what: c_int| unsafe { syscall(SYS_membarrier, what, 0, 0) } == 0;
+    let ask = membarrier;
     let (what, register) = match code {
         true => (MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE),
         false => (MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED),
     };
-    // A process has to say once that it will want this.
+    // The first process, or a host that refused before.
     if !ask(what) && !(ask(register) && ask(what)) && !ask(MEMBARRIER_CMD_GLOBAL) {
         gap!("this host has no barrier for all threads: {}", std::io::Error::last_os_error());
     }
