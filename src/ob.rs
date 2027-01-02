@@ -74,6 +74,8 @@ pub enum Object {
     Trace(&'static str),
     /// A kind that exists only so that the guest has a handle to it.
     Opaque(&'static str),
+    /// A block of data of WMI.
+    Block(crate::nt::wmi::Block),
     /// One that a driver keeps, in its `body`.
     Driver(&'static str),
 }
@@ -107,6 +109,7 @@ impl Object {
             Object::Transaction(t) => t.kind(),
             Object::Token(_) => "Token",
             Object::Counters(_) | Object::Provider(_) | Object::Notifier(_) => crate::nt::pcw::KIND,
+            Object::Block(_) => crate::nt::wmi::KIND,
             Object::Opaque(k) | Object::Driver(k) | Object::Trace(k) | Object::Held(k, _) => k,
         }
     }

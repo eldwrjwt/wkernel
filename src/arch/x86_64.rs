@@ -521,6 +521,22 @@ fn signature(s: u32) -> (u16, u16) {
     (level as u16, (model << 8 | s & 15) as u16)
 }
 
+/// The speed at which the processor counts time, which is its nominal one; this takes a while to measure.
+/// None if it counts at another speed when it sleeps or saves power.
+pub fn nominal_megahertz() -> Option<u32> {
+    const ALWAYS_THE_SAME: u32 = 1 << 8;
+    if __cpuid(0x8000_0000).eax < 0x8000_0007 || __cpuid(0x8000_0007).edx & ALWAYS_THE_SAME == 0 {
+        return None;
+    }
+    let ticks = || unsafe { core::arch::x86_64::_rdtsc() };
+    let (start, from) = (std::time::Instant::now(), ticks());
+    while start.elapsed().as_millis() < 10 {
+        std::hint::spin_loop();
+    }
+    let (time, n) = (start.elapsed().as_nanos() as u64, ticks() - from);
+    Some((n * 1000 / time) as u32)
+}
+
 /// KUSER_SHARED_DATA.ProcessorFeatures entries that are set.
 pub fn processor_features() -> Vec<usize> {
     let (one, ext) = (__cpuid(1), __cpuid(0x8000_0001));

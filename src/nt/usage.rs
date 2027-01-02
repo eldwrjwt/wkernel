@@ -38,9 +38,18 @@ impl Transfers {
         self.0[kind as usize].fetch_add(1, Relaxed);
         self.0[kind as usize + 3].fetch_add(bytes, Relaxed);
     }
+    pub fn add(&self, more: [u64; 6]) {
+        self.0.iter().zip(more).for_each(|(all, n)| _ = all.fetch_add(n, Relaxed));
+    }
     pub fn now(&self) -> [u64; 6] {
         self.0.each_ref().map(|n| n.load(Relaxed))
     }
+}
+/// Of all processes since the start.
+pub fn all_transfers() -> [u64; 6] {
+    let t = tables();
+    let gone = crate::kernel::kernel().transferred.now();
+    t.processes.values().map(|p| p.transfers.now()).fold(gone, |a, n| std::array::from_fn(|i| a[i] + n[i]))
 }
 /// IO_COUNTERS
 pub fn transfers(n: [u64; 6]) -> Blob {
@@ -135,6 +144,53 @@ pub struct Times {
     pub deferred: u64,
 }
 
+/// What the host has done since its start, of which this system's part is not known.
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+pub struct Work {
+    pub switches: u64,
+    pub faults: u64,
+}
+pub fn work() -> Work {
+    let of = |path, name| std::fs::read_to_string(path).ok().and_then(|t| counted(&t, name)).unwrap_or_default();
+    Work { switches: of("/proc/stat", "ctxt"), faults: of("/proc/vmstat", "pgfault") }
+}
+/// The number after a name at the start of a line.
+fn counted(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.split(' ').next()?.parse().ok())
+}
+
+/// What each processor was busy with besides programs.
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+pub struct Events {
+    pub interrupts: u64,
+    pub deferred: u64,
+    /// How often something else began to run.
+    pub switches: u64,
+}
+/// The sums of the columns in `/proc/interrupts` and `/proc/softirqs`, which a line of names begins.
+fn columns(text: &str) -> Vec<u64> {
+    let mut lines = text.lines();
+    let mut sums = vec![0; lines.next().map_or(0, |l| l.split_whitespace().count())];
+    for l in lines {
+        let numbers = l.split_whitespace().skip(1).map_while(|v| v.parse::<u64>().ok());
+        sums.iter_mut().zip(numbers).for_each(|(s, n)| *s += n);
+    }
+    sums
+}
+/// From `/proc/schedstat`: the last number of a processor is what has had a turn on it.
+fn turns(text: &str) -> Vec<u64> {
+    let of = |l: &str| l.starts_with("cpu").then(|| l.split_whitespace().last()?.parse().ok()).flatten();
+    text.lines().filter_map(of).collect()
+}
+/// As many as the guest has.
+pub fn events() -> Vec<Events> {
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let (i, d, s) = (columns(&read("/proc/interrupts")), columns(&read("/proc/softirqs")), turns(&read("/proc/schedstat")));
+    let at = |v: &[u64], n: usize| v.get(n).copied().unwrap_or_default();
+    let of = |n| Events { interrupts: at(&i, n), deferred: at(&d, n), switches: at(&s, n) };
+    (0..super::sysinfo::processors() as usize).map(of).collect()
+}
+
 /// From the lines of the processors in `/proc/stat`, whose times are in ticks.
 fn times(text: &str, tick: u64) -> Vec<Times> {
     let line = |l: &str| {
@@ -155,10 +211,14 @@ pub fn of_processors() -> Vec<Times> {
     v
 }
 
-/// The nominal speed of the processors.
+/// The nominal speed of the processors. The one of the moment, which the host tells, goes up and
+/// down with what there is to do.
 pub fn megahertz() -> u32 {
     static SPEED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SPEED.get_or_init(|| {
+        if let Some(n) = crate::arch::nominal_megahertz() {
+            return n;
+        }
         let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
         let line = text.lines().find(|l| l.starts_with("cpu MHz"));
         let value = line.and_then(|l| l.split_once(':')?.1.trim().parse::<f64>().ok());
@@ -254,6 +314,13 @@ mod tests {
     fn times_of_processors() {
         let v = times("cpu  9 9 9 9 9 9 9 0 0 0\ncpu0 1 2 3 4 5 6 7 0 0 0\ncpu1 x\nintr 5 1", 10);
         assert_eq!(v, [Times { idle: 90, user: 30, kernel: 160, low: 20, interrupt: 60, deferred: 70 }]);
+    }
+    #[test]
+    fn counts_of_the_host() {
+        assert_eq!(counted("cpu 1\nctxt 77\nctxtx 5", "ctxt"), Some(77));
+        assert_eq!((counted("ctxtx 5", "ctxt"), counted("pgfault 12\n", "pgfault")), (None, Some(12)));
+        assert_eq!(columns("  CPU0 CPU1\n 0: 1 2 IO-APIC 7 edge\nERR: 5\nLOC: 10 20 Local 3\n"), [16, 22]);
+        assert_eq!((columns(""), turns("version 15\ncpu0 0 0 8 9\ndomain0 ff 1\ncpu1 0 0 1 4\n")), (vec![], vec![9, 4]));
     }
     #[test]
     fn host_line() {

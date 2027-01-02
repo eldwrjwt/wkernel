@@ -6,7 +6,7 @@ use crate::{
     kernel,
     vm,
 };
-use std::sync::atomic::Ordering::Acquire;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
 const RECORD_SIZE: usize = 0x98;
 
@@ -165,6 +165,7 @@ fn raise_here(f: &mut Frame, status: Status, info: &[u64], at: Option<u64>) {
 
 /// Makes the thread continue in KiUserExceptionDispatcher.
 fn deliver(f: &mut Frame, rec: &[u8; RECORD_SIZE], ctx: Option<u64>) {
+    crate::kernel::kernel().exceptions.fetch_add(1, Relaxed);
     let sp = match ctx {
         Some(c) => {
             load(f, c);

@@ -308,10 +308,32 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             b.q(now - crate::kernel::uptime()).q(now).q(bias).d(id).d(0).q(0).q(0)
         }
         // SystemProcessorPerformanceInformation: idle time, that of the kernel with it, user time,
-        // deferred calls, interrupts and their number, which the host has only for all.
-        8 => usage::of_processors().iter().fold(b, |b, t| {
-            b.q(t.idle).q(t.idle + t.kernel).q(t.user).q(t.deferred).q(t.interrupt).q(0)
+        // deferred calls, interrupts and their number. There may be room for only some of them.
+        8 => {
+            const ONE: usize = 0x30;
+            let all = usage::of_processors().into_iter().zip(usage::events());
+            let b = all.fold(b, |b, (t, e)| {
+                b.q(t.idle).q(t.idle + t.kernel).q(t.user).q(t.deferred).q(t.interrupt).q(u64::from(e.interrupts as u32))
+            });
+            let room = len as usize;
+            match room % ONE {
+                0 if room > 0 => Blob(b.0[..b.0.len().min(room)].to_vec()),
+                _ => {
+                    put(ret, b.0.len() as u32);
+                    return Err(INFO_LENGTH_MISMATCH);
+                }
+            }
+        }
+        // SystemInterruptInformation: what has had a turn, deferred calls, and how long a tick is.
+        0x17 => usage::events().iter().fold(b, |b, e| {
+            b.d(e.switches as u32).d(e.deferred as u32).d(0).d(156_250).d(0).d(0)
         }),
+        // SystemProcessorIdleInformation. In which states they were idle is not known.
+        0x2A => usage::of_processors().iter().fold(b, |b, t| b.q(t.idle).zero(40)),
+        // SystemRegistryQuotaInformation: there is no limit. What it takes is not counted.
+        0x25 => b.d(u32::MAX).d(0).q(0),
+        // SystemExceptionInformation: of alignment, all, of emulation.
+        0x21 => b.d(0).d(crate::kernel::kernel().exceptions.load(std::sync::atomic::Ordering::Relaxed)).q(0),
         // SystemProcessInformation, and with more about each thread.
         5 | 0x39 => usage::list(buf, class == 0x39),
         // SystemFileCacheInformation and its second form: the host's cache takes what memory is free.
@@ -412,13 +434,21 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         // Files that memory is paged to, in the old form and with their limits: there are none, as
         // the host sees to that.
         0x12 | 0x90 => b,
-        // SystemPerformanceInformation: idle time, transfers, then memory in pages.
+        // SystemPerformanceInformation: idle time, transfers, then memory in pages, page faults, and
+        // far behind them the context switches and what could still be used. System calls are not
+        // counted, as each would take longer, and nor are the pools.
         2 => {
             let (all, free) = (memory_pages() as u32, (available() / PAGE) as u32);
             let idle = usage::of_processors().iter().map(|t| t.idle).sum();
-            let b = b.q(idle).zero(0x24).d(free).d(all - free).d(all.saturating_mul(2)).d(all - free);
-            let rest = (len as usize).clamp(0x138, 0x158) - b.0.len();
-            b.zero(rest)
+            let ([reads, writes, others, read, written, other], work) = (usage::all_transfers(), usage::work());
+            let b = b.q(idle).q(read).q(written).q(other).d(reads as u32).d(writes as u32).d(others as u32);
+            let b = b.d(free).d(all - free).d(all.saturating_mul(2)).d(all - free).d(work.faults as u32);
+            let mut b = b.at(0x128).d(work.switches as u32).at(0x148).q(free.into()).at(0x178);
+            // Older programs know a shorter form.
+            if len >= 0x138 {
+                b.0.truncate(len as usize);
+            }
+            b
         }
         0x4F => return superfetch(buf, len, ret),
         // Keys that sign pointers, which are a matter of ARM64, and which no guest has here.

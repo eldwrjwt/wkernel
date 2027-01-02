@@ -15,7 +15,11 @@ use crate::{
     ob::{self, File, Object, Tables},
     status::*,
 };
-use std::os::fd::AsRawFd;
+use std::{
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::PathBuf,
+    sync::OnceLock,
+};
 
 pub const DISK: &str = r"\Device\Harddisk0\DR0";
 /// The disk's signature, and where its one partition begins.
@@ -31,6 +35,8 @@ const VOLUME_LINK: &str =
     r"\??\STORAGE#Volume#{1d00c0de-0000-0000-0000-000000000000}#0000000000100000#{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}";
 const PARTITION_LINK: &str =
     r"\??\STORAGE#Volume#{1d00c0de-0000-0000-0000-000000000000}#0000000000100000#{53f5630a-b6bf-11d0-94f2-00a0c91efb8b}";
+const DISK_DEVICE: &str = r"WKERNEL\Disk&Ven_wkernel&Prod_disk\0";
+const VOLUME_DEVICE: &str = r"STORAGE\Volume\{1d00c0de-0000-0000-0000-000000000000}#0000000000100000";
 const DISK_NAMES: [&str; 4] = [r"\??\PhysicalDrive0", DISK, r"\Device\Harddisk0\Partition0", DISK_LINK];
 pub const VOLUME_NAMES: [&str; 4] =
     [r"\??\Harddisk0Partition1", r"\Device\Harddisk0\Partition1", VOLUME_LINK, PARTITION_LINK];
@@ -71,13 +77,13 @@ pub fn report() {
         Interface::new(class, link.replacen(r"\??\", r"\\?\", 1))
     };
     let disk = Software::built_in(
-        r"WKERNEL\Disk&Ven_wkernel&Prod_disk\0",
+        DISK_DEVICE,
         "disk",
         ("DiskDrive", "{4d36e967-e325-11ce-bfc1-08002be10318}"),
         vec![interface(DISK_LINK)],
     );
     let volume = Software::built_in(
-        r"STORAGE\Volume\{1d00c0de-0000-0000-0000-000000000000}#0000000000100000",
+        VOLUME_DEVICE,
         "volume",
         ("Volume", "{71a27cdd-812a-11d0-bec7-08002be2092f}"),
         vec![interface(VOLUME_LINK), interface(PARTITION_LINK)],
@@ -93,6 +99,74 @@ pub fn report() {
         }
         pnp::software().lock().push(d);
     }
+}
+
+/// What the disk of the host that the root directory is on has done: how many requests to read,
+/// bytes and time they took, the same to write, those under way, and the time there were any. Others
+/// on the host use it too.
+#[derive(Debug, PartialEq)]
+struct Traffic {
+    reads: [u64; 3],
+    writes: [u64; 3],
+    waiting: u64,
+    busy: u64,
+}
+/// Times of the host are in ms, those of NT in units of 100 ns.
+const MS: u64 = 10_000;
+
+impl Traffic {
+    /// From `/sys/dev/block/NUMBER/stat`, where sectors have 512 bytes whatever the disk has.
+    fn parse(text: &str) -> Option<Self> {
+        let n: Vec<u64> = text.split_whitespace().map_while(|v| v.parse().ok()).collect();
+        let &[r, _, rs, rt, w, _, ws, wt, waiting, busy, ..] = &n[..] else { return None };
+        Some(Self { reads: [r, rs * 512, rt * MS], writes: [w, ws * 512, wt * MS], waiting, busy: busy * MS })
+    }
+
+    /// DISK_PERFORMANCE
+    fn answer(&self, disk: bool) -> Blob {
+        let now = fs::nt_time(std::time::SystemTime::now());
+        let up = host_uptime();
+        let ([r, read, rt], [w, written, wt]) = (self.reads, self.writes);
+        let b = Blob::default().q(read).q(written).q(rt).q(wt).q(up.saturating_sub(self.busy));
+        let b = b.d(r as u32).d(w as u32).d(self.waiting as u32).d(0).q(now);
+        // Who has counted, and the number of the disk or volume there.
+        b.d(u32::from(!disk)).wide(if disk { "Partmgr " } else { "VOLMGR  " }).d(0)
+    }
+}
+fn host_uptime() -> u64 {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+    t.tv_sec as u64 * 1000 * MS + t.tv_nsec as u64 / 100
+}
+fn traffic() -> Option<Traffic> {
+    static PLACE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let place = PLACE.get_or_init(|| {
+        let of = |d: u64| PathBuf::from(format!("/sys/dev/block/{}:{}/stat", libc::major(d), libc::minor(d)));
+        let root = fs::resolve(r"\??\C:\").ok()?.metadata().ok()?.dev();
+        if of(root).exists() {
+            return Some(of(root));
+        }
+        // What is written to an overlay goes to a directory somewhere else.
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let upper = upper(&mounts, &format!("{}:{}", libc::major(root), libc::minor(root)))?;
+        Some(of(std::fs::metadata(upper).ok()?.dev())).filter(|p| p.exists())
+    });
+    Traffic::parse(&std::fs::read_to_string(place.as_ref()?).ok()?)
+}
+/// What WMI has of both in its block about disks: the name of the device and what it has done, with
+/// the name by which it is opened.
+pub fn for_wmi() -> Option<Vec<(String, Vec<u8>)>> {
+    let t = traffic()?;
+    let of = |(disk, device, name): (bool, &str, &str)| {
+        let data = t.answer(disk).w(name.len() as u16 * 2).wide(name).0;
+        (format!("{device}_0"), data)
+    };
+    Some([(true, DISK_DEVICE, DISK_NAMES[2]), (false, VOLUME_DEVICE, super::mount::DEVICE)].map(of).into())
+}
+/// The directory with the changes of the overlay with a number.
+fn upper<'a>(mounts: &'a str, number: &str) -> Option<&'a str> {
+    let line = mounts.lines().find(|l| l.split(' ').nth(2) == Some(number))?;
+    line.rsplit(' ').next()?.split(',').find_map(|o| o.strip_prefix("upperdir="))
 }
 
 /// Which of the two is asked, and how large the volume is.
@@ -158,6 +232,7 @@ impl Asked {
         const DEVICE_NAME: u32 = 0x4D_0008;
         const GEOMETRY: u32 = 0x7_0000;
         const WRITABLE: u32 = 0x7_0024;
+        const PERFORMANCE: u32 = 0x7_0020;
         const PARTITION: u32 = 0x7_0048;
         const TABLE: u32 = 0x7_0050;
         const GEOMETRY_AND_SIZE: u32 = 0x7_00A0;
@@ -186,6 +261,11 @@ impl Asked {
                 let b = self.geometry(b).q(self.disk_size()).d(0x18).d(0).d(SIGNATURE).at(32 + 0x18);
                 (b.d(0x38).at(32 + 0x18 + 0x38), 32, SUCCESS)
             }
+            PERFORMANCE => match traffic() {
+                Some(t) => whole(t.answer(self.disk)),
+                // As if nobody counted.
+                None => return Some(Err(INVALID_DEVICE_REQUEST)),
+            },
             PARTITION if self.disk => {
                 whole(b.d(0).d(0).q(0).q(self.disk_size()).at(ENTRY))
             }
@@ -286,6 +366,15 @@ mod tests {
         assert!(disk.answer(0x56_0000, &[]).unwrap().is_err() && disk.answer(0x56_0028, &[]).unwrap().is_err());
         assert_eq!(get(volume, 0x56_0000).0.len(), 32);
         assert_eq!((word(&get(disk, 0x2D_1080), 8), word(&get(volume, 0x2D_1080), 8)), (0, 1));
+    }
+
+    #[test]
+    fn traffic_of_the_host_s_disk() {
+        let t = Traffic::parse("  10 1 8 30 20 2 16 40 3 50 70 0 0\n").unwrap();
+        assert_eq!(t, Traffic { reads: [10, 4096, 300_000], writes: [20, 8192, 400_000], waiting: 3, busy: 500_000 });
+        assert_eq!((t.answer(true).0.len(), word(&t.answer(false), 64), Traffic::parse("1 2")), (88, 1, None));
+        let mounts = "1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 0:45 / /r rw - overlay overlay rw,lowerdir=/l,upperdir=/u/p,workdir=/w\n";
+        assert_eq!((upper(mounts, "0:45"), upper(mounts, "8:1"), upper(mounts, "0:4")), (Some("/u/p"), None, None));
     }
 
     #[test]

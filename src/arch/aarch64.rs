@@ -409,6 +409,11 @@ const APC_FRAME: u64 = 0x480;
 pub const EXCEPTION_RECORD_OFFSET: u64 = 0x3B0;
 pub const EXCEPTION_FRAME_SIZE: u64 = 0x450;
 
+/// The processor's clock for the time has nothing to do with its speed.
+pub fn nominal_megahertz() -> Option<u32> {
+    None
+}
+
 /// KUSER_SHARED_DATA.ProcessorFeatures entries that are set.
 pub fn processor_features() -> Vec<usize> {
     features(unsafe { libc::getauxval(libc::AT_HWCAP) })

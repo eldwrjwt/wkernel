@@ -40,6 +40,9 @@ pub struct Kernel {
     /// Set when one of all these may have no user any more.
     pub hive_left: Arc<AtomicBool>,
     pub key_watches: Mutex<Vec<crate::nt::keywatch::Watch>>,
+    /// What processes that are gone have transferred, and how many exceptions programs have got.
+    pub transferred: crate::nt::usage::Transfers,
+    pub exceptions: AtomicU32,
     /// Who offers counter sets.
     pub providers: Mutex<Vec<Arc<crate::nt::counterset::Provider>>>,
     pub trace: Mutex<crate::nt::etw::State>,
@@ -846,6 +849,7 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
         th.held.release(th.tid, *body);
     }
     t.processes.remove(&p.pid);
+    kernel().transferred.add(p.transfers.now());
     if p.resolution.load(Acquire) != 0 {
         kernel().ticker.settle(&t);
     }
@@ -932,6 +936,8 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         images: Mutex::default(),
         shares: Default::default(),
         file_locks: Default::default(),
+        transferred: Default::default(),
+        exceptions: Default::default(),
         next_image: AtomicU64::new(0x3E_0000_0000),
         next_narrow: AtomicU64::new(0x7000_0000),
         next_timer: AtomicU64::new(u64::MAX),
