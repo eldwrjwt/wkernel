@@ -160,6 +160,7 @@ fn notify(cx: &mut Cx, extended: bool) -> Result<Status> {
     let (filter, tree) = (cx.d(7), cx.d(8) & 0xFF != 0);
     let c = io::begin(cx)?;
     let Object::File(f) = c.object.clone() else { return Err(INVALID_PARAMETER) };
+    super::file::needs(c.access, super::rights::file::READ_DATA)?;
     if !f.dir {
         return Err(INVALID_PARAMETER);
     }

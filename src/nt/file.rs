@@ -5,7 +5,9 @@ use super::{
     input,
     io::{self, Call, Device, Request},
     memory::Landing,
-    pipe, put, put_status, redirector, reparse, reply, ustr, watch,
+    pipe, put, put_status, redirector, reparse, reply,
+    rights::{self, file as right},
+    ustr, watch,
 };
 use crate::{
     catalog,
@@ -143,11 +145,25 @@ fn done(iosb: u64, info: u64) -> Result<Status> {
 
 fn flush(cx: &mut Cx, iosb: usize) -> Result<Status> {
     let iosb = cx.a(iosb);
-    match ob::get(cx.a(0))? {
+    let (object, has) = opened(cx.a(0))?;
+    match object {
         Object::Pipe(e) => pipe::flush(cx, &e, iosb),
         Object::Console(e) => condrv::flush(cx, &e, iosb),
+        Object::File(_) => needs(has, right::WRITE).and_then(|()| done(iosb, 0)),
         _ => done(iosb, 0),
     }
+}
+
+/// The object of a handle, and the rights that it has.
+fn opened(h: u64) -> Result<(Object, u32)> {
+    let mut t = ob::tables();
+    let h = t.handle(ob::holder(), h)?;
+    Ok((t.object(h.id).clone(), h.access))
+}
+
+/// Whether a handle to a file has one of these rights, if there are any.
+pub fn needs(has: u32, any: u32) -> Result<()> {
+    if any != 0 && has & any == 0 { super::security::lacks("File", has, any) } else { Ok(()) }
 }
 
 const REDIRECTOR: &str = r"\device\lanmanredirector";
@@ -539,6 +555,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     let write = access & 0x5000_0006 != 0;
     let replace = matches!(disposition, 0 | 4 | 5) && file && !dir;
     let mut maximum = access & 0x0200_0000 != 0;
+    let maximum_of_read_only = maximum && attributes & catalog::READ_ONLY != 0;
     if before.is_some() && file {
         allowed(attributes, given, write && !dir, replace, options)?;
         maximum &= attributes & catalog::READ_ONLY == 0;
@@ -648,7 +665,11 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         }
     }
     let flags = Attributes::read(cx.a(2)).handle();
-    cx.put(0, ob::create_as(Object::File(opened.into()), None, access, flags)?.0);
+    let mut has = super::security::spelled("File", access);
+    if maximum_of_read_only {
+        has &= !(right::WRITE | right::DELETE_CHILD);
+    }
+    cx.put(0, ob::create_as(Object::File(opened.into()), None, has, flags)?.0);
     let info = match (before.is_some(), disposition) {
         (false, _) => 2,
         (true, 0) => 0,
@@ -672,6 +693,7 @@ fn transfer(cx: &mut Cx, write: bool) -> Result<Status> {
             })
         }
         Object::File(f) => {
+            needs(c.access, if write { right::WRITE } else { right::READ_DATA })?;
             let r = transfer_host(cx, &mut c, &f, write);
             if write && r.is_ok() {
                 watch::report(watch::MODIFIED, false, &f.host);
@@ -725,6 +747,7 @@ fn pages(len: usize, page: impl Fn(u64) -> u64) -> Vec<libc::iovec> {
 fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
     let c = io::begin(cx)?.counts_as(write);
     let Object::File(f) = c.object.clone() else { return Err(INVALID_PARAMETER) };
+    needs(c.access, if write { right::WRITE } else { right::READ_DATA })?;
     let (list, len) = (cx.a(5), cx.d(6) as usize);
     let mut v = pages(len, |i| unsafe { vm::read(list + 8 * i) });
     let mut to = vec![];
@@ -971,6 +994,7 @@ fn lock_file(cx: &mut Cx) -> Result<Status> {
     let (key, at_once, exclusive) = (cx.d(7), cx.d(8) & 0xFF != 0, cx.d(9) & 0xFF != 0);
     let c = io::begin(cx)?;
     let Object::File(f) = c.object.clone() else { return Err(INVALID_DEVICE_REQUEST) };
+    needs(c.access, right::READ_DATA | right::WRITE_DATA)?;
     let m = stat(&f)?;
     let l = ByteLock::new(owner(&f), key, start, len, exclusive);
     let locks = &kernel().file_locks;
@@ -1055,7 +1079,8 @@ fn remove(f: &File) -> std::io::Result<PathBuf> {
 fn copy(cx: &mut Cx) -> Result<Status> {
     let c = io::begin_with(cx.a(0), [cx.a(2), 0, 0, cx.a(3)])?;
     let Object::File(from) = c.object.clone() else { return Err(OBJECT_TYPE_MISMATCH) };
-    let to = ob::file(cx.a(1))?;
+    let (Object::File(to), has) = opened(cx.a(1))? else { return Err(OBJECT_TYPE_MISMATCH) };
+    needs(c.access, right::READ_DATA).and_then(|()| needs(has, right::WRITE))?;
     let len = cx.d(4) as usize;
     let (mut i, mut o) = (cx.at::<i64>(5)?, cx.at::<i64>(6)?);
     let (a, b) = (from.fd.as_raw_fd(), to.fd.as_raw_fd());
@@ -1151,13 +1176,17 @@ fn below_drive(path: &str) -> &str {
 }
 
 fn query(cx: &mut Cx) -> Result<Status> {
-    let f = match ob::get(cx.a(0))? {
+    let (object, has) = opened(cx.a(0))?;
+    let f = match object {
         Object::Pipe(e) => return pipe::query(cx, &e),
         Object::Console(e) => return condrv::query(cx, &e),
         Object::File(f) => f,
         _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+    if matches!(class, 4 | 18 | 34 | 35 | STAT | STAT_LX | STAT_BASIC) {
+        needs(has, right::READ_ATTRIBUTES)?;
+    }
     let m = stat(&f)?;
     let pos = f.pos.lock();
     let name = Blob::default().wide(below_drive(&f.path)).0;
@@ -1202,13 +1231,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // Remote protocol, case sensitivity.
         55 => return Err(INVALID_PARAMETER),
         71 => (b.d(0), false),
-        STAT | STAT_BASIC => {
-            const READ_ATTRIBUTES: u32 = 0x80;
-            if !crate::km::is_caller() && ob::tables().handle(ob::holder(), cx.a(0))?.access & READ_ATTRIBUTES == 0 {
-                return Err(ACCESS_DENIED);
-            }
-            (all_of(&place_of(&f), &m, attributes(), class), false)
-        }
+        STAT | STAT_BASIC => (all_of(&place_of(&f), &m, attributes(), class), false),
         58 => {
             let n = super::mount::DEVICE;
             (b.d(2 * n.len() as u32).wide(n), true)
@@ -1239,12 +1262,19 @@ fn set(cx: &mut Cx) -> Result<Status> {
     if matches!(cx.d(4), 30 | 41 | 61) {
         return io::set_information(cx);
     }
-    let f = match ob::get(cx.a(0))? {
+    let (object, has) = opened(cx.a(0))?;
+    let f = match object {
         Object::Pipe(e) => return pipe::set(cx, &e),
         Object::File(f) => f,
         _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+    needs(has, match class {
+        4 => right::WRITE_ATTRIBUTES,
+        10 | 65 | 13 | 64 => rights::DELETE,
+        19 | 20 | 39 => right::WRITE_DATA,
+        _ => rights::NONE,
+    })?;
     let host_ok = |r: i32| if r == 0 { Ok(()) } else { Err(host_error()) };
     match class {
         4 => {
@@ -1376,7 +1406,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             if len < 16 {
                 return Err(INFO_LENGTH_MISMATCH);
             }
-            ob::get_for(cx.a(0), WRITE_ATTRIBUTES)?;
+            needs(has, WRITE_ATTRIBUTES)?;
             return Err(match unsafe { vm::read::<u64>(buf) } {
                 0 => INVALID_PARAMETER,
                 to => match ob::get_for(to, WRITE_ATTRIBUTES)? {
@@ -1404,13 +1434,17 @@ fn set(cx: &mut Cx) -> Result<Status> {
 }
 
 fn volume(cx: &mut Cx) -> Result<Status> {
-    let f = match ob::get(cx.a(0))? {
+    let (object, has) = opened(cx.a(0))?;
+    let f = match object {
         Object::Pipe(_) => return pipe::volume(cx),
         Object::Console(_) => return condrv::volume(cx),
         Object::File(f) => f,
         _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+    if class == 6 {
+        needs(has, right::READ_DATA)?;
+    }
     let m = stat(&f)?;
     let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
     unsafe { libc::fstatvfs(f.fd.as_raw_fd(), &mut v) };
@@ -1471,7 +1505,8 @@ pub fn fits(pattern: &[char], name: &[char]) -> bool {
 }
 
 fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
-    let f = ob::file(cx.a(0))?;
+    let (Object::File(f), has) = opened(cx.a(0))? else { return Err(OBJECT_TYPE_MISMATCH) };
+    needs(has, right::READ_DATA)?;
     if !f.dir {
         return Err(INVALID_PARAMETER);
     }
@@ -1577,8 +1612,11 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
 }
 
 fn control(cx: &mut Cx) -> Result<Status> {
-    let Ok(f) = ob::file(cx.a(0)) else { return Err(INVALID_DEVICE_REQUEST) };
+    let (Object::File(f), has) = opened(cx.a(0))? else { return Err(INVALID_DEVICE_REQUEST) };
     let code = cx.d(5);
+    for right in right::to_control(code) {
+        needs(has, right)?;
+    }
     if f.host.as_os_str() == "/dev/urandom" {
         let (status, n) = super::cng::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);

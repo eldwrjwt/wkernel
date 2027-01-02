@@ -122,9 +122,17 @@ pub const SEC_PARTITION_OWNER_HANDLE: u32 = 0x4_0000;
 
 fn create(cx: &mut Cx) -> Result<Status> {
     let max: u64 = if cx.a(3) == 0 { 0 } else { cx.at(3)? };
-    let file = if cx.a(6) == 0 || cx.d(5) & SEC_PARTITION_OWNER_HANDLE != 0 { None } else { Some(ob::file(cx.a(6))?) };
+    let file = if cx.a(6) == 0 || cx.d(5) & SEC_PARTITION_OWNER_HANDLE != 0 { None } else { Some(file(cx.a(6), cx.d(4))?) };
     let s = make(file, max, cx.d(4), cx.d(5))?;
     super::sync::create(cx, Object::Section(s.into()))
+}
+
+/// The file of a handle that is good for a section with this protection.
+fn file(handle: u64, protect: u32) -> Result<Arc<ob::File>> {
+    match ob::get_for(handle, rights::file::to_section(protect))? {
+        Object::File(f) => Ok(f),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
 }
 
 /// A section of a file, or of memory if there is none.

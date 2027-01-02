@@ -98,6 +98,35 @@ pub mod key {
     pub const NOTIFY: u32 = 0x10;
 }
 
+/// Files and what devices open as such. Of a directory the first three are to list it, and to make
+/// files and directories in it.
+pub mod file {
+    pub const READ_DATA: u32 = 1;
+    pub const WRITE_DATA: u32 = 2;
+    pub const APPEND_DATA: u32 = 4;
+    pub const EXECUTE: u32 = 0x20;
+    pub const DELETE_CHILD: u32 = 0x40;
+    pub const READ_ATTRIBUTES: u32 = 0x80;
+    pub const WRITE_ATTRIBUTES: u32 = 0x100;
+    /// To write anywhere, or only at the end.
+    pub const WRITE: u32 = WRITE_DATA | APPEND_DATA;
+
+    /// What a control code says itself.
+    pub fn to_control(code: u32) -> [u32; 2] {
+        [(code >> 14 & 1) * READ_DATA, (code >> 15 & 1) * WRITE_DATA]
+    }
+    /// For a section with this protection.
+    pub fn to_section(protect: u32) -> u32 {
+        match protect & 0xFF {
+            0x04 => READ_DATA | WRITE_DATA,
+            0x10 => EXECUTE,
+            0x20 | 0x80 => READ_DATA | EXECUTE,
+            0x40 => READ_DATA | WRITE_DATA | EXECUTE,
+            _ => READ_DATA,
+        }
+    }
+}
+
 pub mod directory {
     pub const QUERY: u32 = 1;
     pub const TRAVERSE: u32 = 2;
