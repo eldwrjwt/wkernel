@@ -3,7 +3,7 @@ use super::{Out as _, exports, image};
 use crate::{
     kernel::me,
     nt::{
-        access,
+        access, claims,
         token::{self, Token},
     },
     status::*,
@@ -236,6 +236,15 @@ exports! { TABLE:
     SeImpersonateClientEx(_p: u64, _thread: u64) -> Status { SUCCESS }
     SeSecurityAttributePresent() -> u8 { 0 }
     SeIsParentOfChildAppContainer() -> u8 { 0 }
+    RtlQueryPackageIdentity(t: u64, package: u64, size: u64, app: u64, app_size: u64, packaged: *mut u8) -> Status {
+        let r = unsafe { query_package(t, (package, size), (app, app_size), 0) };
+        r.map_or_else(|e| e, |a| { unsafe { packaged.put(u8::from(a.present & 2 != 0)) }; SUCCESS })
+    }
+    RtlQueryPackageClaims(t: u64, package: u64, size: u64, app: u64, app_size: u64, dynamic: u64, claim: *mut u64, present: *mut u64) -> Status {
+        unsafe { present.put(0) };
+        let r = unsafe { query_package(t, (package, size), (app, app_size), dynamic) };
+        r.map_or_else(|e| e, |a| { unsafe { claim.put(a.claim); present.put(a.present) }; SUCCESS })
+    }
     RtlCapabilityCheck(_t: u64, _name: u64, has: *mut u8) -> Status { unsafe { has.put(0) }; SUCCESS }
     RtlCapabilityCheckForSingleSessionSku(_t: u64, _name: u64, has: *mut u8) -> Status { unsafe { has.put(0) }; SUCCESS }
     RtlCheckTokenMembership(_t: u64, sid: u64, is: *mut u8) -> Status {
@@ -275,6 +284,33 @@ fn subject(context: u64) -> Option<std::sync::Arc<Token>> {
     token_of(if client != 0 { client } else { primary })
 }
 
+/// Which app a token stands for, with its names as text in the buffers whose sizes are given, if
+/// there are any, and its GUID if one is asked for.
+unsafe fn query_package(t: u64, package: (u64, u64), app: (u64, u64), dynamic: u64) -> Result<claims::App> {
+    const BUFFER_OVERFLOW: Status = 0x8000_0005;
+    let t = token_of(t).ok_or(INVALID_PARAMETER)?;
+    let a = claims::app(&t.state.lock().claims).ok_or(NOT_FOUND)?;
+    for ((to, size), text) in [(package, &a.package), (app, &a.app)] {
+        if to == 0 && size == 0 {
+            continue;
+        }
+        if to == 0 || size == 0 {
+            return Err(INVALID_PARAMETER);
+        }
+        let text = [&text[..], &[0]].concat();
+        unsafe {
+            if vm::read::<u64>(size) < 2 * text.len() as u64 {
+                return Err(BUFFER_OVERFLOW);
+            }
+            vm::store(to, &text);
+            vm::write(size, 2 * text.len() as u64);
+        }
+    }
+    if dynamic != 0 {
+        unsafe { vm::write(dynamic, a.dynamic.unwrap_or_default()) };
+    }
+    Ok(a)
+}
 fn token_of(p: u64) -> Option<std::sync::Arc<Token>> {
     let mut t = crate::ob::tables();
     match t.by_body(p).map(|i| t.object(i).clone()) {

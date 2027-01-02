@@ -14,6 +14,8 @@ typedef struct { U64 len; H root; void *name; U64 flags; void *sd; QOS *qos; } O
 typedef struct { U32 n; struct { U32 id, high, attributes; } p[3]; } RIGHTS;
 typedef struct { char pad[0x20]; H in, out, err; char p2[0x60 - 0x38]; USTR image, cmd; } PARAMS;
 typedef struct { char pad[0x20]; PARAMS *params; } PEB;
+typedef struct { USTR name; W kind, zero; U32 flags, n, pad; USTR *values; } CLAIM;
+typedef struct { W version, zero; U32 n; CLAIM *all; } CLAIMS;
 typedef struct { U64 len; H process, thread; U64 cid[2]; char image[0x80]; } MADE;
 #define API __declspec(dllimport)
 API NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
@@ -26,6 +28,8 @@ API NT NtFilterToken(H, U32, void *, void *, void *, H *);
 API NT NtAdjustPrivilegesToken(H, U32, void *, U32, void *, U32 *);
 API NT NtSetInformationToken(H, U32, void *, U32);
 API NT NtQueryInformationToken(H, U32, void *, U32, U32 *);
+API NT NtQuerySecurityAttributesToken(H, USTR *, U32, void *, U32, U32 *);
+API NT NtCreateLowBoxToken(H *, H, U32, OA *, void *, U32, void *, U32, H *);
 API NT NtSetInformationThread(H, U32, void *, U32);
 API NT NtImpersonateThread(H, H, QOS *);
 API NT NtSetInformationProcess(H, U32, void *, U32);
@@ -43,8 +47,8 @@ API int _snprintf(char *, U64, const char *, ...);
 #define ME ((H)-1)
 #define HERE ((H)-2)
 #define ALL 0xF01FF
-enum { DENIED = 0xC0000022, REFUSED = 0xC0000061, BAD_TYPE = 0xC00000A8, BAD_LEVEL = 0xC00000A5, MISSING = 0x106 };
-enum { LEVEL = 9, SESSION = 12, ORIGIN = 17, UI_ACCESS = 26, INTEGRITY = 25 };
+enum { DENIED = 0xC0000022, REFUSED = 0xC0000061, BAD_TYPE = 0xC00000A8, BAD_LEVEL = 0xC00000A5, MISSING = 0x106, NOT_THERE = 0xC0000225, COLLISION = 0xC0000035 };
+enum { LEVEL = 9, SESSION = 12, ORIGIN = 17, UI_ACCESS = 26, INTEGRITY = 25, CLAIMED = 39 };
 static H out, self; static PEB *peb; static int bad;
 static void say(const char *f, U64 a, U64 b, U64 c) {
   char s[200]; IOSB io; int n = _snprintf(s, sizeof s, f, a, b, c);
@@ -77,6 +81,22 @@ static NT child(H token, MADE *m) {
   ((PARAMS *)params)->out = out; ((PARAMS *)params)->in = self;
   return RtlCreateUserProcess(&image, 0x40, params, 0, 0, 0, 1, 0, token, m);
 }
+// Says of a token which app it is for.
+#define TEXT(s) {sizeof s - 2, sizeof s, s}
+static USTR app_name = TEXT(L"WIN://SYSAPPID");
+static NT name_app(H token) {
+  static USTR values[3] = {TEXT(L"Some.Package_1.0.0.0_x64__abc"), TEXT(L"App"), TEXT(L"Some.Package_abc")};
+  CLAIM c = {app_name, 3, 0, 0, 3, 0, values}; CLAIMS all = {1, 0, 1, &c}; U32 add = 2; void *both[2] = {&all, &add};
+  return NtSetInformationToken(token, CLAIMED, both, 16);
+}
+// Whether a token has that, with all three values.
+static U32 named(H token) {
+  static U64 buf[128]; CLAIMS *all = (CLAIMS *)buf; U32 n; NT r = NtQuerySecurityAttributesToken(token, &app_name, 1, buf, sizeof buf, &n);
+  if (r) return r;
+  if (!all->n) return NOT_THERE;
+  IS(all->n, 1); IS(all->all->n, 3); IS(all->all->values[1].len, 6); IS(all->all->values[1].s[2], 'p');
+  return 0;
+}
 // What whoever holds no privilege is refused, whatever he has got hold of.
 static void plainly(H mine) {
   H t; U32 v = 1; U64 w = 1; struct { H token, thread; } p = {mine, 0};
@@ -84,6 +104,7 @@ static void plainly(H mine) {
   IS(NtSetInformationToken(mine, SESSION, &v, 4), REFUSED);
   IS(NtSetInformationToken(mine, ORIGIN, &w, 8), REFUSED);
   IS(NtSetInformationToken(mine, UI_ACCESS, &v, 4), REFUSED);
+  IS(name_app(mine), REFUSED);
   IS(integrity(mine, high), REFUSED); IS(integrity(mine, medium), 0);
   IS(NtSetInformationProcess(ME, 24, &v, 4), REFUSED);
 }
@@ -112,6 +133,25 @@ static void as_user(void) {
   IS(child(t, &m), 0); IS(NtTerminateProcess(m.process, 0), 0);
 }
 
+// A process for an app gets its token's attributes, also in an app container.
+static U32 passed(H token) {
+  MADE m; H its; U32 has;
+  IS(child(token, &m), 0);
+  IS(NtOpenProcessToken(m.process, 8, &its), 0); has = named(its); NtClose(its);
+  IS(NtTerminateProcess(m.process, 0), 0);
+  return has;
+}
+static void apps(H mine) {
+  static U32 package[] = {0x801, 0x0F000000, 2, 1, 2, 3, 4, 5, 6, 7}; H t, box;
+  OA none = {48};
+  IS(NtDuplicateToken(mine, ALL, &none, 0, 1, &t), 0);
+  IS(named(t), NOT_THERE); IS(passed(t), NOT_THERE);
+  IS(name_app(t), 0); IS(named(t), 0); IS(name_app(t), COLLISION);
+  IS(passed(t), 0);
+  IS(NtCreateLowBoxToken(&box, t, ALL, &none, package, 0, 0, 0, 0), 0);
+  IS(passed(box), 0);
+}
+
 void start(void) {
   peb = RtlGetCurrentPeb();
   out = peb->params->out;
@@ -130,6 +170,7 @@ void start(void) {
   IS(NtOpenProcessToken(ME, ALL, &mine), 0);
   IS(NtSetInformationToken(primary, SESSION, &(U32){0}, 4), 0); IS(integrity(primary, high), 0); IS(integrity(primary, medium), 0);
   IS(NtSetInformationToken(primary, ORIGIN, &(U64){0x3E7}, 8), 0); IS(NtQueryInformationToken(primary, ORIGIN, now, 8, &n), 0); IS(now[0], 0x3E7);
+  apps(mine);
   // A privilege that was removed does not come back.
   IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), 0); r.p[0].attributes = 2;
   IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), MISSING);

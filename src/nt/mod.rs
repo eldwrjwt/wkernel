@@ -24,6 +24,7 @@ pub mod follow;
 pub mod wfp;
 pub mod wnf;
 pub mod wmi;
+pub mod claims;
 pub mod cng;
 pub mod counterset;
 pub mod etw;

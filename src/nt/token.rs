@@ -1,7 +1,9 @@
 //! Access tokens. They describe who a process is. Nobody gets to be somebody else without the
 //! privilege for it.
 use super::{
-    Attributes, Blob, Cx, Handler, put, reply,
+    Attributes, Blob, Cx, Handler,
+    claims::{self, Claim},
+    put, reply,
     rights::{self, NONE, token as right},
 };
 use crate::{
@@ -105,6 +107,7 @@ pub struct State {
     pub owner: Sid,
     pub group: Sid,
     pub dacl: Vec<u8>,
+    pub claims: Vec<Claim>,
 }
 
 impl Token {
@@ -321,6 +324,7 @@ impl Token {
                 dacl: acl(&[(&user, 0x1000_0000), (&admins, 0xA002_0000)]),
                 owner: admins,
                 group: user.clone(),
+                claims: vec![],
             }),
             user,
             kind: 1,
@@ -345,6 +349,7 @@ impl Token {
             dacl: acl(&[(&user, 0x1000_0000)]),
             owner: user.clone(),
             group: user.clone(),
+            claims: vec![],
         };
         Token { logon: 0x3E6, user, state: Mutex::new(state), kind: 2, level: 2, ..Token::system() }
     }
@@ -364,6 +369,19 @@ impl Token {
             parent: self.parent,
             origin: AtomicU64::new(self.origin.load(Relaxed)),
         }
+    }
+    /// One for a new process, which gets what may be inherited and what tells it from others.
+    pub fn of_new_process(&self, protection: u8) -> Token {
+        static NUMBER: AtomicU64 = AtomicU64::new(1);
+        let new = Token { trust: protection, ..self.copy(1, 0) };
+        // As with LUIDs, the process that counts is part of the number.
+        let pid = if crate::kernel::in_guest() { me().pid } else { 0 };
+        let number = u64::from(pid) << 20 | NUMBER.fetch_add(1, Relaxed);
+        let mut s = new.state.lock();
+        s.claims.retain(|c| c.flags & claims::NOT_INHERITED == 0);
+        s.claims.push(Claim::of_process(number, new_luid()));
+        drop(s);
+        new
     }
     /// The same for a process with this protection, which may need one of its own.
     pub fn of_process(self: Arc<Token>, protection: u8) -> Arc<Token> {
@@ -550,9 +568,9 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
         // Groups of the device.
         37 | 38 => b.d(0).d(0),
         41 => trust(t.trust).map_or(b.q(0), |s| pointed(&s)),
-        // Claims of the user and the device, security attributes: none. Whether what is denied is
-        // only noted: no.
-        33 | 34 | 39 => b.w(1).w(0).d(0).q(0),
+        39 => claims::write(&s.claims.iter().collect::<Vec<_>>(), buf),
+        // Claims of the user and the device: none. Whether what is denied is only noted: no.
+        33 | 34 => b.w(1).w(0).d(0).q(0),
         50 => b.d(0),
         // No isolation of BaseNamedObjects.
         44 => b.q(0).q(0),
@@ -623,7 +641,7 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
         id: new_luid(),
         logon: cx.at(4)?,
         user,
-        state: Mutex::new(State { groups, privileges, integrity, session: 0, owner, group, dacl }),
+        state: Mutex::new(State { groups, privileges, integrity, session: 0, owner, group, dacl, claims: vec![] }),
         kind: cx.d(3),
         level: 2,
         source: cx.at(last + 3)?,
@@ -721,16 +739,30 @@ pub const TABLE: &[(&str, Handler)] = &[
             17 => t.origin.store(v, Relaxed),
             19 if v == 0 => return Err(INFO_LENGTH_MISMATCH),
             19 => t.link(&*get(v, NONE)?)?,
+            39 if cx.d(3) < 16 || cx.a(2) == 0 => return Err(INFO_LENGTH_MISMATCH),
+            39 => {
+                let (anew, changes) = claims::read(cx.a(2))?;
+                if !effective().has(SE_TCB) {
+                    return Err(PRIVILEGE_NOT_HELD);
+                }
+                let mut s = t.state.lock();
+                s.claims = claims::change(if anew { &[] } else { &s.claims }, changes)?;
+            }
             c => note!("token class {c} is ignored"),
         }
         Ok(SUCCESS)
     }),
     ("NtQuerySecurityAttributesToken", |cx| {
-        // No token has any here. Who asks for some by name takes this for an ordinary answer.
-        if cx.d(2) != 0 {
-            return Err(NOT_FOUND);
-        }
-        reply(cx.a(3), cx.d(4), cx.a(5), &Blob::default().w(1).w(0).d(0).q(0).0).map_err(|_| BUFFER_TOO_SMALL)
+        let (t, buf, len) = (get(cx.a(0), right::QUERY)?, cx.a(3), cx.d(4));
+        let names = claims::names(cx.a(1), cx.d(2))?;
+        let s = t.state.lock().clone();
+        // All that are asked for must be there, unless the token has none of any name.
+        let all: Vec<&Claim> = if names.is_empty() || s.claims.is_empty() {
+            s.claims.iter().collect()
+        } else {
+            names.iter().map(|n| s.claims.iter().find(|c| c.is(n)).ok_or(NOT_FOUND)).collect::<Result<_>>()?
+        };
+        reply(buf, len, cx.a(5), &claims::write(&all, buf).0).map_err(|_| BUFFER_TOO_SMALL)
     }),
     ("NtAdjustPrivilegesToken", |cx| {
         const ENABLED: u32 = 2;

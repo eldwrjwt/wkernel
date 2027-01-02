@@ -581,7 +581,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         h.inspect(|h| t.hold(h.id))
     };
     // Each process has a token of its own.
-    let token = Arc::new(token.copy(1, 0));
+    let token = Arc::new(token.of_new_process(protection));
     const CREATE_SESSION: u32 = 0x80;
     if pflags & CREATE_SESSION != 0 {
         let n = kernel().next_session.fetch_add(1, Relaxed);
@@ -600,7 +600,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         suspended: true,
         session,
         protection,
-        token: token.of_process(protection),
+        token,
         params: Box::new(move || place(block, params, env, standard)),
     };
     let (p, t) = kernel::spawn(plan)?;

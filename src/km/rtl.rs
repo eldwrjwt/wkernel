@@ -268,8 +268,6 @@ exports! { TABLE:
         edition.is_some().into()
     }
     RtlIsFunctionalityAvailable() -> u8 { 0 }
-    RtlQueryPackageIdentity() -> Status { NOT_FOUND }
-    RtlQueryPackageClaims() -> Status { NOT_FOUND }
     RtlSetSystemGlobalData() -> Status { SUCCESS }
     RtlConvertHostPerfCounterToPerfCounter(v: u64, _s: u64, _o: u64, out: *mut u64) -> Status { unsafe { out.put(v) }; SUCCESS }
     ExGetFirmwareType() -> u32 { 2 }
