@@ -54,8 +54,11 @@ static void sizes(void) {
   IS(ask(INTERRUPTS, 8), SHORT); IS(size, n * 24); IS(ask(INTERRUPTS, n * 24), 0); IS(U(12) != 0, 1);
   IS(ask(IDLE, 8), SHORT); IS(size, n * 48); IS(ask(IDLE, n * 48), 0); IS(Q(0) != 0, 1);
   IS(ask(PAGE_FILES, sizeof out), 0); IS(ask(REGISTRY, 16), 0); IS(size, 16); IS(U(0), ~0u);
-  // Data cannot be executed, in 32-bit programs neither.
-  IS(ask(PROCESSOR, 12), 0); IS(U(8) & 0xA0000000, 0xA0000000);
+  IS(ask(PROCESSOR, 12), 0);
+#ifdef __x86_64__
+  // Data cannot be executed, in 32-bit programs neither. On ARM64 these bits are not known.
+  IS(U(8) & 0xA0000000, 0xA0000000);
+#endif
 }
 
 // The block of WMI that the performance counters of disks are made of has a node for each device.
