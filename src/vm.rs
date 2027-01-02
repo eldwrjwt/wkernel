@@ -2,7 +2,10 @@
 use crate::status::*;
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::*},
+    },
     mem::{ManuallyDrop, MaybeUninit},
     ops::Range,
 };
@@ -146,6 +149,9 @@ pub struct Vm {
     pub fresh: Vec<u64>,
     /// There is a 32-bit program: addresses are looked for from the lowest.
     low: bool,
+    /// Where the bitmap is of pages with code for the processor, in a process whose program is
+    /// translated.
+    pub native_code: u64,
 }
 
 pub fn align_up(v: u64, a: u64) -> u64 {
@@ -234,6 +240,30 @@ impl Vm {
     /// Makes this the address space of a 32-bit program.
     pub fn set_low(&mut self) {
         self.low = true;
+    }
+    /// Tells the translator, if there is one, whether these pages have code for the processor.
+    pub fn set_native(&self, addr: u64, size: u64, native: bool) {
+        if self.native_code == 0 {
+            return;
+        }
+        let (mut page, end) = (addr / PAGE, (addr + size).div_ceil(PAGE));
+        while page < end {
+            let (first, n) = (page % 64, (64 - page % 64).min(end - page));
+            let bits = u64::MAX >> (64 - n) << first;
+            let word = unsafe { &*((self.native_code + page / 64 * 8) as *const AtomicU64) };
+            // What is as it should be is not written to: most of the bitmap never gets memory.
+            if native {
+                word.fetch_or(bits, AcqRel);
+            } else if word.load(Acquire) & bits != 0 {
+                word.fetch_and(!bits, AcqRel);
+            }
+            page += n;
+        }
+    }
+    /// The same the other way round.
+    pub fn is_native(&self, addr: u64) -> bool {
+        let bit = addr / PAGE;
+        addr < GUEST_END && unsafe { read::<u64>(self.native_code + bit / 64 * 8) } >> (bit % 64) & 1 != 0
     }
     /// The highest address for what the kernel makes for the program itself.
     pub fn highest(&self) -> u64 {
@@ -416,6 +446,7 @@ impl Vm {
         }
         let size = if size == 0 { r.size } else { size };
         self.cut(addr, size)?;
+        self.set_native(addr, size, false);
         unsafe { libc::munmap(addr as *mut _, size as usize) };
         Ok((addr, size))
     }
@@ -474,6 +505,7 @@ impl Vm {
             self.decommit(addr, size)?;
         }
         self.cut(addr, size)?;
+        self.set_native(addr, size, false);
         let pages = Pages::new((size / PAGE) as usize);
         let placeholder = Placeholder::Empty;
         self.regions.insert(addr, Region { size, protect: PAGE_NOACCESS, kind: MEM_PRIVATE, pages, file: None, holds: None, written: None, placeholder });
@@ -860,6 +892,24 @@ mod tests {
         assert_eq!(vm.highest_free(PAGE, limit, 0x100_0000), Ok(0x7F00_0000));
         assert_eq!(vm.highest_free(limit, limit, 0), Err(NO_MEMORY));
         vm.release(at, 0).unwrap();
+    }
+
+    #[test]
+    fn pages_with_native_code() {
+        let map = [0u64; 4];
+        let mut vm = Vm { native_code: map.as_ptr() as u64, ..Vm::default() };
+        let pages = |vm: &Vm| (0..256).filter(|p| vm.is_native(p * PAGE)).collect::<Vec<_>>();
+        // Over two words, and a part of a page is one.
+        vm.set_native(62 * PAGE + 8, 68 * PAGE, true);
+        assert_eq!(pages(&vm), (62..131).collect::<Vec<_>>());
+        vm.set_native(63 * PAGE, 65 * PAGE, false);
+        assert_eq!(pages(&vm), [62, 128, 129, 130]);
+        vm.set_native(0, 256 * PAGE, false);
+        assert_eq!(pages(&vm), []);
+        assert!(!vm.is_native(GUEST_END));
+        // Without a translator nobody asks, and nothing is written.
+        vm.native_code = 0;
+        vm.set_native(0, PAGE, true);
     }
 
     #[test]

@@ -29,7 +29,8 @@ pub fn set_slow() {
 /// Prepares the code of an image that is laid out in memory. Which sections have changed.
 pub fn rewrite(pe: &crate::pe::Pe, image: &mut [u8]) -> Vec<usize> {
     let mut changed = vec![];
-    if SLOW.load(Relaxed) || pe.machine != arch::MACHINE {
+    // Of an image for translated programs the parts for the processor have such stubs, too.
+    if SLOW.load(Relaxed) || pe.machine != arch::MACHINE && pe.native.is_empty() {
         return changed;
     }
     // IMAGE_SCN_MEM_EXECUTE

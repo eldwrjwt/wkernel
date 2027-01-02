@@ -39,6 +39,10 @@ pub struct Pe {
     pub managed: Option<u32>,
     pub dirs: Vec<(u32, u32)>,
     pub sections: Vec<Section>,
+    /// What differs from the file, before it is relocated: where, how many bytes, and which.
+    pub changes: Vec<(u32, u8, u64)>,
+    /// Where there is code for the processor in an image for x64: starts and ends.
+    pub native: Vec<(u32, u32)>,
 }
 
 pub fn rd<const N: usize>(b: &[u8], off: usize) -> Result<[u8; N]> {
@@ -118,7 +122,119 @@ impl Pe {
             loader_flags: r32(b, tail)?,
             dirs,
             sections,
+            changes: vec![],
+            native: vec![],
         })
+    }
+
+    /// What the image is in an x64 process on another processor (ARM64X), and where it has code for
+    /// that processor then. None if it is the same in all.
+    pub fn for_x64(&self, file: &[u8]) -> Result<Option<Pe>> {
+        let mut m = self.raw(file);
+        let mut pe = self.clone();
+        pe.changes = self.differences(&m).unwrap_or_default();
+        pe.change(&mut m)?;
+        if !pe.changes.is_empty() {
+            let new = Pe::parse(&m)?;
+            pe = Pe { managed: self.managed, changes: pe.changes, ..new };
+        }
+        pe.native = pe.native_code(&m).unwrap_or_default();
+        Ok((!pe.changes.is_empty() || !pe.native.is_empty()).then_some(pe))
+    }
+
+    /// The load configuration: where it is and its size.
+    fn load_config(&self, m: &[u8]) -> Result<(usize, usize)> {
+        let at = self.dirs.get(10).filter(|d| d.1 != 0 && !self.narrow).ok_or(INVALID_IMAGE_FORMAT)?.0 as usize;
+        Ok((at, r32(m, at)? as usize))
+    }
+
+    /// The changes for x64 in the table of dynamic relocations, which the load configuration names.
+    fn differences(&self, m: &[u8]) -> Result<Vec<(u32, u8, u64)>> {
+        const ARM64X: u64 = 6;
+        let (config, size) = self.load_config(m)?;
+        let mut all = vec![];
+        if size < 0xE6 {
+            return Ok(all);
+        }
+        let (at, section) = (r32(m, config + 0xE0)? as usize, r16(m, config + 0xE4)? as usize);
+        let Some(s) = section.checked_sub(1).and_then(|i| self.sections.get(i)) else { return Ok(all) };
+        let table = s.rva as usize + at;
+        if r32(m, table)? != 1 {
+            return Ok(all);
+        }
+        let (mut p, end) = (table + 8, table + 8 + r32(m, table + 4)? as usize);
+        while p + 12 <= end {
+            let (symbol, len) = (r64(m, p)?, r32(m, p + 8)? as usize);
+            p += 12;
+            if symbol == ARM64X {
+                self.blocks(m, p, p + len, &mut all)?;
+            }
+            p += len;
+        }
+        Ok(all)
+    }
+    /// Blocks of such changes, one for each page. An entry has an offset in the page, what to do, and
+    /// how many bytes that concerns; the bytes may follow.
+    fn blocks(&self, m: &[u8], mut p: usize, end: usize, all: &mut Vec<(u32, u8, u64)>) -> Result<()> {
+        while p + 8 <= end {
+            let (page, len) = (r32(m, p)?, r32(m, p + 4)? as usize);
+            if len < 8 {
+                break;
+            }
+            let (mut e, stop) = (p + 8, p + len);
+            while e + 2 <= stop {
+                let v = r16(m, e)?;
+                e += 2;
+                // Only fills the block up.
+                if v == 0 {
+                    continue;
+                }
+                let (at, arg) = (page.saturating_add((v & 0xFFF).into()), v >> 14);
+                let size = 1usize << arg;
+                all.push(match v >> 12 & 3 {
+                    0 => (at, size as u8, 0),
+                    1 => {
+                        let mut new = [0; 8];
+                        new[..size].copy_from_slice(m.get(e..e + size).ok_or(INVALID_IMAGE_FORMAT)?);
+                        e += size.next_multiple_of(2);
+                        (at, size as u8, u64::from_le_bytes(new))
+                    }
+                    2 => {
+                        let by = u32::from(r16(m, e)?) * if arg & 2 != 0 { 8 } else { 4 };
+                        e += 2;
+                        let old = r32(m, at as usize)?;
+                        (at, 4, if arg & 1 != 0 { old.wrapping_sub(by) } else { old.wrapping_add(by) }.into())
+                    }
+                    _ => return Err(INVALID_IMAGE_FORMAT),
+                });
+            }
+            p += len;
+        }
+        Ok(())
+    }
+
+    /// Where the description of an image with code of two kinds is.
+    fn hybrid(&self, m: &[u8]) -> Result<usize> {
+        let (config, size) = self.load_config(m)?;
+        let at = if size < 0xD0 { 0 } else { r64(m, config + 0xC8)? };
+        at.checked_sub(self.base).filter(|_| at != 0).map(|a| a as usize).ok_or(INVALID_IMAGE_FORMAT)
+    }
+    fn native_code(&self, m: &[u8]) -> Result<Vec<(u32, u32)>> {
+        const KIND: u32 = 3;
+        const ARM64EC: u32 = 1;
+        let d = self.hybrid(m)?;
+        let (map, n) = (r32(m, d + 4)? as usize, r32(m, d + 8)? as usize);
+        let all: Vec<_> = (0..n).map(|i| Ok((r32(m, map + 8 * i)?, r32(m, map + 8 * i + 4)?))).collect::<Result<_>>()?;
+        let here = all.iter().filter(|c| c.0 & KIND == ARM64EC).map(|c| (c.0 & !KIND, (c.0 & !KIND).saturating_add(c.1)));
+        Ok(here.filter(|c| c.1 <= self.image_size).collect())
+    }
+    /// The exports of such an image with the addresses of the code for the processor, where there is
+    /// some: what it exports to x64 is code of that kind that leads there.
+    pub fn native_exports(&self, m: &[u8]) -> Result<Vec<(String, u32)>> {
+        let d = self.hybrid(m)?;
+        let (table, n) = (r32(m, d + 16)? as usize, r32(m, d + 52)? as usize);
+        let to: std::collections::HashMap<_, _> = (0..n).map(|i| Ok((r32(m, table + 8 * i)?, r32(m, table + 8 * i + 4)?))).collect::<Result<_>>()?;
+        Ok(self.exports(m)?.into_iter().map(|(name, at)| (name, *to.get(&at).unwrap_or(&at))).collect())
     }
 
     /// Whether it is .NET code without a word for a processor, in a file for 32 bits that may run
@@ -136,12 +252,17 @@ impl Pe {
 
     /// The image as it lies in memory at `base`, relocated.
     pub fn layout(&self, file: &[u8], base: u64) -> Result<Vec<u8>> {
+        let mut m = self.raw(file);
+        self.relocate(&mut m, base)?;
+        Ok(m)
+    }
+    /// The same with nothing changed.
+    fn raw(&self, file: &[u8]) -> Vec<u8> {
         let mut m = vec![0u8; self.image_size as usize];
         for (rva, raw, len) in self.parts(file.len()) {
             m[rva..rva + len].copy_from_slice(&file[raw..raw + len]);
         }
-        self.relocate(&mut m, base)?;
-        Ok(m)
+        m
     }
 
     /// What of a file of this length goes where: offsets in the image and in the file, and
@@ -158,16 +279,26 @@ impl Pe {
         .collect()
     }
 
+    /// Puts in what differs from the file. Which pages have changed.
+    fn change(&self, m: &mut [u8]) -> Result<Vec<usize>> {
+        for &(at, n, v) in &self.changes {
+            let (at, n) = (at as usize, usize::from(n));
+            m.get_mut(at..at + n).ok_or(INVALID_IMAGE_FORMAT)?.copy_from_slice(&v.to_le_bytes()[..n]);
+        }
+        Ok(self.changes.iter().flat_map(|c| [c.0 as usize / PAGE, (c.0 as usize + usize::from(c.1) - 1) / PAGE]).collect())
+    }
+
     /// Makes an image laid out in memory one for `base`. Which pages have changed, by number,
     /// some of them more than once.
     pub fn relocate(&self, m: &mut [u8], base: u64) -> Result<Vec<usize>> {
         let delta = base.wrapping_sub(self.base);
+        let mut changed = self.change(m)?;
         if delta == 0 {
-            return Ok(vec![]);
+            return Ok(changed);
         }
         let field = if self.narrow { 4 } else { 8 };
         m[self.base_field..self.base_field + field].copy_from_slice(&base.to_le_bytes()[..field]);
-        let mut changed = vec![self.base_field / PAGE];
+        changed.push(self.base_field / PAGE);
         let Some(&(rva, size)) = self.dirs.get(5).filter(|d| d.1 != 0) else {
             // IMAGE_FILE_RELOCS_STRIPPED
             return if self.characteristics & 1 != 0 { Err(INVALID_IMAGE_FORMAT) } else { Ok(changed) };
@@ -245,14 +376,8 @@ impl Pe {
 mod tests {
     use super::*;
 
-    #[test]
-    fn finds_a_resource() {
-        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-        let dir = |id: u32, to: u32| [0, 0, 0, 1 << 16, id, to];
-        // Of type 24 there is number 1, in English.
-        let tree = [&dir(24, 0x8000_0018)[..], &dir(1, 0x8000_0030), &dir(0x409, 0x48), &[0x58, 4, 0, 0, 7]].concat();
-        let mut m = words(&tree);
-        let pe = |root, size| Pe {
+    fn empty() -> Pe {
+        Pe {
             machine: 0,
             stamp: 0,
             characteristics: 0,
@@ -272,9 +397,57 @@ mod tests {
             base_field: 0,
             narrow: false,
             managed: None,
-            dirs: vec![(0, 0), (0, 0), (root, size)],
+            dirs: vec![],
             sections: vec![],
-        };
+            changes: vec![],
+            native: vec![],
+        }
+    }
+
+    #[test]
+    fn another_image_for_x64() {
+        // A page with the load configuration, one with the table of changes, one that they are for.
+        let mut m = vec![0u8; 0x3000];
+        let mut put = |at: usize, b: &[u8]| m[at..at + b.len()].copy_from_slice(b);
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        put(0, &words(&[0x140]));
+        put(0xC8, &0x1_0000_0200u64.to_le_bytes());
+        put(0xE0, &words(&[0x10, 1]));
+        // Code of all three kinds, and some that would be behind the end.
+        put(0x200, &words(&[2, 0x300, 4]));
+        put(0x300, &words(&[0x1000, 0x100, 0x1101, 0x80, 0x1202, 0x100, 0x2FF1, 0x100]));
+        // One table for something else, then the one that counts: bytes to clear, others to put in,
+        // and an offset to add to and to take from. Its block is filled up.
+        put(0x1010, &words(&[1, 12 + 4 + 12 + 32, 3, 0, 4, 9, 6, 0, 32, 0x2000, 32]));
+        let entries = [0x8010u16, 0x5021, 0xBBAA, 0xD030, 1, 2, 3, 4, 0x2040, 2, 0xE044, 3];
+        put(0x103C, &entries.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<u8>>());
+        put(0x2040, &words(&[100, 100]));
+        let section = Section { name: String::new(), rva: 0x1000, vsize: 0x1000, raw: 0, raw_size: 0, flags: 0 };
+        let mut pe = Pe { base: 0x1_0000_0000, image_size: 0x3000, dirs: vec![(0, 0); 16], sections: vec![section], ..empty() };
+        assert!(pe.differences(&m).is_err());
+        pe.dirs[10] = (0, 0x140);
+        let all = vec![(0x2010, 4, 0), (0x2021, 2, 0xBBAA), (0x2030, 8, 0x4_0003_0002_0001), (0x2040, 4, 108), (0x2044, 4, 76)];
+        assert_eq!(pe.differences(&m), Ok(all.clone()));
+        assert_eq!(pe.native_code(&m), Ok(vec![(0x1100, 0x1180)]));
+        m[0x2010..0x2018].fill(7);
+        pe.changes = all;
+        assert_eq!(pe.change(&mut m), Ok(vec![2; 10]));
+        assert_eq!(m[0x2010..0x2018], [0, 0, 0, 0, 7, 7, 7, 7]);
+        assert_eq!(m[0x2020..0x2024], [0, 0xAA, 0xBB, 0]);
+        assert_eq!((r64(&m, 0x2030), r32(&m, 0x2040), r32(&m, 0x2044)), (Ok(0x4_0003_0002_0001), Ok(108), Ok(76)));
+        // Outside of the image nothing is changed.
+        pe.changes = vec![(0x2FFE, 4, 0)];
+        assert!(pe.change(&mut m).is_err());
+    }
+
+    #[test]
+    fn finds_a_resource() {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let dir = |id: u32, to: u32| [0, 0, 0, 1 << 16, id, to];
+        // Of type 24 there is number 1, in English.
+        let tree = [&dir(24, 0x8000_0018)[..], &dir(1, 0x8000_0030), &dir(0x409, 0x48), &[0x58, 4, 0, 0, 7]].concat();
+        let mut m = words(&tree);
+        let pe = |root, size| Pe { dirs: vec![(0, 0), (0, 0), (root, size)], ..empty() };
         assert_eq!(pe(0, 0x58).resource(&m, 24, 1), Some((0x58, 4)));
         assert_eq!(pe(0, 0x58).resource(&m, 24, 2), None);
         assert_eq!(pe(0, 0x58).resource(&m, 3, 1), None);

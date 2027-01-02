@@ -33,7 +33,7 @@ const NTDLL: &str = r"\??\C:\Windows\System32\ntdll.dll";
 static SYSTEM: OnceLock<(Arc<Image>, HashMap<String, u32>)> = OnceLock::new();
 
 pub fn ntdll_export(name: &str) -> Option<u64> {
-    let rva = *SYSTEM.get()?.1.get(name)?;
+    let rva = if nt::hybrid::here() { nt::hybrid::ntdll_export(name)? } else { *SYSTEM.get()?.1.get(name)? };
     Some(me().ntdll.load(Relaxed) + u64::from(rva))
 }
 
@@ -49,6 +49,7 @@ pub fn prepare() -> Result<()> {
     crate::km::init()?;
     let _ = SYSTEM.set((image.clone(), image.pe.exports(&mem)?.into_iter().collect()));
     nt::narrow::prepare();
+    nt::hybrid::prepare(&image, &file)?;
     shared_data()?;
     nt::etw::at_boot();
     Ok(())
@@ -438,6 +439,9 @@ fn new_peb(image: u64, pe: &Pe, params: u64) -> Result<u64> {
     if nt::narrow::here() {
         nt::narrow::fill_peb(peb)?;
     }
+    if nt::hybrid::here() {
+        nt::hybrid::fill_peb(peb)?;
+    }
     Ok(peb)
 }
 
@@ -456,6 +460,7 @@ pub fn populate(plan: Plan) -> Result<(arch::Start, u64)> {
         return Ok((arch::Start { pc: 0, sp: 0, args: [0; 2], teb }, 0));
     }
     nt::narrow::begin(&plan.exe)?;
+    nt::hybrid::begin(&plan.exe)?;
     let (image, _) = section::map_fresh(&section::image(&plan.host)?, &plan.path)?;
     let system = &SYSTEM.get().ok_or(UNSUCCESSFUL)?.0;
     let (ntdll, _) = section::map_fresh(system, NTDLL)?;

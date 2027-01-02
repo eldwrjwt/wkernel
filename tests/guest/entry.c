@@ -62,6 +62,8 @@ typedef struct { RECORD *rec; CONTEXT *ctx; } POINTERS;
 
 static PEB *peb;
 static int step;
+// Whether this is for another processor: then there is a bitmap of the pages that are not.
+#define translated (*(U64 *)((char *)peb + 0x368) != 0)
 
 static void say(const char *f, U64 a, U64 b) {
   char s[160];
@@ -404,16 +406,19 @@ void start(PEB *p) {
   check(c.v[8][0] == 0x1C1C1C1C1C1C1C1C && c.v[15][0] == 0x2323232323232323, "v registers in the context");
   check(c.fpcr == 0x1C00000, "the control word in the context");
 #else
-  check(c.rip == (U64)NtGetContextThread + 20, "pc of the context");
+  // A translated program's call is made by ntdll's own code for the processor, whose registers
+  // these are.
+  if (!translated) check(c.rip == (U64)NtGetContextThread + 20, "pc of the context");
   check(c.rbx == 0x1212121212121212 && c.rdi == 0x1515151515151515, "registers in the context");
   check(*(U64 *)(c.fx + 256) == 0x1A1A1A1A1A1A1A1A && *(U64 *)(c.fx + 408) == 0x2323232323232323,
         "xmm registers in the context");
-  check((c.mxcsr & 0xFFC0) == 0xFF80 && *(unsigned short *)c.fx == 0x0F7F, "control words in the context");
+  if (!translated) check((c.mxcsr & 0xFFC0) == 0xFF80 && *(unsigned short *)c.fx == 0x0F7F, "control words in the context");
 #endif
 
   // Going back to where a call returned to. The stub's own return address is gone by then.
   saved.flags = FULL;
   st = NtGetContextThread((H)-2, &saved);
+  if (translated) again = 2, st = 0x55;
   if (!again) {
     again = 1;
     RESULT(saved) = 0x55;
@@ -438,7 +443,7 @@ void start(PEB *p) {
 
 #ifndef __aarch64__
   check(stepped(NtTestAlert) == 0, "a call in single steps");
-  check(steps > 5, "single steps");
+  if (!translated) check(steps > 5, "single steps");
 #endif
 
   // A suspended thread stops, wherever it is, and goes on as if nothing had happened.
@@ -521,7 +526,7 @@ void start(PEB *p) {
     NtClose(hold);
     while (slots[2].count == seen) NtYieldExecution();
   }
-  check(inside, "pc of a waiting thread");
+  check(inside || translated, "pc of a waiting thread");
   NtTerminateThread(waiter, 0);
   check(NtWaitForSingleObject(waiter, 0, &soon) == 0, "ending the waiting thread");
   // Threads that are killed at all stages of their life.

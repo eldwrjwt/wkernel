@@ -138,6 +138,8 @@ pub struct Process {
     pub ntdll: AtomicU64,
     /// Where the ntdll for 32 bits is, if the program is one.
     pub narrow: AtomicU64,
+    /// Where the bitmap of pages with code for the processor is, if the program is translated.
+    pub native_code: AtomicU64,
     pub session: AtomicU32,
     /// PS_PROTECTION: type in bits 0-2, signer in bits 4-7.
     pub protection: u8,
@@ -555,6 +557,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         image: AtomicU64::new(0),
         ntdll: AtomicU64::new(0),
         narrow: AtomicU64::new(0),
+        native_code: AtomicU64::new(0),
         session: AtomicU32::new(plan.session),
         protection: plan.protection,
         answers: Mutex::default(),

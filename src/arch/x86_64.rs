@@ -20,6 +20,8 @@ use entry::{Entry, SEGMENTS};
 pub const MACHINE: u16 = 0x8664;
 /// The machine of 32-bit programs, which the processor runs as well.
 pub const NARROW_MACHINE: Option<u16> = Some(0x14C);
+/// Of the programs that a translator of the guest's runs.
+pub const TRANSLATED_MACHINE: Option<u16> = None;
 pub const AUDIT_ARCH: u32 = 0xC000_003E;
 /// PROCESSOR_ARCHITECTURE_AMD64
 pub const PROCESSOR_ARCHITECTURE: u16 = 9;
@@ -490,6 +492,11 @@ pub fn processor_vendor() -> String {
 /// The processor's family, and its model and stepping as Windows has them in one.
 pub fn processor_level() -> (u16, u16) {
     signature(__cpuid(1).eax)
+}
+
+/// Programs ask the processor itself.
+pub fn identity() -> Vec<(u16, u64)> {
+    vec![]
 }
 
 pub fn processor_identifier() -> String {

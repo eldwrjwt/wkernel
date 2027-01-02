@@ -377,7 +377,11 @@ fn hardware(r: &mut Registry) {
             ("~MHz", number(super::usage::megahertz())),
             ("FeatureSet", number(0)),
         ];
-        set(&format!(r"{SYSTEM}\CentralProcessor\{i}"), &values);
+        let key = format!(r"{SYSTEM}\CentralProcessor\{i}");
+        set(&key, &values);
+        for (n, v) in crate::arch::identity() {
+            set(&key, &[(&format!("CP {n:X}"), (11, v.to_le_bytes().to_vec()))]);
+        }
     }
     set(HIVE_LIST, &[]);
     for (key, file) in HIVES {

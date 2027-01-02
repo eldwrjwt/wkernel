@@ -4,7 +4,7 @@
 # sockets do.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); exe=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); win=$(realpath "$3")/Windows; terminal=$(realpath "$4")
-case $(uname -m) in aarch64) t=aarch64 m=arm64;; *) t=x86_64 m=i386:x86-64;; esac
+case ${ARCH:-$(uname -m)} in aarch64) t=aarch64 m=arm64;; *) t=x86_64 m=i386:x86-64;; esac
 cd "$out"
 for l in ws2_32 KernelBase ntdll; do
   { echo "LIBRARY $l.dll"; echo EXPORTS; llvm-readobj --coff-exports "$win/System32/$l.dll" | sed -n 's/^ *Name: \([A-Za-z_].*\)/\1/p'; } > $l.def

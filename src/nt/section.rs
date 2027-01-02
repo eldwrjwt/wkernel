@@ -234,10 +234,38 @@ pub struct Image {
     host: std::path::PathBuf,
     /// The signing level of its file, once somebody asked for it.
     level: AtomicU8,
+    /// The same file as it is in the processes of translated programs, once there was one.
+    other: Mutex<Option<Other>>,
 }
+
+/// The image for translated programs, or that it is no other.
+type Other = Option<Arc<Image>>;
 
 impl Image {
     const NOT_ASKED: u8 = u8::MAX;
+    fn is_used(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1 || self.other.lock().iter().flatten().any(|o| Arc::strong_count(o) > 1)
+    }
+    /// What the image is in the process of a translated program, if it is not the same there.
+    pub fn translated(&self) -> Result<Other> {
+        let mut other = self.other.lock();
+        if let Some(o) = &*other {
+            return Ok(o.clone());
+        }
+        let data = contents(&self.file)?;
+        let Some(pe) = self.pe.for_x64(&data)? else { return Ok(other.insert(None).clone()) };
+        // The two are never in the same process, so the place is good for both.
+        let (own, same, stubs) = share(&pe, (!self.copy).then_some(&self.file), &data, self.base)?;
+        let file = self.file.try_clone().map_err(|_| NO_MEMORY)?;
+        let level = AtomicU8::new(self.level.load(Acquire));
+        let o = Image { pe: pe.into(), base: self.base, file, same, copy: self.copy, own, stubs, whole: Mutex::new(None), host: self.host.clone(), level, other: Mutex::new(None) };
+        Ok(other.insert(Some(o.into())).clone())
+    }
+    /// What it is in the calling process.
+    fn for_here(self: &Arc<Self>) -> Result<Arc<Image>> {
+        let other = if super::hybrid::here() { self.translated()? } else { None };
+        Ok(other.unwrap_or_else(|| self.clone()))
+    }
     /// Which file it is.
     pub fn key(&self) -> Option<Key> {
         self.file.metadata().ok().map(|m| key(&m))
@@ -296,7 +324,7 @@ impl Images {
         if self.data.get(key).is_some_and(|all| all.iter().any(|n| *n > end)) { Err(USER_MAPPED_FILE) } else { Ok(()) }
     }
     fn is_image(&self, key: &Key) -> bool {
-        self.making.iter().any(|m| m.0 == *key) || self.all.get(key).is_some_and(|(_, i)| Arc::strong_count(i) > 1)
+        self.making.iter().any(|m| m.0 == *key) || self.all.get(key).is_some_and(|(_, i)| i.is_used())
     }
     fn gone(&mut self, host: u32) {
         self.making.retain(|m| m.1 != host);
@@ -305,7 +333,7 @@ impl Images {
     /// the file is only good for as long as it is in use: times are too coarse to tell more.
     fn find(&self, key: &Key, time: (i64, i64)) -> Option<Arc<Image>> {
         let (t, i) = self.all.get(key)?;
-        (*t == time && (!i.copy || Arc::strong_count(i) > 1)).then(|| i.clone())
+        (*t == time && (!i.copy || i.is_used())).then(|| i.clone())
     }
 }
 
@@ -466,7 +494,7 @@ fn image_of(images: &'static Mutex<Images>, host: &Path, low: bool) -> Result<Ar
     };
     let base = movable.then(place).flatten().unwrap_or(pe.base);
     let (own, same, stubs) = share(&pe, (!written).then_some(&file), data, base)?;
-    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, stubs, whole: Mutex::new(None), host: host.into(), level: Image::NOT_ASKED.into() });
+    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, stubs, whole: Mutex::new(None), host: host.into(), level: Image::NOT_ASKED.into(), other: Mutex::new(None) });
     let mut all = images.lock();
     // Another process may have been faster; then its copy is the one.
     if let Some(i) = all.find(&key, time) {
@@ -614,6 +642,7 @@ impl Stubs {
 /// Maps an image into a process that does not run yet. Until it does, its system call stubs are as
 /// in the file: who makes the process may read them and put others in their place.
 pub fn map_fresh(i: &Arc<Image>, nt: &str) -> Result<(u64, Status)> {
+    let i = &i.for_here()?;
     let r = map_image(i, nt, 0, u64::MAX)?;
     if let Some(s) = i.stubs.as_ref().filter(|_| r.0 == i.base) {
         let mut vm = kernel::vm();
@@ -708,6 +737,7 @@ fn write_all(fd: &OwnedFd, mut data: &[u8], at: usize) -> Result<()> {
 /// Maps an image into the calling process. The base in its header is the one it has, so
 /// that the loader has nothing left to do.
 pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64, Status)> {
+    let i = &i.for_here()?;
     let pe = &i.pe;
     let size = align_up(pe.image_size.into(), PAGE);
     let mut vm = kernel::vm();
@@ -761,11 +791,17 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64
     }
     vm.set_file(base, nt.into());
     vm.hold(base, i.clone());
+    for &(start, end) in &pe.native {
+        vm.set_native(base + u64::from(start), (end - start).into(), true);
+    }
     note!("image {nt} at {base:#x}+{size:#x}");
     drop(vm);
     crate::km::debug::mapped(nt, base);
     // STATUS_IMAGE_MACHINE_TYPE_MISMATCH
-    let fits = pe.machine == arch::MACHINE || super::narrow::here() && Some(pe.machine) == arch::NARROW_MACHINE;
+    let fits = match pe.machine {
+        m if super::hybrid::here() => Some(m) == arch::TRANSLATED_MACHINE,
+        m => m == arch::MACHINE || super::narrow::here() && Some(m) == arch::NARROW_MACHINE,
+    };
     Ok((base, if fits { SUCCESS } else { 0x4000_000E }))
 }
 

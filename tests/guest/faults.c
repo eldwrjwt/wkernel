@@ -69,7 +69,8 @@ static void is(const char *what, U32 got, U32 want) {
 #define NO(e) ST(e, VIOLATION)
 static USTR us(W *w) { W n = 0; while (w[n]) n++; USTR s = {n * 2, n * 2 + 2, w}; return s; }
 
-static void ends(void *p) { (void)p; NtTerminateThread((H)-2, 0); }
+// As RtlExitUserThread says it: with a handle a translator leaves what it has for the thread.
+static void ends(void *p) { (void)p; NtTerminateThread(0, 0); }
 static void reads(void *p) {
   char b[16];
   IOSB io;

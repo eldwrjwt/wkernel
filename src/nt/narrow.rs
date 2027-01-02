@@ -73,7 +73,7 @@ fn needed(pe: &Pe) -> bool {
 }
 /// Whether there can be a process of this program.
 pub fn runs(pe: &Pe) -> bool {
-    pe.runs() || needed(pe)
+    pe.runs() || needed(pe) || super::hybrid::needed(pe)
 }
 
 /// The 32-bit PEB of a process, or 0.

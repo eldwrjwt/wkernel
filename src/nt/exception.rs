@@ -86,6 +86,12 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
                 ACCESS_VIOLATION
             }
         }
+        // Atomic accesses want their alignment. A translator uses them for all that x64 has in order,
+        // and finds another way where this tells it to.
+        libc::SIGBUS if code == libc::BUS_ADRALN => {
+            info = vec![f.fault_kind(), addr];
+            DATATYPE_MISALIGNMENT
+        }
         libc::SIGSEGV | libc::SIGBUS => {
             if kernel::vm().take_guard(addr) {
                 if super::thread::grow_stack(addr) {
@@ -186,6 +192,7 @@ pub fn nt_continue(cx: &mut Cx) -> Result<Status> {
     if test && kernel::thread().has_apc() {
         super::thread::deliver_apc(cx.frame);
     }
+    super::hybrid::resume(cx.frame);
     Ok(SUCCESS)
 }
 

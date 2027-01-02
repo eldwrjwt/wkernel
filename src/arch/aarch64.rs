@@ -29,7 +29,30 @@ pub fn processor_vendor() -> String {
 
 /// The processor's part number and revision.
 pub fn processor_level() -> (u16, u16) {
-    (0xD40, 0)
+    let midr = identity().iter().find(|r| r.0 == 0x4000).map_or(0, |r| r.1);
+    ((midr >> 4) as u16 & 0xFFF, (midr >> 12) as u16 & 0xF00 | midr as u16 & 0xF)
+}
+
+/// The registers that tell what the processor is and can do, as far as the host shows them, by the
+/// numbers in the instructions that read them. Where the host shows less than there is, programs
+/// are not to use it either.
+pub fn identity() -> Vec<(u16, u64)> {
+    macro_rules! read {
+        ($($op1:literal $crm:literal $op2:literal),*) => {
+            vec![$((0x4000 | $op1 << 11 | $crm << 3 | $op2, {
+                let v: u64;
+                unsafe { asm!(concat!("mrs {}, s3_", $op1, "_c0_c", $crm, "_", $op2), out(reg) v, options(nomem, nostack)) };
+                v
+            })),*]
+        };
+    }
+    // The cache type and how much DC ZVA clears: these can always be read.
+    let mut all = read!(3 0 1, 3 0 7);
+    if unsafe { libc::getauxval(libc::AT_HWCAP) } & libc::HWCAP_CPUID != 0 {
+        // MIDR, PFR0 to 2, ZFR0, SMFR0, DFR0 and 1, ISAR0 to 2, MMFR0 to 3.
+        all.extend(read!(0 0 0, 0 4 0, 0 4 1, 0 4 2, 0 4 4, 0 4 5, 0 5 0, 0 5 1, 0 6 0, 0 6 1, 0 6 2, 0 7 0, 0 7 1, 0 7 2, 0 7 3));
+    }
+    all
 }
 
 pub fn processor_identifier() -> String {
@@ -121,7 +144,11 @@ impl Frame {
     }
     /// Where an argument is that is not in a register.
     pub fn arg_at(&self, i: usize) -> Option<u64> {
-        i.checked_sub(8).map(|i| self.sp().wrapping_add(8 * i as u64))
+        // `str x16, [sp]`: the stubs for translated programs put a return address below the arguments,
+        // as a call of x64 does.
+        const PUSH: u32 = 0xF900_03F0;
+        let below = || if (8..vm::GUEST_END).contains(&self.pc()) && unsafe { vm::read::<u32>(self.pc() - 8) } == PUSH { 16 } else { 0 };
+        i.checked_sub(8).map(|i| self.sp().wrapping_add(8 * i as u64 + below()))
     }
     pub fn set_ret(&mut self, v: u64) {
         self.set_x(0, v)
@@ -408,6 +435,8 @@ pub fn open_kernel() {}
 /// There are processors that run 32-bit ARM code, but no such programs that matter. Those for x86
 /// are for the guest to translate.
 pub const NARROW_MACHINE: Option<u16> = None;
+/// Of the programs that a translator of the guest's runs.
+pub const TRANSLATED_MACHINE: Option<u16> = Some(0x8664);
 pub fn narrow_runs() -> bool {
     false
 }

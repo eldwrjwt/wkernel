@@ -1,4 +1,5 @@
 use super::{
+    hybrid,
     Attributes, Blob, Cx, Handler, narrow, put, reply,
     rights::{self, NONE, thread as right},
     sync, usage,
@@ -87,6 +88,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let t = target(cx.a(0), right::SET_CONTEXT)?;
         if t.tid == kernel::tid() {
             super::exception::load(cx.frame, cx.a(1));
+            hybrid::resume(cx.frame);
             cx.replaced = true;
             return Ok(SUCCESS);
         }
@@ -520,6 +522,7 @@ pub fn stop(f: &mut arch::Frame) {
                 // Whatever was set before the thread was resumed is seen here.
                 if let Some((c, true)) = c.take() {
                     unsafe { f.load_context(c.as_ptr()) };
+                    hybrid::resume(f);
                 }
                 break;
             }
@@ -700,7 +703,15 @@ pub fn reach_stack(sp: u64, to: u64) {
 /// A TEB for a new thread of this process, with room for a second one if it has those.
 pub fn new_teb(peb: u64, (top, limit, base): (u64, u64, u64)) -> Result<u64> {
     let ids = [u64::from(me().pid), u64::from(new_id())];
-    let t = kernel::vm().alloc(0, if narrow::here() { 2 * TEB_SIZE } else { TEB_SIZE }, PAGE_READWRITE)?;
+    let more = match () {
+        _ if narrow::here() => TEB_SIZE,
+        _ if hybrid::here() => hybrid::AREA,
+        _ => 0,
+    };
+    let t = kernel::vm().alloc(0, TEB_SIZE + more, PAGE_READWRITE)?;
+    if hybrid::here() {
+        hybrid::fill_teb(t, t + TEB_SIZE);
+    }
     unsafe {
         vm::write(t + 0x08, top);
         vm::write(t + 0x10, limit);

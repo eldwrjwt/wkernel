@@ -4,7 +4,7 @@ use super::{Out as _, exports, ke, state};
 use crate::{
     arch, boot,
     kernel::{self, Process, Thread, kernel, me, thread},
-    nt::narrow,
+    nt::{hybrid, narrow},
     ob::{ObjId, Object, Tables, tables},
     status::*,
     vm,
@@ -342,7 +342,7 @@ fn narrow_peb(p: u64) -> u64 {
 }
 
 fn machine(p: u64) -> u16 {
-    if narrow_peb(p) != 0 { arch::NARROW_MACHINE.unwrap_or(arch::MACHINE) } else { arch::MACHINE }
+    process(p).map_or(arch::MACHINE, |p| hybrid::machine_of(&p))
 }
 
 exports! { TABLE:

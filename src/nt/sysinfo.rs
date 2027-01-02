@@ -32,7 +32,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         }
         if matches!(cx.d(0), 0xB5 | 0xE6) {
             let h: u64 = cx.at(1)?;
-            let own = if h == 0 { None } else { Some(super::narrow::peb(&*super::process::target(h, super::rights::process::QUERY_LIMITED)?) != 0) };
+            let own = if h == 0 { None } else { Some(super::hybrid::machine_of(&*super::process::target(h, super::rights::process::QUERY_LIMITED)?)) };
             let r = reply(cx.a(3), cx.d(4), cx.a(5), &architectures(own).0);
             // The caller asks for the size with another error in mind.
             return r.map_err(|_| BUFFER_TOO_SMALL);
@@ -252,20 +252,17 @@ fn superfetch(buf: u64, len: u32, ret: u64) -> Result<Status> {
 
 /// SystemSupportedProcessorArchitectures and its second form: the machines that programs can be for,
 /// and for which of them a process is, if it is about one; then the end of the list.
-fn architectures(narrow: Option<bool>) -> Blob {
+fn architectures(process: Option<u16>) -> Blob {
     const KERNEL: u32 = 1;
     const USER: u32 = 2;
     const NATIVE: u32 = 4;
     const PROCESS: u32 = 8;
     const WOW64: u32 = 0x10;
-    let own = |is| if narrow == Some(is) { PROCESS } else { 0 };
-    let one = |b: Blob, machine: u16, flags: u32| b.d(u32::from(machine) | flags << 16);
-    let b = one(Blob::default(), arch::MACHINE, KERNEL | USER | NATIVE | own(false));
-    match super::narrow::machine() {
-        Some(m) => one(b, m, USER | WOW64 | own(true)),
-        None => b,
-    }
-    .d(0)
+    let all = [(Some(arch::MACHINE), KERNEL | USER | NATIVE), (super::hybrid::machine(), USER), (super::narrow::machine(), USER | WOW64)];
+    let one = |b: Blob, (machine, flags): (u16, u32)| {
+        b.d(u32::from(machine) | (flags | if process == Some(machine) { PROCESS } else { 0 }) << 16)
+    };
+    all.into_iter().filter_map(|(m, flags)| Some((m?, flags))).fold(Blob::default(), one).d(0)
 }
 
 fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {

@@ -1,0 +1,122 @@
+//! Processes with a program for x64 on a processor that does not run such code. A translator in the
+//! process, xtajit64.dll of the system, does that; the libraries of the system are for both: their
+//! files have code for the processor that keeps to the rules of x64 (ARM64EC), and a list of what is
+//! different in an x64 process. The kernel applies that list, tells in a bitmap which pages have such
+//! code, and gives each thread a place where the translator keeps its state.
+use crate::{
+    arch, boot, fs,
+    kernel::{self, Process, me},
+    nt::section::{self, Image},
+    pe::Pe,
+    status::*,
+    vm::{self, *},
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock, atomic::Ordering::*},
+};
+
+const TRANSLATOR: &str = r"\??\C:\Windows\System32\xtajit64.dll";
+
+/// The x64 side of ntdll's exports. Set before the first fork, if there is one.
+static SYSTEM: OnceLock<HashMap<String, u32>> = OnceLock::new();
+
+/// Looks whether there can be such processes.
+pub fn prepare(ntdll: &Arc<Image>, file: &[u8]) -> Result<()> {
+    if arch::TRANSLATED_MACHINE.is_none() || fs::resolve(TRANSLATOR).and_then(|t| section::image(&t)).is_err() {
+        return Ok(());
+    }
+    if let Some(other) = ntdll.translated()? {
+        let m = other.pe.layout(file, other.pe.base)?;
+        let _ = SYSTEM.set(other.pe.native_exports(&m)?.into_iter().collect());
+    }
+    Ok(())
+}
+
+/// The machine of the translated programs that can run.
+pub fn machine() -> Option<u16> {
+    SYSTEM.get().and(arch::TRANSLATED_MACHINE)
+}
+/// Whether there can be a process of this program that way.
+pub fn needed(pe: &Pe) -> bool {
+    machine() == Some(pe.machine)
+}
+/// Whether the program of a process is translated.
+pub fn is(p: &Process) -> bool {
+    p.native_code.load(Acquire) != 0
+}
+pub fn here() -> bool {
+    is(me())
+}
+/// The machine that the program of a process is for.
+pub fn machine_of(p: &Process) -> u16 {
+    let other = match () {
+        _ if super::narrow::peb(p) != 0 => arch::NARROW_MACHINE,
+        _ if is(p) => arch::TRANSLATED_MACHINE,
+        _ => None,
+    };
+    other.unwrap_or(arch::MACHINE)
+}
+/// Where ntdll of such a process has its code for the processor.
+pub fn ntdll_export(name: &str) -> Option<u32> {
+    SYSTEM.get()?.get(name).copied()
+}
+
+/// One bit for each page that an address of 47 bits can name, as the translator does not ask whether
+/// there can be memory. Only those that matter are there; the rest reads as nothing.
+const BITMAP: u64 = (1 << 47) / PAGE / 8;
+
+/// Makes the calling process, which has nothing yet, one of these if its program is.
+pub fn begin(pe: &Pe) -> Result<()> {
+    if !needed(pe) {
+        return Ok(());
+    }
+    let mut vm = kernel::vm();
+    let map = vm.reserve(0, BITMAP, PAGE_READWRITE, MEM_PRIVATE, u64::MAX, 0)?;
+    vm.commit(map, GUEST_END / PAGE / 8, PAGE_READWRITE)?;
+    vm.native_code = map;
+    me().native_code.store(map, Release);
+    Ok(())
+}
+
+/// To be called for registers that the guest gave a thread, before it goes on with them: if they
+/// lead to code that the processor does not run, the translator takes over from there.
+pub fn resume(f: &mut arch::Frame) {
+    if !here() || kernel::vm().is_native(f.pc()) {
+        return;
+    }
+    let Some(entry) = boot::ntdll_export("KiUserEmulationDispatcher") else { return };
+    let at = f.sp().wrapping_sub(0x80 + arch::CONTEXT_SIZE as u64) & !0xF;
+    super::thread::reach_stack(f.sp(), at);
+    let mut c = [0; arch::CONTEXT_SIZE];
+    unsafe {
+        f.save_context(c.as_mut_ptr());
+        vm::store(at, &c);
+    }
+    f.redirect(entry, at);
+}
+
+/// Tells ntdll of the bitmap, and where it can put what concerns all threads of the translator.
+pub fn fill_peb(peb: u64) -> Result<()> {
+    let info = kernel::vm().alloc(0, PAGE, PAGE_READWRITE)?;
+    unsafe {
+        vm::write(peb + 0x338, info);
+        vm::write(peb + 0x368, me().native_code.load(Relaxed));
+    }
+    Ok(())
+}
+
+/// What the translator has of each thread is behind its TEB: where its stack is, whether it runs,
+/// and such, and then the x64 registers, for which there is room with all extensions.
+pub const AREA: u64 = PAGE;
+const REGISTERS: u64 = 0x100;
+/// What the translator finds there as the flags, and keeps for each CONTEXT it makes: control,
+/// integers, floating point.
+const FULL: u32 = 0x10_000B;
+pub fn fill_teb(teb: u64, area: u64) {
+    unsafe {
+        vm::write(teb + 0x1788, area);
+        vm::write(area + 0x18, area + REGISTERS);
+        vm::write(area + REGISTERS + 0x30, FULL);
+    }
+}

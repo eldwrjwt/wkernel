@@ -17,11 +17,11 @@ pub const TABLE: &[(&str, Handler)] = &[
             1..=63 => u64::MAX >> (bits + 32).min(63),
             mask => mask,
         };
-        allocate(cx.a(0), cx.a(1), cx.a(3), cx.d(4), cx.d(5), limit, 0)
+        allocate(cx.a(0), cx.a(1), cx.a(3), cx.d(4), cx.d(5), limit, 0, false)
     }),
     ("NtAllocateVirtualMemoryEx", |cx| {
         let (limit, align) = requirements(cx.a(5), cx.d(6));
-        allocate(cx.a(0), cx.a(1), cx.a(2), cx.d(3), cx.d(4), limit, align)
+        allocate(cx.a(0), cx.a(1), cx.a(2), cx.d(3), cx.d(4), limit, align, is_for_native_code(cx.a(5), cx.d(6)))
     }),
     ("NtFreeVirtualMemory", |cx| {
         let (addr, size): (u64, u64) = (cx.at(1)?, cx.at(2)?);
@@ -132,6 +132,13 @@ pub fn requirements(list: u64, n: u32) -> (u64, u64) {
     (limit, align)
 }
 
+/// Whether a translated program wants to put code for the processor there.
+fn is_for_native_code(list: u64, n: u32) -> bool {
+    const ATTRIBUTES: u64 = 5;
+    const EC_CODE: u64 = 0x40;
+    (0..u64::from(n)).map(|i| unsafe { vm::read::<[u64; 2]>(list + 16 * i) }).any(|[k, v]| k & 0xFF == ATTRIBUTES && v & EC_CODE != 0)
+}
+
 /// Runs a change of an address space in the process that has it.
 pub fn in_process<R: Send + 'static>(
     h: u64,
@@ -188,7 +195,7 @@ impl Landing {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, align: u64) -> Result<Status> {
+fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, align: u64, native: bool) -> Result<Status> {
     let (addr, size): (u64, u64) = unsafe { (vm::read(pbase), vm::read(psize)) };
     note!("wants {addr:#x}+{size:#x} up to {limit:#x} by {align:#x}");
     if size == 0 {
@@ -224,6 +231,9 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
         };
         if kind & MEM_COMMIT != 0 {
             vm.commit(start, len, prot)?;
+        }
+        if native {
+            vm.set_native(start, len, true);
         }
         Ok((start, len))
     })?;
@@ -266,8 +276,9 @@ fn query(cx: &mut Cx) -> Result<Status> {
     let data = {
         let vm = p.vm.lock();
         match class {
-            // With 8 for what the caller needs more rights, which is the same.
-            0 | 8 => {
+            // With 8 for what the caller needs more rights, and 10 is for who does not want to wait
+            // until the end of a large region is found. That is the same.
+            0 | 8 | 10 => {
                 let i = vm.query(addr)?;
                 let b = Blob::default().q(i.base).q(i.alloc_base).d(i.alloc_protect).d(0);
                 b.q(i.size).d(i.state).d(i.protect).d(i.kind).d(0)
