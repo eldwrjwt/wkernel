@@ -95,6 +95,10 @@ SIGTERM does not wait. Windows waits for each of them that does not answer: an e
 `boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`; it needs user namespaces. Paths
 in the options count from `STATE`. `wkernel` without arguments lists all options.
 
+Without user namespaces `wkernel --root DIR --changes STATE` does the same itself. It can go on with what
+`boot.sh` left in `STATE`, but not the other way round. Nothing else may change either
+directory meanwhile.
+
 An image that was never started first runs its own setup. `--run` ends the system when its program
 ends; if the setup was not done by then, the next start shows only its message "Install Windows", and
 `--run` starts nothing. Let the setup end first, or begin with a new `STATE`.

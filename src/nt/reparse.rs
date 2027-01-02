@@ -4,10 +4,9 @@
 //!
 //! Links are the host's: those are followed, and making one this way is refused.
 use super::{Cx, file::metadata};
-use crate::{catalog, fs::Host, ob::File, status::*, vm};
+use crate::{catalog, fs::{Host, Metadata}, ob::File, status::*, vm};
 use std::{
     ffi::CStr,
-    fs::Metadata,
     io,
     os::unix::fs::MetadataExt,
 };

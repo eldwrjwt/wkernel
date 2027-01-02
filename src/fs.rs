@@ -1,16 +1,19 @@
 //! Drive C: is a host directory. Names are looked up exactly first, then without case.
 use crate::{catalog, ob, status::*};
 mod host;
-pub use host::Host;
+mod layer;
+pub use host::{Host, Metadata};
+use layer::Layer;
 use std::{
     collections::HashMap,
-    fs::Metadata,
     path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, SystemTime},
 };
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
+/// What keeps changes to the drive apart from it, if they are to be. All processes share it.
+static LAYER: OnceLock<Box<Layer>> = OnceLock::new();
 
 /// Names in a directory without regard to case.
 struct Index {
@@ -33,6 +36,28 @@ pub struct Names {
 
 pub fn set_root(p: &Path) {
     let _ = ROOT.set(p.to_path_buf());
+}
+
+/// Has changes to the drive go to a directory of their own, from where they are at the next start.
+pub fn keep_apart(changes: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(changes)?;
+    let changes = changes.canonicalize()?;
+    // The last processes of a system that had it before may still be at their end.
+    let mut tries = 50;
+    let layer = loop {
+        match Layer::new(root(), &changes) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && tries > 0 => tries -= 1,
+            r => break r?,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    _ = LAYER.set(layer.into());
+    Ok(())
+}
+
+/// The host's file system that what is written to the drive goes to.
+pub fn volume() -> &'static Path {
+    LAYER.get().map_or_else(root, |l| l.up())
 }
 
 fn root() -> &'static Path {

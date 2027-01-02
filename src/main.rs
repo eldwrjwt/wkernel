@@ -29,9 +29,12 @@ mod win32k;
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--trace-in PROGRAM] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--host-lrcpc] [--pku] [--run COMMAND]
-               [--input PATH] [--shut-down SECONDS] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--refuse LIST] [--bare]
+               [--input PATH] [--shut-down SECONDS] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--changes DIR] [--files TABLE] [--refuse LIST] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
+  --changes DIR
+              leave the directory of --root as it is and keep what changes in this one, which may be new.
+              It has to be on a file system with symbolic links and extended attributes
   --files TABLE
               attributes and short names of the files that came with the image; docs/running.md
               says how to make such a table
@@ -98,6 +101,7 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
 
 pub struct Options {
     pub root: PathBuf,
+    pub changes: Option<PathBuf>,
     pub files: Option<PathBuf>,
     pub bare: bool,
     pub kill: Option<String>,
@@ -146,12 +150,13 @@ fn main() {
     }
     // What is shared takes the host minutes to write, and a dead process keeps its locks until then.
     let _ = std::fs::write("/proc/self/coredump_filter", "0x1");
-    let mut o = Options { root: "/".into(), files: None, bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
+    let mut o = Options { root: "/".into(), changes: None, files: None, bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--refuse" => nt::security::set_held(&it.next().unwrap_or_default()),
             "--root" => o.root = it.next().unwrap_or_default().into(),
+            "--changes" => o.changes = it.next().map(Into::into),
             "--files" => o.files = it.next().map(Into::into),
             "--trace" => log::set_trace(),
             "--clock" => clock::set(250),

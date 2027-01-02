@@ -1,13 +1,19 @@
 //! A file or directory of the host that the guest can reach. What is done to one by its name is done
 //! here and nowhere else, as is everything with the extended attributes of one.
-use super::root;
+use super::{LAYER, Layer, root};
+use super::layer;
 use std::{
-    ffi::{CStr, CString},
-    fs::{File, Metadata, Permissions},
-    io,
+    borrow::Cow,
+    ffi::{CStr, CString, OsString},
+    fs::{File, Permissions},
+    io::{self, Read},
+    mem::ManuallyDrop,
     os::{
-        fd::{FromRawFd, OwnedFd, RawFd},
-        unix::{ffi::OsStrExt, fs::PermissionsExt},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
     },
     path::{Path, PathBuf},
 };
@@ -22,8 +28,46 @@ impl std::fmt::Debug for Host {
     }
 }
 
+/// What the host says of a file, which goes by another number if it is the copy of one.
+#[derive(Clone)]
+pub struct Metadata {
+    host: std::fs::Metadata,
+    id: (u64, u64),
+}
+
+impl From<std::fs::Metadata> for Metadata {
+    fn from(host: std::fs::Metadata) -> Metadata {
+        let id = LAYER.get().map_or_else(|| (host.dev(), host.ino()), |l| l.id(&host));
+        Metadata { host, id }
+    }
+}
+impl std::ops::Deref for Metadata {
+    type Target = std::fs::Metadata;
+    fn deref(&self) -> &std::fs::Metadata {
+        &self.host
+    }
+}
+impl Metadata {
+    /// Of an open file.
+    pub fn of(fd: &impl AsRawFd) -> io::Result<Metadata> {
+        // Only borrowed: the file stays open.
+        let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd.as_raw_fd()) });
+        Ok(file.metadata()?.into())
+    }
+    pub fn dev(&self) -> u64 {
+        self.id.0
+    }
+    pub fn ino(&self) -> u64 {
+        self.id.1
+    }
+}
+
 fn checked(r: i32) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+fn c(path: &Path) -> io::Result<CString> {
+    Ok(CString::new(path.as_os_str().as_bytes())?)
 }
 
 impl Host {
@@ -41,7 +85,8 @@ impl Host {
     }
     /// What `open_as` stands for, by the name that it has now.
     pub fn of_open(fd: RawFd) -> io::Result<Host> {
-        Host::open_as(fd).0.read_link().map(Host)
+        let name = Host::open_as(fd).0.read_link()?;
+        Ok(LAYER.get().and_then(|l| l.seen(&name)).map_or(Host(name), |p| Host(root().join(p))))
     }
     pub fn join(&self, name: &str) -> Host {
         Host(self.0.join(name))
@@ -77,87 +122,153 @@ impl Host {
         Host(std::env::temp_dir().join(name))
     }
 
-    fn c(&self) -> io::Result<CString> {
-        Ok(CString::new(self.0.as_os_str().as_bytes())?)
+    /// What has it if changes to the drive are kept apart, and its name there.
+    fn layered(&self) -> Option<(&'static Layer, &Path)> {
+        LAYER.get().and_then(|l| Some((&**l, self.on_drive()?)))
+    }
+    /// Where the host has it, if it is only to be looked at.
+    fn there(&self) -> io::Result<Cow<'_, Path>> {
+        self.layered().map_or(Ok(Cow::Borrowed(&*self.0)), |(l, p)| l.find(p).map(Cow::Owned))
+    }
+    /// Where the host has it, if it is to be changed.
+    fn to_change(&self) -> io::Result<Cow<'_, Path>> {
+        if let Some((l, p)) = self.layered() {
+            return l.raise(p).map(Cow::Owned);
+        }
+        if let (Some(l), Ok(fd)) = (LAYER.get(), self.0.strip_prefix("/proc/self/fd")) {
+            l.raise_open(fd.to_str().and_then(|n| n.parse().ok()).ok_or(io::ErrorKind::NotFound)?)?;
+        }
+        Ok(Cow::Borrowed(&*self.0))
+    }
+    /// Whether it is a file or directory of the image, without any changes.
+    pub fn is_of_image(&self) -> bool {
+        self.layered().is_some_and(|(l, p)| l.origin(p).0)
+    }
+    /// Its name below the root of the image, which another file there may have had before.
+    pub fn in_image(&self) -> Option<PathBuf> {
+        let path = self.on_drive()?;
+        Some(self.layered().and_then(|(l, p)| l.origin(p).1).unwrap_or_else(|| path.into()))
     }
 
     pub fn metadata(&self) -> io::Result<Metadata> {
-        self.0.metadata()
+        if self.layered().is_none() {
+            return Ok(self.0.metadata()?.into());
+        }
+        let m = self.own_metadata()?;
+        if m.is_symlink() { self.clone().follow()?.own_metadata() } else { Ok(m) }
     }
     /// That of a link itself.
     pub fn own_metadata(&self) -> io::Result<Metadata> {
-        self.0.symlink_metadata()
+        Ok(self.there()?.symlink_metadata()?.into())
     }
     pub fn exists(&self) -> bool {
-        self.0.exists()
+        self.metadata().is_ok()
     }
     /// The name of what it is, if it is a link.
     pub fn follow(self) -> io::Result<Host> {
-        if self.0.is_symlink() { self.0.canonicalize().map(Host) } else { Ok(self) }
+        let Some((l, p)) = self.layered() else {
+            return if self.0.is_symlink() { self.0.canonicalize().map(Host) } else { Ok(self) };
+        };
+        let path = l.find(p)?;
+        if !path.is_symlink() {
+            return Ok(self);
+        }
+        let to = path.canonicalize()?;
+        Ok(l.seen(&to).map_or(Host(to), |p| Host(root().join(p))))
     }
 
     /// With the host's flags.
     pub fn open_with(&self, flags: i32) -> io::Result<OwnedFd> {
-        match unsafe { libc::open(self.c()?.as_ptr(), flags | libc::O_CLOEXEC, 0o644) } {
-            fd @ 0.. => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
-            _ => Err(io::Error::last_os_error()),
+        let Some((l, p)) = self.layered() else { return layer::host_open(&self.0, flags) };
+        match l.open(p, flags) {
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => match self.clone().follow()? {
+                // The image has a link to somewhere else.
+                to if to != *self => to.open_with(flags),
+                _ => Err(e),
+            },
+            r => r,
         }
     }
     /// For reading.
     pub fn open(&self) -> io::Result<File> {
-        File::open(&self.0)
+        self.open_with(libc::O_RDONLY).map(File::from)
     }
     pub fn read(&self) -> io::Result<Vec<u8>> {
-        std::fs::read(&self.0)
+        let mut b = vec![];
+        self.open()?.read_to_end(&mut b)?;
+        Ok(b)
     }
     /// Puts a file with these contents in its place, and a crash leaves one or the other.
     pub fn store(&self, data: &[u8]) -> io::Result<()> {
-        wk_registry::write_file_atomic(&self.0, data)
+        match self.layered() {
+            Some((l, p)) => l.store(p, data),
+            None => wk_registry::write_file_atomic(&self.0, data),
+        }
     }
     /// The names in a directory that are Unicode, in any order.
     pub fn names(&self) -> io::Result<impl Iterator<Item = String> + use<>> {
-        Ok(self.0.read_dir()?.filter_map(|e| e.ok()?.file_name().into_string().ok()))
+        Ok(self.all_names()?.into_iter().filter_map(|n| n.into_string().ok()))
     }
     pub fn is_empty(&self) -> io::Result<bool> {
-        Ok(self.0.read_dir()?.next().is_none())
+        Ok(self.all_names()?.is_empty())
+    }
+    fn all_names(&self) -> io::Result<Vec<OsString>> {
+        match self.layered() {
+            Some((l, p)) => l.names(p),
+            None => self.0.read_dir()?.map(|e| Ok(e?.file_name())).collect(),
+        }
     }
 
     pub fn make_dir(&self) -> io::Result<()> {
-        std::fs::create_dir(&self.0)
+        self.layered().map_or_else(|| std::fs::create_dir(&self.0), |(l, p)| l.make_dir(p))
     }
     pub fn remove(&self) -> io::Result<()> {
-        std::fs::remove_file(&self.0)
+        self.layered().map_or_else(|| std::fs::remove_file(&self.0), |(l, p)| l.remove(p))
     }
     pub fn remove_dir(&self) -> io::Result<()> {
-        std::fs::remove_dir(&self.0)
+        self.layered().map_or_else(|| std::fs::remove_dir(&self.0), |(l, p)| l.remove_dir(p))
     }
     pub fn rename(&self, to: &Host) -> io::Result<()> {
-        std::fs::rename(&self.0, &to.0)
+        match (self.layered(), to.layered()) {
+            (Some((l, from)), Some((_, to))) => l.rename(from, to),
+            (None, None) => std::fs::rename(&self.0, &to.0),
+            _ => Err(io::ErrorKind::CrossesDevices.into()),
+        }
     }
     /// Gives it `to` as another name.
     pub fn link(&self, to: &Host) -> io::Result<()> {
-        std::fs::hard_link(&self.0, &to.0)
+        match (self.layered(), to.layered()) {
+            (Some((l, from)), Some((_, to))) => l.link(from, to),
+            (None, None) => std::fs::hard_link(&self.0, &to.0),
+            _ => Err(io::ErrorKind::CrossesDevices.into()),
+        }
     }
 
     pub fn set_mode(&self, mode: u32) -> io::Result<()> {
-        std::fs::set_permissions(&self.0, Permissions::from_mode(mode))
+        std::fs::set_permissions(self.to_change()?, Permissions::from_mode(mode))
     }
     /// The times of the last access and the last change.
     pub fn set_times(&self, times: [libc::timespec; 2]) -> io::Result<()> {
-        checked(unsafe { libc::utimensat(libc::AT_FDCWD, self.c()?.as_ptr(), times.as_ptr(), 0) })
+        if times.iter().all(|t| t.tv_nsec == libc::UTIME_OMIT) {
+            return Ok(());
+        }
+        checked(unsafe { libc::utimensat(libc::AT_FDCWD, c(&self.to_change()?)?.as_ptr(), times.as_ptr(), 0) })
     }
 
     /// An extended attribute of at most `most` bytes.
     pub fn attribute(&self, name: &CStr, most: usize) -> io::Result<Vec<u8>> {
-        let (path, mut b) = (self.c()?, vec![0u8; most]);
+        let (path, mut b) = (c(&self.there()?)?, vec![0u8; most]);
         let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), b.as_mut_ptr().cast(), most) };
         b.truncate(usize::try_from(n).map_err(|_| io::Error::last_os_error())?);
         Ok(b)
     }
     pub fn set_attribute(&self, name: &CStr, data: &[u8]) -> io::Result<()> {
-        checked(unsafe { libc::setxattr(self.c()?.as_ptr(), name.as_ptr(), data.as_ptr().cast(), data.len(), 0) })
+        checked(unsafe { libc::setxattr(c(&self.to_change()?)?.as_ptr(), name.as_ptr(), data.as_ptr().cast(), data.len(), 0) })
     }
     pub fn take_attribute(&self, name: &CStr) -> io::Result<()> {
-        checked(unsafe { libc::removexattr(self.c()?.as_ptr(), name.as_ptr()) })
+        if let Err(e) = self.attribute(name, 65536) {
+            return Err(e);
+        }
+        checked(unsafe { libc::removexattr(c(&self.to_change()?)?.as_ptr(), name.as_ptr()) })
     }
 }

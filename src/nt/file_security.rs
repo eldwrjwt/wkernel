@@ -8,10 +8,9 @@ use super::{
     security::{self, Descriptor},
     token::{Token, effective},
 };
-use crate::{catalog, fs::{self, Host}, kernel::kernel, lock::Mutex, ob::File, status::*};
+use crate::{catalog, fs::{self, Host, Metadata}, kernel::kernel, lock::Mutex, ob::File, status::*};
 use std::{
     collections::HashMap,
-    fs::Metadata,
     io,
     os::unix::fs::MetadataExt,
     sync::{

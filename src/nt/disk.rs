@@ -16,7 +16,11 @@ use crate::{
     status::*,
 };
 use std::{
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    ffi::CString,
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::PathBuf,
     sync::OnceLock,
 };
@@ -131,7 +135,7 @@ fn traffic() -> Option<Traffic> {
     static PLACE: OnceLock<Option<PathBuf>> = OnceLock::new();
     let place = PLACE.get_or_init(|| {
         let of = |d: u64| PathBuf::from(format!("/sys/dev/block/{}:{}/stat", libc::major(d), libc::minor(d)));
-        let root = fs::resolve(r"\??\C:\").ok()?.metadata().ok()?.dev();
+        let root = std::fs::metadata(fs::volume()).ok()?.dev();
         if of(root).exists() {
             return Some(of(root));
         }
@@ -297,6 +301,16 @@ impl Asked {
     }
 }
 
+/// What the host says of the volume that a file is on.
+pub fn space(f: &File) -> libc::statvfs {
+    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    match CString::new(fs::volume().as_os_str().as_bytes()) {
+        Ok(volume) if f.host.on_drive().is_some() => unsafe { libc::statvfs(volume.as_ptr(), &mut v) },
+        _ => unsafe { libc::fstatvfs(f.fd.as_raw_fd(), &mut v) },
+    };
+    v
+}
+
 /// A request to the disk, the volume, or a file on it: what to answer, and in which way. None if it
 /// is not about them.
 pub fn control(cx: &Cx, f: &File, code: u32) -> Option<Result<Answer>> {
@@ -304,11 +318,8 @@ pub fn control(cx: &Cx, f: &File, code: u32) -> Option<Result<Answer>> {
     if f.host.is_device() {
         return None;
     }
-    let size = {
-        let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
-        unsafe { libc::fstatvfs(f.fd.as_raw_fd(), &mut v) };
-        v.f_blocks as u64 * v.f_frsize as u64
-    };
+    let v = space(f);
+    let size = v.f_blocks as u64 * v.f_frsize as u64;
     let input = cx.at::<[u32; 2]>(6).ok().filter(|_| cx.d(7) >= 8);
     Asked { disk, size }.answer(code, input.as_ref().map_or(&[], |i| &i[..]))
 }

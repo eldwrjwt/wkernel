@@ -17,6 +17,14 @@ lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:$test.exe $t
 chmod -R u+rwX up work 2> /dev/null || :; rm -rf up work root; mkdir -p up work root
 export exe win terminal
 # The system libraries need a session, so the system starts and runs it on its terminal.
+# With APART=1, and for the test of that, the changes to the drive are kept apart by wkernel.
+if [ "${APART:-}" ] || [ $test = layers ]; then
+  mkdir -p up/Windows/System32; cp $test.exe up/; cp "$terminal" up/Windows/System32/
+  for time in once $([ $test != layers ] || echo again); do
+    timeout -k 5 50 "$exe" ${OPTS:-} --run "C:\\$test.exe" --root "$win/.." --changes . "C:\\Windows\\System32\\smss.exe" < <(sleep ${WAIT:-60}) 2>&1 | cat
+  done
+  exit
+fi
 unshare -Urm bash -c 'mount -t overlay overlay -o lowerdir="$win/..",upperdir=up,workdir=work,userxattr,volatile root &&
   cp $test.exe root/ && cp "$terminal" root/Windows/System32/ &&
   sleep ${WAIT:-60} | timeout -k 5 50 "$exe" ${OPTS:-} --run "C:\\$test.exe" --root root "C:\\Windows\\System32\\smss.exe" 2>&1 | cat'

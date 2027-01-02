@@ -12,7 +12,8 @@
   is even in the TEB (offset 0x180), as FS belongs to the guest while that runs.
 - Memory is the host's: `mmap` and `mprotect`, no page tables in software. Images are laid out
   once and mapped by all processes, copied only where they are written to.
-- Drive `C:` is a host directory, with no layer in between.
+- Drive `C:` is a host directory. With `--changes` it stays as it is, and what is new or changed is
+  in another one: see "The drive and its changes".
 - Drivers of Windows run in the same way as programs do. What they expect of the kernel is in
   `src/km`. Some plain library functions, such as those for strings and trees, are used from the
   guest's own `ntoskrnl.exe` as a library; it is never started.
@@ -22,13 +23,31 @@
 | `src/arch` | all that depends on the processor |
 | `src/boot.rs`, `src/kernel.rs` | the first process; what processes share |
 | `src/trap.rs`, `src/guard.rs` | ways into the kernel; faults within it |
-| `src/ob.rs`, `src/vm.rs`, `src/fs.rs` | objects and handles; address space; files |
+| `src/ob.rs`, `src/vm.rs`, `src/fs` | objects and handles; address space; files |
 | `src/nt` | the system calls |
 | `src/km` | the kernel's interface for drivers |
 | `src/win32k` | names of the system calls for windows and graphics |
 | `crates/wk-registry` | registry hives |
 | `guest` | the terminal service |
 | `scripts`, `tests` | building, starting, testing |
+
+## The drive and its changes
+
+`src/fs/layer.rs` needs neither a mount nor a namespace of the host's. Changed and new files are plain
+files in `up`, by the names that the guest sees. Symbolic links with a backslash, which no name of the
+guest's can have, say what of the image is not seen, or is seen elsewhere. So a file or a whole
+directory of the image is deleted or moved without copying it, in one step of the host's. The
+processes share an index of `up`, which is read at the start. Only one system at a time can have a
+directory of changes, but several can share an image.
+
+- A file is copied when it is opened for writing, or its attributes, times or descriptor change, and
+  keeps its number. A file that gets a second name is copied first, and then both are the same file of
+  the host's. Names that the image itself has for one file are copied each for itself.
+- Not as with Windows yet: who opened a file of the image for reading, or has a view of it, before it
+  was copied goes on seeing what the image has.
+- A file that was moved and then changed has its old number until the system ends, and another one
+  after that.
+- A loss of power may take with it what was written last, as the host's file system sees fit.
 
 ## What is refused to whom
 

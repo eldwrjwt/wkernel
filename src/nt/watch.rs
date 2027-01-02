@@ -15,7 +15,6 @@ use crate::{
     vm,
 };
 use std::{
-    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
         Arc, Weak,

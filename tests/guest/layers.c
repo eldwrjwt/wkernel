@@ -1,0 +1,108 @@
+// Files that the drive came with are changed, moved and deleted, and the system is started again:
+// run twice with the same changes. What is there already says which time it is.
+typedef void *H;
+typedef unsigned int U32;
+typedef unsigned long long U64;
+typedef unsigned short W;
+#define API __declspec(dllimport)
+API H CreateFileW(const W *, U32, U32, void *, U32, U32, H);
+API int SetFileInformationByHandle(H, U32, const void *, U32);
+API int GetFileInformationByHandleEx(H, U32, void *, U32);
+API int CreateHardLinkW(const W *, const W *, void *);
+API int CreateDirectoryW(const W *, void *);
+API int DeleteFileW(const W *);
+API int RemoveDirectoryW(const W *);
+API int MoveFileExW(const W *, const W *, U32);
+API U32 GetFileAttributesW(const W *);
+API int SetFileAttributesW(const W *, U32);
+API int ReadFile(H, void *, U32, U32 *, void *);
+API int WriteFile(H, const void *, U32, U32 *, void *);
+API int LockFile(H, U32, U32, U32, U32);
+API int CloseHandle(H);
+API U32 GetLastError(void);
+API H GetStdHandle(U32);
+API void ExitProcess(U32);
+API H FindFirstFileW(const W *, void *);
+API int FindNextFileW(H, void *);
+API int FindClose(H);
+
+static int bad;
+static void text(const char *s) { U32 n = 0, w; while (s[n]) n++; WriteFile(GetStdHandle(-11), s, n, &w, 0); }
+static void hex(U32 v) { char b[12]; int i = 11; b[i] = 0; do b[--i] = "0123456789abcdef"[v & 15]; while (v >>= 4); text(b + i); }
+static void check(int line, U32 got, U32 want) {
+  if (got == want) return;
+  bad++; text("line 0x"); hex(line); text(": "); hex(got); text(", not "); hex(want); text(", error "); hex(GetLastError()); text("\r\n");
+}
+#define IS(a, b) check(__LINE__, (U32)(a), (U32)(b))
+#define ETC L"C:\\Windows\\System32\\drivers\\etc"
+#define D L"C:\\layers"
+#define THERE(f) (GetFileAttributesW(f) != (U32)-1)
+#define READ 0x80000000
+#define WRITE 0x40000000
+static H file(const W *name, U32 access, U32 share, U32 how) { return CreateFileW(name, access, share, 0, how, 0x02000000, 0); }
+static U64 number(const W *name) { U64 id[3] = {0}; H h = file(name, 0x80, 7, 3); IS(GetFileInformationByHandleEx(h, 18, id, 24), 1); CloseHandle(h); return id[1]; }
+static U32 links(const W *name) { struct { U64 a, b; U32 links; char deleted, dir; } s = {0}; H h = file(name, 0x80, 7, 3); GetFileInformationByHandleEx(h, 1, &s, 24); CloseHandle(h); return s.links; }
+// The first four characters.
+static U32 begins(const W *name) { U32 v = 0, n; H h = file(name, READ, 7, 3); if (h == (H)-1) return -1; ReadFile(h, &v, 4, &n, 0); CloseHandle(h); return v; }
+static U32 put(const W *name, const char *four, U32 how) { U32 n = 0; H h = file(name, READ | WRITE, 7, how); if (h == (H)-1) return 0; WriteFile(h, four, 4, &n, 0); CloseHandle(h); return n; }
+#define IS4(name, s) IS(begins(name), *(const U32 *)(s))
+static U32 count(const W *all) { static struct { U32 a[11]; W name[280]; } f; H h = FindFirstFileW(all, &f); U32 n = 0; if (h == (H)-1) return 0; do n++; while (FindNextFileW(h, &f)); FindClose(h); return n; }
+
+static void change(void) {
+  U64 id = number(ETC L"\\hosts"), dir = number(ETC);
+  U32 many = count(ETC L"\\*");
+  // Opened for writing and not written to, then written to.
+  CloseHandle(file(ETC L"\\hosts", READ | WRITE, 7, 3));
+  IS(number(ETC L"\\hosts") == id, 1);
+  H other = file(ETC L"\\hosts", READ, 3, 3);
+  IS(put(ETC L"\\hosts", "# 1#", 3), 4);
+  IS(number(ETC L"\\hosts") == id, 1); IS4(ETC L"\\hosts", "# 1#");
+  // Who had it open still counts.
+  IS(DeleteFileW(ETC L"\\hosts"), 0); IS(GetLastError(), 32);
+  IS(LockFile(other, 0, 0, 4, 0), 1);
+  IS(put(ETC L"\\hosts", "# 2#", 3), 0);
+  CloseHandle(other);
+  IS(count(ETC L"\\*"), many);
+  // Two names.
+  IS(CreateHardLinkW(D L"\\second", ETC L"\\networks", 0), 1);
+  IS(number(D L"\\second") == number(ETC L"\\networks"), 1); IS(links(D L"\\second"), 2);
+  IS(put(D L"\\second", "# 2#", 3), 4); IS4(ETC L"\\networks", "# 2#");
+  IS(put(ETC L"\\networks", "# 3#", 3), 4); IS4(D L"\\second", "# 3#");
+  // Deleted, and another one in its place. One is only deleted.
+  id = number(ETC L"\\lmhosts.sam");
+  IS(DeleteFileW(ETC L"\\lmhosts.sam"), 1); IS(THERE(ETC L"\\lmhosts.sam"), 0); IS(count(ETC L"\\*"), many - 1);
+  IS(put(ETC L"\\LMHOSTS.SAM", "new ", 1), 4); IS4(ETC L"\\lmhosts.sam", "new "); IS(number(ETC L"\\lmhosts.sam") != id, 1);
+  IS(DeleteFileW(L"C:\\License.txt"), 1);
+  // Moved without a change, and over another one.
+  id = number(ETC L"\\services");
+  U32 was = begins(ETC L"\\services");
+  IS(MoveFileExW(ETC L"\\services", ETC L"\\protocol", 1), 1);
+  IS(number(ETC L"\\protocol") == id, 1); IS(begins(ETC L"\\protocol"), was); IS(THERE(ETC L"\\services"), 0);
+  // A whole directory, and a new one with its name, which is empty.
+  IS(MoveFileExW(ETC, D L"\\etc", 0), 1);
+  IS(number(D L"\\etc") == dir, 1); IS(THERE(ETC), 0); IS(count(D L"\\etc\\*"), many - 1);
+  IS(CreateDirectoryW(ETC, 0), 1); IS(count(ETC L"\\*"), 2);
+  IS(put(D L"\\etc\\protocol", "# 4#", 3), 4); IS(number(D L"\\etc\\protocol") == id, 1);
+  IS(SetFileAttributesW(D L"\\etc\\hosts", 2), 1);
+  // One with something in it stays.
+  IS(RemoveDirectoryW(D L"\\etc"), 0); IS(GetLastError(), 145);
+}
+
+static void again(void) {
+  IS4(D L"\\etc\\hosts", "# 1#"); IS(GetFileAttributesW(D L"\\etc\\hosts"), 2);
+  IS4(D L"\\etc\\networks", "# 3#"); IS4(D L"\\second", "# 3#");
+  IS(number(D L"\\second") == number(D L"\\etc\\networks"), 1); IS(links(D L"\\second"), 2);
+  IS4(D L"\\etc\\lmhosts.sam", "new "); IS4(D L"\\etc\\protocol", "# 4#"); IS(THERE(D L"\\etc\\services"), 0);
+  IS(THERE(L"C:\\License.txt"), 0);
+  IS(THERE(ETC), 1); IS(count(ETC L"\\*"), 2); IS(THERE(ETC L"\\hosts"), 0);
+  // All of it goes, and the directory comes back to its place.
+  IS(RemoveDirectoryW(ETC), 1); IS(MoveFileExW(D L"\\etc", ETC, 0), 1);
+  IS4(ETC L"\\hosts", "# 1#");
+}
+
+void start(void) {
+  int first = CreateDirectoryW(D, 0);
+  if (first) change(); else again();
+  text(bad ? "layers: FAILED\r\n" : first ? "layers: all passed before the restart\r\n" : "layers: all passed\r\n");
+  ExitProcess(bad);
+}

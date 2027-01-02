@@ -649,6 +649,9 @@ pub fn shut_down() -> Result<Arc<kernel::Process>> {
 pub fn start(o: &Options) -> Result<Infallible> {
     let net = o.net;
     fs::set_root(&o.root.canonicalize().map_err(|_| OBJECT_PATH_NOT_FOUND)?);
+    if let Some(c) = &o.changes {
+        fs::keep_apart(c).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0))).inspect_err(|_| say!("wkernel: {} cannot take the changes, or is in use", c.display()))?;
+    }
     if let Some(f) = &o.files {
         catalog::load(f).inspect_err(|_| say!("wkernel: {} is not a table of files", f.display()))?;
     }

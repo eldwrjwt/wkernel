@@ -4,7 +4,7 @@ use super::{
     rights::{self, section as right},
 };
 use crate::{
-    fs::Host,
+    fs::{Host, Metadata},
     arch,
     kernel::{self, kernel},
     lock::{Guard, Mutex},
@@ -292,7 +292,7 @@ impl Image {
     }
     /// Which file it is.
     pub fn key(&self) -> Option<Key> {
-        self.file.metadata().ok().map(|m| key(&m))
+        Metadata::of(&self.file).ok().map(|m| key(&m))
     }
     /// What the signature in the file is good for, which is verified at the first question. Nobody
     /// writes to the file while it is in use as an image, and who does later makes a new image of it,
@@ -323,7 +323,7 @@ impl Image {
 
 /// A file, by what the host calls it: device and number.
 pub type Key = (u64, u64);
-pub fn key(m: &std::fs::Metadata) -> Key {
+pub fn key(m: &Metadata) -> Key {
     (m.dev(), m.ino())
 }
 
@@ -379,11 +379,11 @@ pub fn process_gone(host: u32) {
 /// Exists while a file is open for writing or has a view that can be written to.
 pub struct Writer(&'static Mutex<Images>, Key);
 impl Writer {
-    pub fn is_for(&self, m: &std::fs::Metadata) -> bool {
+    pub fn is_for(&self, m: &Metadata) -> bool {
         self.1 == key(m)
     }
     /// Not possible while the file is in use as an image.
-    fn new(images: &'static Mutex<Images>, m: &std::fs::Metadata) -> Result<Writer> {
+    fn new(images: &'static Mutex<Images>, m: &Metadata) -> Result<Writer> {
         let (mut all, key) = (images.lock(), key(m));
         if all.is_image(&key) {
             return Err(SHARING_VIOLATION);
@@ -404,7 +404,7 @@ impl Drop for Writer {
     }
 }
 /// To be had before a file is opened for writing.
-pub fn writer(m: &std::fs::Metadata) -> Result<Writer> {
+pub fn writer(m: &Metadata) -> Result<Writer> {
     Writer::new(&kernel().images, m)
 }
 
@@ -443,10 +443,8 @@ impl Drop for Data {
         }
     }
 }
-pub fn fstat(fd: &OwnedFd) -> Result<std::fs::Metadata> {
-    // It is not closed here.
-    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd.as_raw_fd()) });
-    file.metadata().map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
+pub fn fstat(fd: &OwnedFd) -> Result<Metadata> {
+    Metadata::of(fd).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
 }
 fn set_length(fd: &OwnedFd, size: u64) -> Result<()> {
     if unsafe { libc::ftruncate(fd.as_raw_fd(), size as i64) } == 0 { Ok(()) } else { Err(host_error()) }
@@ -458,13 +456,13 @@ pub fn resize(fd: &OwnedFd, size: u64) -> Result<()> {
     set_length(fd, size)
 }
 /// To be held while a file is opened that loses all it has.
-pub fn emptying(m: &std::fs::Metadata) -> Result<Guard<'static, Images>> {
+pub fn emptying(m: &Metadata) -> Result<Guard<'static, Images>> {
     let all = kernel().images.lock();
     all.may_end(&key(m), 0)?;
     Ok(all)
 }
 /// Whether the file is there in the memory of a process, as an image or not.
-pub fn is_mapped(m: &std::fs::Metadata) -> bool {
+pub fn is_mapped(m: &Metadata) -> bool {
     let (key, all) = (key(m), kernel().images.lock());
     all.is_image(&key) || all.data.contains_key(&key)
 }
@@ -487,7 +485,7 @@ fn image_of(images: &'static Mutex<Images>, host: &Host, low: bool) -> Result<Ar
         std::io::ErrorKind::NotFound => OBJECT_NAME_NOT_FOUND,
         _ => ACCESS_DENIED,
     })?;
-    let m = file.metadata().map_err(|_| ACCESS_DENIED)?;
+    let m = Metadata::of(&file).map_err(|_| ACCESS_DENIED)?;
     let (key, time) = (key(&m), (m.mtime(), m.mtime_nsec()));
     // From here on nobody can begin to write to it. Somebody may be at it already; then this is
     // a copy of how it is now.
@@ -951,7 +949,7 @@ mod tests {
         // Without relocations it goes where it says.
         f[0x58 + 112 + 44] = 0;
         std::fs::write(&path, &f).unwrap();
-        let m = path.metadata().unwrap();
+        let m = path.metadata().unwrap().into();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
 
         // Who writes already may go on, and the image stays as it was.
@@ -1003,7 +1001,7 @@ mod tests {
     fn a_process_killed_at_an_image_leaves_its_file_free() {
         let images: &'static Mutex<Images> = Box::leak(Box::default());
         let file = std::fs::File::from(memfd(0).unwrap());
-        let m = file.metadata().unwrap();
+        let m = file.metadata().unwrap().into();
         images.lock().making.reserve(1);
         let child = unsafe { libc::fork() };
         if child == 0 {

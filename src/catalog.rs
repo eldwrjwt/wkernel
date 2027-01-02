@@ -6,10 +6,9 @@
 //! That is the extended attribute of Samba, in the text form that its documentation has, so that
 //! a share of the same directory agrees. Short names go by the path only: a file that is made
 //! anew gets the same one, and a file that moves loses it.
-use crate::{fs::Host, nt::reparse, status::*};
+use crate::{fs::{Host, Metadata}, nt::reparse, status::*};
 use std::{
     ffi::CStr,
-    fs::Metadata,
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Component, Path},
@@ -111,11 +110,15 @@ pub fn load(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What came with the image under a name of the host's.
+/// What came with a file of the image.
 fn original(host: &Host) -> Option<Entry<'static>> {
+    entry(&host.in_image()?)
+}
+
+fn entry(below_root: &Path) -> Option<Entry<'static>> {
     let table = TABLE.get()?;
     let mut path = String::new();
-    for c in host.on_drive()?.components() {
+    for c in below_root.components() {
         let Component::Normal(c) = c else { return None };
         path.push('/');
         path.push_str(&c.to_str()?.to_lowercase());
@@ -123,9 +126,10 @@ fn original(host: &Host) -> Option<Entry<'static>> {
     table.find(if path.is_empty() { "/" } else { &path })
 }
 
-/// The short name of a file, if it has one besides its own. All of them have a `~`.
+/// The short name of a file, if it has one besides its own. All of them have a `~`. It goes by
+/// the name and not with the file.
 pub fn short(host: &Host) -> &'static str {
-    original(host).map_or("", |e| e.short)
+    host.on_drive().and_then(entry).map_or("", |e| e.short)
 }
 
 /// The security descriptor that a file came with, in one piece.
@@ -200,6 +204,10 @@ fn write(at: &Host, attributes: u32) -> io::Result<()> {
 /// of the old one is written down, and what it says of the new one must not count.
 pub fn moves(from: &Host, to: &Host) -> io::Result<()> {
     let m = from.own_metadata()?;
+    if from.is_of_image() {
+        // It is still known where that has it.
+        return Ok(());
+    }
     if m.is_symlink() || original(from).is_none() && original(to).is_none() {
         return Ok(());
     }
@@ -215,6 +223,20 @@ pub fn moves(from: &Host, to: &Host) -> io::Result<()> {
         for name in from.names()? {
             moves(&from.join(&name), &to.join(&name))?;
         }
+    }
+    Ok(())
+}
+
+/// Writes down what the table says of a file of the image with `to`, which will not be known
+/// as its copy.
+pub fn carry(image: &Path, to: &Host) -> io::Result<()> {
+    let Some(e) = entry(image) else { return Ok(()) };
+    let m = to.own_metadata()?;
+    if own(to).is_none() {
+        write(to, e.attributes | if m.mode() & 0o222 == 0 { READ_ONLY } else { 0 })?;
+    }
+    if !e.descriptor.is_empty() && to.attribute(SECURITY, MOST).is_err() {
+        set_security(to, &m, e.descriptor)?;
     }
     Ok(())
 }

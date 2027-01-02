@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     catalog,
-    fs::{self, Host},
+    fs::{self, Host, Metadata},
     kernel::kernel,
     lock::Mutex,
     ob::{self, File, Object},
@@ -22,11 +22,10 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    fs::Metadata,
     hash::{Hash, Hasher},
     io::ErrorKind,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd},
+        fd::{AsRawFd, BorrowedFd},
         unix::fs::MetadataExt,
     },
     sync::{
@@ -574,7 +573,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
             _ => {}
         }
     }
-    let dir = before.as_ref().map_or(options & 1 != 0, Metadata::is_dir);
+    let dir = before.as_ref().map_or(options & 1 != 0, |m| m.is_dir());
     let security = if file && before.is_none() {
         file_security::of_new(a.security, &host, dir)
     } else {
@@ -661,7 +660,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     }
     let fd = std::fs::File::from(fd.map_err(from_host)?);
     if file && (mask.is_some() || before.is_none()) {
-        let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
+        let m = Metadata::of(&fd).map_err(|_| ACCESS_DENIED)?;
         if share_guard.as_ref().is_none_or(|s| !s.is_for(&m)) {
             drop(share_guard.take());
             share_guard = Some(share(&m)?);
@@ -669,7 +668,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     }
     if writes(flags) {
         // It may be new, and an overlay makes another file of one that is written to.
-        let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
+        let m = Metadata::of(&fd).map_err(|_| ACCESS_DENIED)?;
         if writer.as_ref().is_none_or(|w| !w.is_for(&m)) {
             writer = Some(super::section::writer(&m)?);
         }
@@ -1209,9 +1208,7 @@ pub(super) fn place_of(f: &File) -> Host {
 }
 
 pub(super) fn stat(f: &File) -> Result<Metadata> {
-    // Only borrowed: the file stays open.
-    let fd = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(f.fd.as_raw_fd()) });
-    fd.metadata().map_err(from_host)
+    Metadata::of(&f.fd).map_err(from_host)
 }
 
 fn attributes_of(f: &File, m: &Metadata) -> u32 {
@@ -1501,8 +1498,7 @@ fn volume(cx: &mut Cx) -> Result<Status> {
         needs(has, right::READ_DATA)?;
     }
     let m = stat(&f)?;
-    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
-    unsafe { libc::fstatvfs(f.fd.as_raw_fd(), &mut v) };
+    let v = super::disk::space(&f);
     let unit = (v.f_frsize as u32 / 512).max(1);
     let b = Blob::default();
     let b = match class {
@@ -1804,7 +1800,7 @@ mod tests {
         let shares: &'static Shares = Box::leak(Box::default());
         let path = std::env::temp_dir().join(format!("wkernel-share-test-{}", std::process::id()));
         let f = std::fs::File::create(&path).unwrap();
-        let m = f.metadata().unwrap();
+        let m = f.metadata().unwrap().into();
         let open = |mask| Share::acquire(shares, &m, &Host::named(&path), Some(mask));
         let rw_excl = ShareMask::from(0xC000_0000, 0).unwrap();
         let del_all = ShareMask::from(0x1_0000, 7).unwrap();
@@ -1850,7 +1846,7 @@ mod tests {
     fn a_name_goes_with_the_last_who_has_it_open() {
         let shares: &'static Shares = Box::leak(Box::default());
         let (one, two) = (Host::named(std::env::temp_dir()), &Host::named("/two"));
-        let m = one.metadata().unwrap();
+        let m = one.metadata().unwrap().into();
         let open = |name| Share::acquire(shares, &m, name, None);
         let (a, b, other) = (open(&one).unwrap(), open(&one).unwrap(), open(two).unwrap());
         a.doom(true);
