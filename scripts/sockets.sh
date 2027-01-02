@@ -22,7 +22,7 @@ start='mount -t overlay overlay -o lowerdir="$win/..",upperdir=up,workdir=work,u
 unshare -Urm bash -c "$start && run --run 'C:\\sockets.exe'" || true
 # The other machine is a namespace, connected to one that stands for this machine.
 cat > machines.py <<'E'
-import ctypes, fcntl, os, socket, struct, sys, threading, time
+import ctypes, fcntl, os, socket, ssl, struct, sys, threading, time
 def attribute(kind, data): return struct.pack("HH", 4 + len(data), kind) + data + b"\0" * (-len(data) % 4)
 def pair(pid):
     """An Ethernet cable from here to the namespace of a process."""
@@ -47,12 +47,22 @@ def serve(ip="0.0.0.0", port=80):
     while True:
         c = t.accept()[0]
         while d := c.recv(64): c.sendall(d)
+def secure(port, name):
+    """Answers over TLS, with a certificate that nobody knows."""
+    how = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); how.load_cert_chain(f"{name}.pem", f"{name}.key")
+    t = socket.create_server(("10.0.0.1", port))
+    while True:
+        c = t.accept()[0]
+        try:
+            with how.wrap_socket(c, server_side=True) as c: c.recv(4096); c.sendall(b"HTTP/1.0 200 OK\r\n\r\nan answer\n"); c.unwrap()
+        except OSError: pass  # the guest hangs up when it does not like the certificate
 up, ready = os.pipe(), os.pipe()
 if (child := os.fork()) == 0:
     ctypes.CDLL(None).prctl(1, 9)  # ends with its parent
     if ctypes.CDLL(None).unshare(0x40000000): sys.exit("no namespace")
     os.write(ready[1], b"1"); os.read(up[0], 1)
     address(b"e1", 10, 0, 0, 1); address(b"e1:1", 169, 254, 169, 254)
+    for a in (443, "good"), (444, "old"): threading.Thread(target=secure, args=a, daemon=True).start()
     os.write(ready[1], b"1"); serve()
 os.read(ready[0], 1); pair(child)
 address(b"lo", 127, 0, 0, 1); address(b"e0", 10, 0, 0, 2); address(b"e0:1", 169, 254, 0, 1)
@@ -72,4 +82,34 @@ print("machines are up", flush=True)
 time.sleep(100)
 E
 echo nameserver 127.0.0.11 > resolv.conf
-unshare -Urmn --kill-child bash -c "$start"' && mount --bind resolv.conf /etc/resolv.conf && { python3 -I machines.py & sleep 4; run --net --run "C:\\sockets.exe net"; kill %1; }' || true
+# Certificates that vouch for themselves, one of them long past. They and their keys are for this run.
+certificate() {
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout $1.key -out $1.pem -subj "/CN=$1 of the test" -addext subjectAltName=DNS:test.example "${@:2}" 2> /dev/null
+}
+certificate good -days 2; certificate old -not_before 20200101000000Z -not_after 20210101000000Z
+# A wrong one must be refused for its own reason.
+cat > tls.cmd <<'E'
+@echo off
+rem Small images have no tool to trust a certificate with.
+if not exist %windir%\System32\certutil.exe exit
+set bad=0
+call :ask 60 0x80090325 "nobody knows it" test.example 443
+certutil -f -addstore Root C:\good.pem >nul || set bad=1
+certutil -f -addstore Root C:\old.pem >nul || set bad=1
+call :ask 0 "an answer" "it is known" test.example 443
+call :ask 60 0x80090322 "another name" other.example 443
+call :ask 35 0x80090328 "out of date" test.example 444
+certutil -delstore Root "good of the test" >nul || set bad=1
+call :ask 60 0x80090325 "no longer known" test.example 443
+if %bad%==0 (echo certificates: all passed) else echo certificates: FAILED
+exit
+:ask
+curl -sS -m 10 --resolve %4:%5:10.0.0.1 https://%4:%5/ >C:\tls.txt 2>&1
+set got=%errorlevel%
+type C:\tls.txt
+if %got%==%1 (find "%~2" C:\tls.txt >nul && echo   %~3: right && goto :eof)
+echo   %~3: %got% instead of %1
+set bad=1
+E
+sed -i 's/$/\r/' tls.cmd
+unshare -Urmn --kill-child bash -c "$start"' && cp tls.cmd good.pem old.pem root/ && mount --bind resolv.conf /etc/resolv.conf && { python3 -I machines.py & sleep 4; run --net --run "C:\\Windows\\System32\\cmd.exe /c C:\\sockets.exe net& C:\\tls.cmd"; kill %1; }' || true
