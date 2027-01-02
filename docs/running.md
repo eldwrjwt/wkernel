@@ -29,7 +29,9 @@ A system with a screen:
 
     scripts/boot.sh DIR STATE --screen screen.png --input keys
 
-It measures 1280x800 pixels, or what `--screen-size 1920x1080` says.
+It measures 1280x800 pixels, or what `--screen-size 1920x1080` says. Windows keeps the size it first
+had for this screen: if the changes in STATE come from a start with another one, the picture has
+bars. With `--own-display` each size is a monitor of its own and there are none.
 
 Its screen in a window on this machine, with keyboard and mouse. The window is a program of its
 own, for which SDL 2 has to be there (`brew install sdl2`, `apt install libsdl2-dev`); with

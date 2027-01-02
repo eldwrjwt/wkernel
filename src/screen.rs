@@ -6,7 +6,7 @@ use std::{
     os::fd::RawFd,
     sync::{
         OnceLock,
-        atomic::{AtomicU64, Ordering::*, fence},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*, fence},
     },
     time::{Duration, Instant},
 };
@@ -14,7 +14,8 @@ use std::{
 /// Unless somebody says something else.
 const USUAL: (u32, u32) = (1280, 800);
 const LEAST: (u32, u32) = (640, 480);
-const MOST: (u32, u32) = (4096, 4096);
+/// A monitor can say no more of itself.
+const MOST: (u32, u32) = (4095, 4095);
 
 /// What the screen measures, in pixels of four bytes: height, width, and whether that is settled. It
 /// is when Windows first asks, and stays so.
@@ -45,15 +46,26 @@ impl Size {
     }
 }
 static GIVEN: AtomicU64 = AtomicU64::new(0);
+static DPI: AtomicU32 = AtomicU32::new(0);
 
-/// From WIDTHxHEIGHT. False if it is no such thing, or no size that a screen may have.
+/// WIDTHxHEIGHT, and @DPI if it is known. `None` if it is no such thing, or no size that a screen
+/// may have.
+fn read(text: &str) -> Option<((u32, u32), u32)> {
+    let (size, dpi) = text.split_once('@').map_or((text, Some(0)), |(s, d)| (s, d.parse().ok().filter(|d| (40..=1200).contains(d))));
+    let (w, h) = size.split_once('x')?;
+    let size = (w.parse().ok()?, h.parse().ok()?);
+    Some((size, dpi?)).filter(|_| nearest(size) == size)
+}
+/// Takes the size from the command line. False if it is none.
 pub fn measure(text: &str) -> bool {
-    let Some((Ok(w), Ok(h))) = text.split_once('x').map(|(w, h)| (w.parse(), h.parse())) else { return false };
-    let fits = nearest((w, h)) == (w, h);
-    if fits {
-        GIVEN.store(Size::pack((w, h)), Relaxed);
-    }
-    fits
+    let Some((size, dpi)) = read(text) else { return false };
+    GIVEN.store(Size::pack(size), Relaxed);
+    DPI.store(dpi, Relaxed);
+    true
+}
+/// How close the pixels are, or 0 if nobody has said it.
+pub fn dpi() -> u32 {
+    DPI.load(Relaxed)
 }
 fn nearest((w, h): (u32, u32)) -> (u32, u32) {
     (w.clamp(LEAST.0, MOST.0), h.clamp(LEAST.1, MOST.1))
@@ -61,6 +73,21 @@ fn nearest((w, h): (u32, u32)) -> (u32, u32) {
 /// For who tells Windows, or others, and cannot take it back.
 pub fn size() -> (u32, u32) {
     kernel().screen_size.settle()
+}
+
+/// How many bytes of memory are behind the screen.
+pub fn room() -> u64 {
+    let (w, h) = size();
+    4 * u64::from(w) * u64::from(h)
+}
+
+static OWN: AtomicBool = AtomicBool::new(false);
+pub fn want_own() {
+    OWN.store(true, Relaxed)
+}
+/// Whether a driver of ours shows the screen, and not BasicDisplay.sys.
+pub fn is_own() -> bool {
+    OWN.load(Relaxed)
 }
 
 static FILE: OnceLock<String> = OnceLock::new();
@@ -244,11 +271,14 @@ mod tests {
     fn a_size_is_settled_once() {
         let s = Size::given();
         assert_eq!((s.now(), s.settle()), (USUAL, USUAL));
-        for no in ["", "1280", "x", "1280x", "-1x900", "639x480", "4096x4097", "1280x800x4"] {
-            assert!(!measure(no), "{no}");
+        for no in ["", "1280", "x", "1280x", "-1x900", "639x480", "4095x4096", "1280x800x4"] {
+            assert!(read(no).is_none(), "{no}");
+        }
+        for (text, is) in [("1280x800", Some(0)), ("1080x2340@420", Some(420)), ("1280x800@", None), ("1280x800@0", None)] {
+            assert_eq!(read(text).map(|r| r.1), is, "{text}");
         }
         assert_eq!(Size(Size::pack(MOST).into()).now(), MOST);
-        assert_eq!(nearest((1080, 9000)), (1080, 4096));
+        assert_eq!(nearest((1080, 9000)), (1080, 4095));
     }
     #[test]
     fn picture() {

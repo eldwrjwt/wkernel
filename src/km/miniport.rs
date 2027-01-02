@@ -125,12 +125,9 @@ fn image_of(f: extern "efiapi" fn(u64, u32, u64, u32, u32) -> u32) -> u64 {
 /// What a setup would write: the device with its driver, and the driver's own key. Nothing of it
 /// stays in the system's files.
 fn install(d: &host::Device, device: &str, class: &str) -> std::result::Result<(), wk_registry::Error> {
-    const SET: &str = r"\Registry\Machine\SYSTEM\CurrentControlSet";
-    let text = |s: &str| (1, s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
     let list = |l: &[String]| (7, l.iter().flat_map(|s| s.encode_utf16().chain([0])).chain([0]).flat_map(u16::to_le_bytes).collect());
-    let number = |n: u32| (4, n.to_le_bytes().to_vec());
     let names = hardware(d);
-    let keys: [(String, Vec<(&str, (u32, Vec<u8>))>); 4] = [
+    let keys: [Key; 4] = [
         (format!(r"Services\{SERVICE}"), vec![("Type", number(1)), ("Start", number(3)), ("ErrorControl", number(0))]),
         (
             format!(r"Enum\{device}"),
@@ -154,6 +151,19 @@ fn install(d: &host::Device, device: &str, class: &str) -> std::result::Result<(
             ],
         ),
     ];
+    keep(&keys)
+}
+/// A key under the control set, and its values with their kinds.
+pub type Key<'a> = (String, Vec<(&'a str, (u32, Vec<u8>))>);
+pub fn number(n: u32) -> (u32, Vec<u8>) {
+    (4, n.to_le_bytes().to_vec())
+}
+pub fn text(s: &str) -> (u32, Vec<u8>) {
+    (1, s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect())
+}
+/// Writes such keys for as long as the system runs.
+pub fn keep(keys: &[Key]) -> std::result::Result<(), wk_registry::Error> {
+    const SET: &str = r"\Registry\Machine\SYSTEM\CurrentControlSet";
     let mut r = registry();
     let o = CreateOptions { volatile: true, ..Default::default() };
     for (key, values) in keys {
@@ -162,7 +172,7 @@ fn install(d: &host::Device, device: &str, class: &str) -> std::result::Result<(
             k = r.create_key(Some(k), &utf16(part), &o)?.0;
         }
         for (name, (kind, data)) in values {
-            r.set_value(k, &utf16(name), kind, &data)?;
+            r.set_value(k, &utf16(name), *kind, data)?;
         }
     }
     Ok(())
@@ -177,43 +187,44 @@ pub fn add() {
     if let Err(e) = install(d, &device, &class) {
         return gap!("the adapter of the host's GPU has no keys: {e:?}");
     }
-    let r = register(driver);
+    let r = register(driver, SERVICE, INITIALIZE, &functions());
     note!("the driver of the host's GPU is registered: {r:#x}");
 }
-extern "efiapi" fn refuse(_device: u64, p: u64) -> Status {
+pub extern "efiapi" fn refuse(_device: u64, p: u64) -> Status {
     io::finish(p, INVALID_DEVICE_REQUEST);
     INVALID_DEVICE_REQUEST
 }
 
 // The driver.
 
-/// The version of DRIVER_INITIALIZATION_DATA, and the control code of dxgkrnl's device that
-/// returns the address of DxgkInitialize. Both observed from BasicRender.sys.
+/// The version of DRIVER_INITIALIZATION_DATA and of KMDDOD_INITIALIZATION_DATA, and the control code
+/// of dxgkrnl's device that returns the address of DxgkInitialize. Observed from BasicRender.sys and
+/// BasicDisplay.sys.
 const VERSION: u32 = 0x11007;
 const INITIALIZE: u32 = 0x23_0047;
 /// DXGKDDI_WDDMv2: the first that lets a GPU use the addresses of processes. Ours does: the host's
 /// Vulkan runs in them. Concluded from 0x3200 for 3.2, observed from BasicRender.sys.
 const WDDM: u32 = 0x2000;
 
-/// Gives dxgkrnl our functions.
-fn register(driver: u64) -> Status {
+/// Gives dxgkrnl the functions of a driver of ours, through the function that it returns for `code`.
+pub fn register(driver: u64, service: &str, code: u32, functions: &[(u64, *const ())]) -> Status {
     let (mut name, mut key) = ([0u64; 2], [0u64; 2]);
     io::string(name.as_mut_ptr() as u64, r"\Device\DxgKrnl");
-    io::string(key.as_mut_ptr() as u64, &format!(r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\{SERVICE}"));
+    io::string(key.as_mut_ptr() as u64, &format!(r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\{service}"));
     let (mut file, mut device) = (0, 0);
     let r = io::IoGetDeviceObjectPointer(name.as_ptr() as u64, 0, &mut file, &mut device);
     if r != SUCCESS {
         return r;
     }
     let mut initialize = 0u64;
-    let r = io::internal_control(device, INITIALIZE, &raw mut initialize as u64, 8);
+    let r = io::internal_control(device, code, &raw mut initialize as u64, 8);
     if r != SUCCESS || initialize == 0 {
         return if r == SUCCESS { NOT_SUPPORTED } else { r };
     }
     // A version, and a function in each place after it. More than there are.
     let table = ex::zeroed(8 * 256);
     unsafe { vm::write(table, VERSION) };
-    for (i, f) in functions() {
+    for &(i, f) in functions {
         unsafe { vm::write(table + 8 * i, image::callable(f)) };
     }
     let r = super::enter(initialize, [driver, key.as_ptr() as u64, table, 0]) as Status;

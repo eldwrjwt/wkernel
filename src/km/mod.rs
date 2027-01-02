@@ -8,6 +8,7 @@ mod apc;
 mod atom;
 pub mod debug;
 mod dev;
+mod display;
 mod ex;
 pub mod image;
 mod heap;
@@ -16,6 +17,7 @@ mod ke;
 pub mod licence;
 mod lpc;
 mod miniport;
+mod monitor;
 pub mod mm;
 mod obj;
 pub mod pnp;
@@ -223,6 +225,7 @@ pub struct State {
     callbacks: callback::All,
     pnp: pnp::Pnp,
     miniport: miniport::State,
+    display: display::State,
     tls: crate::lock::Mutex<Vec<bool>>,
     /// There are news of objects that no guest's thread will tell.
     orphans: AtomicU32,
@@ -442,7 +445,14 @@ pub fn start(path: &str) -> Result<Status> {
     for d in ["cng.sys", "ahcache.sys", "pdc.sys", "dxgkrnl.sys", "basicdisplay.sys", "basicrender.sys"] {
         if image::find(d).is_some() && !state().started.lock().contains(&d) {
             state().started.lock().push(d);
-            ke::as_system(|| begin(d).map(|_| pnp::start()))?;
+            ke::as_system(|| {
+                match d == "basicdisplay.sys" && crate::screen::is_own() {
+                    true => display::add(),
+                    false => _ = begin(d)?,
+                }
+                pnp::start();
+                Ok::<_, Status>(())
+            })?;
         }
     }
     if crate::gpu::host::device().is_some() && !state().started.lock().contains(&"gpu") {

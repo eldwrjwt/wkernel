@@ -354,16 +354,23 @@ fn switch(link: &str, on: bool) -> Status {
     SUCCESS
 }
 
+/// Maps the screen for a driver of ours.
+pub fn map_screen() -> u64 {
+    map_io(SCREEN, crate::screen::room())
+}
+pub fn frames() -> &'static Frames {
+    &pnp().frames
+}
+
 /// The section behind the screen, as drivers know it.
 fn screen() -> u64 {
     let at = &pnp().screen;
     if at.load(Acquire) == 0 {
-        let (w, h) = crate::screen::size();
-        let Ok(s) = section::anonymous(4 * u64::from(w) * u64::from(h)) else { return 0 };
+        let Ok(s) = section::anonymous(crate::screen::room()) else { return 0 };
         let mut t = tables();
         if at.load(Acquire) == 0 {
             if let Some(fd) = &s.memfd {
-                crate::screen::watch(fd.as_raw_fd(), (w, h), &pnp().frames);
+                crate::screen::watch(fd.as_raw_fd(), crate::screen::size(), &pnp().frames);
                 kernel().screen.store(fd.as_raw_fd(), Release);
             }
             let id = t.add(Object::Section(s.into()), None);
@@ -406,8 +413,7 @@ pub extern "efiapi" fn counted(_device: u64, _p: u64, out: u64) -> Status {
 }
 
 fn map_io(at: u64, size: u64) -> u64 {
-    let (w, h) = crate::screen::size();
-    if !(SCREEN..SCREEN + 4 * u64::from(w) * u64::from(h)).contains(&at) {
+    if !(SCREEN..SCREEN + crate::screen::room()).contains(&at) {
         gap!("a driver maps the hardware at {at:#x}+{size:#x}");
         return 0;
     }
@@ -498,7 +504,8 @@ exports! { TABLE:
             (Some(_), 0xC) => Some(PCI.to_vec()),
             (Some(_), 0xE) => Some(vec![0; 4]),
             (Some(_), 0x10) => Some(vec![0, 0, 1, 0]),
-            (None, 0xC) if screen => Some(ONLY_MEMORY.to_vec()),
+            // Without it dxgkrnl removes a device that shows pictures as soon as it has it (observed).
+            (None, 0xC) if screen || n.name == super::display::SERVICE => Some(ONLY_MEMORY.to_vec()),
             _ => None,
         };
         if let Some(data) = plain {
