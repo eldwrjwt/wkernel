@@ -143,12 +143,12 @@ ICMPv4 type 11 (ICMPv6 type 3) lets that in.
 With `--vulkan libvulkan.so.1` guests use the host's Vulkan, through a `vulkan-1.dll` of ours that
 lies beside the program:
 
-    guest/vulkan/build.sh OUT x64
+    guest/vulkan/build.sh OUT x64       # or arm64
 
 Vulkan has no surfaces and swapchains yet: its programs can draw, but not present. Direct3D 11 works the
 same way on top of it, with DXVK, which the script fetches:
 
-    guest/d3d11/build.sh DIR
+    guest/d3d11/build.sh DIR            # and arm64, for guests on ARM64
 
 `DIR/out/triangle.exe` and `vulkan-1.dll` then belong in one directory of the guest and `DIR/out/dxvk`
 below it. In a Server Core image, `compare.py` says whether the picture is right:

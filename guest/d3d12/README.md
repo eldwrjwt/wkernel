@@ -27,7 +27,7 @@ written says so once in the log, and fails where it can.
 | `window_test` | `window_test12.exe`, for the guest: moving windows on the GPU and on WARP, and which driver drew them. `../d3d11/window_test.py --12` reads pictures of the screen. |
 | `lose` | for tests: a Vulkan that loses the device when it is told to |
 
-`build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler
+`build.sh DIR [arm64]` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler
 checks memory in the tests too.
 
 ## In the guest

@@ -429,7 +429,14 @@ static void lost(IDXGIAdapter *adapter) {
 
 static LONG WINAPI crashed(EXCEPTION_POINTERS *e) {
   auto *at = static_cast<char *>(e->ExceptionRecord->ExceptionAddress);
-  if (!at) at = *reinterpret_cast<char **>(e->ContextRecord->Rsp), printf("a call of 0 from\n");
+  if (!at) {
+#ifdef __aarch64__
+    at = reinterpret_cast<char *>(e->ContextRecord->Lr);
+#else
+    at = *reinterpret_cast<char **>(e->ContextRecord->Rsp);
+#endif
+    printf("a call of 0 from\n");
+  }
   HMODULE in = nullptr;
   char name[MAX_PATH] = "?";
   GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, at, &in);
