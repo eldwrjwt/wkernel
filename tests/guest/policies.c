@@ -82,13 +82,19 @@ static void no_windows(void) {
 
 static U32 raised;
 static int seen(U32 **e) { if (*e[0] != NO_HANDLE) return 0; raised++; return -1; }
+// What a call returns that has raised an exception: on ARM64 ntdll.dll leaves there what the exception has.
+#ifdef __aarch64__
+#define WRONG(call) do { U32 is = (U32)(call); if (!strict) IS(is, NO_HANDLE); } while (0)
+#else
+#define WRONG(call) IS(call, NO_HANDLE)
+#endif
 // Each raises an exception, and returns all the same, but for what can be no handle or is one of another kind.
 static void handles(U32 strict) {
   H e, s; U64 n = 0x1000; raised = 0;
   IS(NtCreateEvent(&e, 0x1F0003, 0, 0, 0), 0); IS(NtSetEvent(e, 0), 0); IS(NtCreateSection(&s, 0xF001F, 0, &n, 4, 0x8000000, 0), 0); IS(NtSetEvent(s, 0), 0xC0000024); IS(NtClose(s), 0);
   IS(NtClose(0), NO_HANDLE); IS(NtClose(ME), 0); IS(NtClose(e), 0); IS(raised, 0);
-  IS(NtClose(e), NO_HANDLE); IS(raised, strict); IS(NtSetEvent((H)0x77778, 0), NO_HANDLE); IS(raised, 2 * strict);
-  IS(NtSetEvent((H)-0x1230, 0), NO_HANDLE); IS(raised, 3 * strict);
+  WRONG(NtClose(e)); IS(raised, strict); WRONG(NtSetEvent((H)0x77778, 0)); IS(raised, 2 * strict);
+  WRONG(NtSetEvent((H)-0x1230, 0)); IS(raised, 3 * strict);
 }
 
 static void within(U32 kind) {
