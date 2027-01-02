@@ -1583,23 +1583,33 @@ fn give(cx: &mut Cx, c: Call, s: &Arc<Socket>, g: Give, may_wait: bool) -> Resul
 
 fn connect(cx: &mut Cx, c: Call, s: &Arc<Socket>, to: Vec<u8>) -> Result<Status> {
     let begun = Cell::new(false);
-    c.run(cx, s.clone(), (0, 0), (None, false), |r| {
+    let ended = Cell::new(None);
+    let status = c.run(cx, s.clone(), (0, 0), (None, false), |r| {
         let mut state = s.state.lock();
         if !begun.replace(true) {
             s.connect(&mut state, &to)?;
         }
+        // An attempt is never over within the call, however near the other end is. Programs
+        // that want no completion for what ends at once wait for this one.
+        let Some(r) = r else { return Err(PENDING) };
         s.arrive(&mut state);
-        match state.phase {
+        let status = match state.phase {
             Phase::Connecting => {
-                if let Some(r) = r {
-                    state.connector = Some(r.clone());
-                }
-                Err(PENDING)
+                state.connector = Some(r.clone());
+                return Err(PENDING);
             }
-            Phase::Connected => Ok((SUCCESS, 0)),
-            _ => Err(state.failed),
+            Phase::Connected => SUCCESS,
+            _ => state.failed,
+        };
+        if r.waits {
+            return if status == SUCCESS { Ok((SUCCESS, 0)) } else { Err(status) };
         }
-    })
+        r.settle(status, 0, &[]);
+        ended.set(Some(r.clone()));
+        Err(PENDING)
+    });
+    io::finish(ended.take().into_iter().collect());
+    status
 }
 
 /// Waits for something to happen to one of several sockets.

@@ -47,6 +47,7 @@ API int QueryPerformanceCounter(U64 *);
 API void ExitProcess(U32);
 API H CreateIoCompletionPort(H, H, S, U32);
 API int GetQueuedCompletionStatus(H, U32 *, S *, OV **, U32);
+API int NtSetInformationFile(H, void *, const void *, U32, U32);
 API int CloseHandle(H);
 API const W *GetCommandLineW(void);
 API H LoadLibraryExW(const W *, H, U32);
@@ -196,6 +197,25 @@ static void accept_ex(void) {
   IS(GetQueuedCompletionStatus(port, &n, &key, &r, 1000), 0); IS(r, &o);
   a = server(&l, 0); IS(connect(s, &a, sizeof a), 0); x = accept(l, 0, 0); IS(x != NONE, 1);
   closesocket(x); closesocket(l); closesocket(s); CloseHandle(port);
+}
+
+// However near the other end is, this ends later. Who wants to hear of nothing that ends at once,
+// as WinHTTP does, would wait for ever otherwise.
+static void connect_ex(void) {
+  static const U32 id[4] = {0x25a207b9, 0x4660ddf3, 0xe576e98e, 0x3e06748c};
+  int (*connect_to)(S, const void *, int, void *, U32, U32 *, OV *);
+  S l, c, key; U32 n; IN4 a = server(&l, 0), any = at(0, 0);
+  for (int k = 0; k < 2; k++) {
+    OV o = {0}, *r = 0; S io[2];
+    c = tcp(); IS(bind(c, &any, sizeof any), 0);
+    IS(WSAIoctl(c, 0xC8000006, (void *)id, 16, &connect_to, sizeof connect_to, &n, 0, 0), 0);
+    H port = CreateIoCompletionPort((H)c, 0, 7, 0); n = 1; IS(NtSetInformationFile((H)c, io, &n, 4, 41), 0);
+    IS(connect_to(c, &a, sizeof a, 0, 0, 0, &o), 0); IS(WSAGetLastError(), 997);
+    IS(GetQueuedCompletionStatus(port, &n, &key, &r, 5000), !k); IS(r, &o); IS(key, 7);
+    if (!k) { IS(setsockopt(c, 0xFFFF, 0x7010, 0, 0), 0); IS(send(c, "x", 1, 0), 1); }
+    // Then nobody is there.
+    closesocket(c); CloseHandle(port); if (!k) closesocket(l);
+  }
 }
 
 static void datagrams(void) {
@@ -506,7 +526,7 @@ void start(void) {
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
   if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); } else {
-  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(beside); RUN(version6); RUN(options); RUN(speed);
+  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(version6); RUN(options); RUN(speed);
 #ifdef _WIN64
   RUN(filters);
 #endif

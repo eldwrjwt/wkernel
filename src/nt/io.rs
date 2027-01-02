@@ -170,7 +170,7 @@ pub struct Request {
     thread: Arc<Thread>,
     process: Arc<Process>,
     /// The thread sleeps until the end and does the rest itself.
-    waits: bool,
+    pub waits: bool,
     /// Bound to a port, it outlives its thread.
     bound: bool,
     device: Arc<dyn Device>,
