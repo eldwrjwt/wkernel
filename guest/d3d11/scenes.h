@@ -1016,6 +1016,37 @@ template <class T> struct Triangle {
     return p;
   }
 };
+// Lines of one pixel, plain and smooth, some of which pass behind the viewer; and a number that is made of the last
+// bits of a sine, as programs make random ones.
+template <class T> Picture lines() {
+  Canvas<T> c;
+  T &t = c.t;
+  const Registers in = {{"AT", 0, NONE, XYZW, F32}}, out = {{"SV_Position", 0, POSITION, XYZW, F32}};
+  Shader vs = shader(VERTEX, in, out, {ins(MOV, {to(OUTPUTS, 0, XYZW), from(INPUTS, 0)})});
+  Shader ps = shader(PIXEL, out, {{"SV_Target", 0, NONE, XYZW, F32}}, {ins(MOV, {o0, number(1)})});
+  // A floor of lines below the viewer, to the far end and across, seen with a right angle.
+  std::vector<std::array<float, 4>> ends;
+  auto end = [&](float x, float z) { ends.push_back({x, -1, z - .1f, z}); };
+  for (int i = -10; i <= 10; i++) end(float(i), -10), end(float(i), 10), end(-10, float(i)), end(10, float(i));
+  for (bool smooth : {false, true}) {
+    t.clear(c.view, {0, 0, 0, 1});
+    D3D11_RASTERIZER_DESC1 r = {D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, smooth, 0};
+    t.set_raster(t.raster(r));
+    t.set_layout(t.layout({{"AT", DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, 0}}, vs));
+    t.set_vertices(0, c.buffer(ends.data(), ends.size() * 16, D3D11_BIND_VERTEX_BUFFER), 16, 0);
+    t.set_topology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    t.set_vs(t.vertex_shader(vs)), t.set_ps(t.pixel_shader(ps));
+    t.draw(uint32_t(ends.size()), 0);
+    c.read();
+  }
+  t.set_vertices(0, c.corners, 8, 0), t.set_layout(c.layout), t.set_vs(c.vs), t.set_topology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  t.set_ps(t.pixel_shader(pixel({ins(MAD, {to(TEMP, 0, XYZW), from(INPUTS, 1, swizzle(0, 1, 0, 1)), number(900, 900, 70, 70), number(0)}),
+                                 ins(SINCOS, {to(TEMP, 0, XYZW), {0x0000d000}, r0}), ins(MUL, {to(TEMP, 0, XYZW), r0, number(43758.5453f)}),
+                                 ins(FRC, {o0, r0})})));
+  c.draw({Quad::at(0, 0, 256, 256, {})});
+  c.read();
+  return c.p;
+}
 template <class T> Picture triangle() {
   Triangle<T> s;
   s.draw();

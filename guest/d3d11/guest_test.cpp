@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
   COMPARE(copies);
   COMPARE(stages);
   COMPARE(computing);
+  COMPARE(lines);
   with(windows, [] { return discarding(), 0; });
   puts("ok");
 }

@@ -298,6 +298,7 @@ int main(int argc, char **argv) {
 
   COMPARE(stages);
   COMPARE(computing);
+  COMPARE(lines);
   long_run();
   puts("ok");
 }
