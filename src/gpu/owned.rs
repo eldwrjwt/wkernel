@@ -270,19 +270,34 @@ pub enum Kind {
     Unknown,
 }
 
-/// An `ioctl` that returns a descriptor: its number without the size, and where in its structure
-/// the result and the flags are. Those that all drivers have; drivers have others.
-const IOCTLS: [(u32, usize, Option<usize>); 5] = [
+/// Where an `ioctl` puts a descriptor.
+#[derive(Clone, Copy)]
+enum Place {
+    /// So far into its structure.
+    In(usize),
+    /// Where a pointer leads that is so far into it, if it begins with this number.
+    Behind(usize, u32),
+}
+use Place::*;
+
+/// An `ioctl` that returns a descriptor: its number without the size, and where the result and, in
+/// its structure, the flags are. Drivers have others.
+const IOCTLS: [(u32, Place, Option<usize>); 7] = [
     // DRM_IOCTL_PRIME_HANDLE_TO_FD: handle, flags, fd
-    (0x642D, 8, Some(4)),
+    (0x642D, In(8), Some(4)),
     // DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: handle, flags, fd
-    (0x64C1, 8, None),
+    (0x64C1, In(8), None),
     // DMA_BUF_IOCTL_EXPORT_SYNC_FILE: flags, fd
-    (0x6202, 4, None),
+    (0x6202, In(4), None),
     // SYNC_IOC_MERGE: name, fd2, fence, flags
-    (0x3E03, 36, None),
+    (0x3E03, In(36), None),
     // DMA_HEAP_IOCTL_ALLOC: length, fd, fd_flags
-    (0x4800, 8, Some(12)),
+    (0x4800, In(8), Some(12)),
+    // IOCTL_KGSL_TIMESTAMP_EVENT: type, timestamp, context_id, priv, len. For events of type
+    // KGSL_TIMESTAMP_EVENT_FENCE `priv` is where the descriptor goes.
+    (0x0933, Behind(16, 2), None),
+    // IOCTL_KGSL_SYNCSOURCE_CREATE_FENCE: id, fence_fd
+    (0x0942, In(4), None),
 ];
 const fn ioctl_key(n: u32) -> u32 {
     n & 0xFFFF
@@ -346,21 +361,7 @@ fn serve(nr: i64, mut a: [u64; 6]) -> i64 {
         },
         Kind::Ioctl => match IOCTLS.iter().find(|i| i.0 == ioctl_key(a[1] as u32)) {
             None => host(nr, a),
-            Some((_, fd, flags)) => moving(|| unsafe {
-                if let Some(f) = flags {
-                    *((a[2] as usize + f) as *mut u32) &= !(O_CLOEXEC as u32);
-                }
-                let r = host(nr, a);
-                if r >= 0 {
-                    let fd = (a[2] as usize + fd) as *mut i32;
-                    let to = take(fd.read().into());
-                    fd.write(to as i32);
-                    if to < 0 {
-                        return to;
-                    }
-                }
-                r
-            }),
+            Some((_, place, flags)) => moving(|| unsafe { given(a[2] as usize, *place, *flags, || host(nr, a), take) }),
         },
         Kind::Receive => moving(|| {
             a[2] &= !(MSG_CMSG_CLOEXEC as u64);
@@ -381,6 +382,26 @@ fn serve(nr: i64, mut a: [u64; 6]) -> i64 {
         }
         // The filter has decided these.
         Kind::Clone | Kind::Refused | Kind::Unknown => -i64::from(ENOSYS),
+    }
+}
+
+/// Has `make` put a descriptor at `place` of the structure at `at`, and what `take` makes of it
+/// there instead.
+unsafe fn given(at: usize, place: Place, flags: Option<usize>, make: impl FnOnce() -> i64, take: impl FnOnce(i64) -> i64) -> i64 {
+    unsafe {
+        if let Some(f) = flags {
+            *((at + f) as *mut u32) &= !(O_CLOEXEC as u32);
+        }
+        let r = make();
+        let fd = match place {
+            _ if r < 0 => return r,
+            In(offset) => (at + offset) as *mut i32,
+            Behind(offset, kind) if *(at as *const u32) == kind => *((at + offset) as *const *mut i32),
+            Behind(..) => return r,
+        };
+        let to = take(fd.read().into());
+        fd.write(to as i32);
+        if to < 0 { to } else { r }
     }
 }
 
@@ -549,9 +570,49 @@ mod tests {
         }
         assert_eq!(of(SYS_fcntl, 3, F_DUPFD as u64), crate::trap::TRAP);
         assert_eq!(of(SYS_fcntl, 3, F_DUPFD_CLOEXEC as u64), crate::trap::TRAP);
-        assert_eq!(of(SYS_ioctl, 3, 0xC00C_642D), crate::trap::TRAP);
+        for n in [0xC00C_642D, 0xC020_0933, 0xC018_0942] {
+            assert_eq!(of(SYS_ioctl, 3, n), crate::trap::TRAP);
+        }
         assert_eq!(of(SYS_clone, 0x3D_0F00, 0), SECCOMP_RET_ALLOW);
         assert_eq!(of(SYS_clone, 0x3D_1F00, 0), SECCOMP_RET_ERRNO | EPERM as u32);
         assert_eq!(of(arch::LAST_HOST_CALL as i64 + 1, 0, 0), SECCOMP_RET_ERRNO | ENOSYS as u32);
+    }
+
+    /// As the public header of KGSL has it.
+    #[repr(C)]
+    struct TimestampEvent {
+        kind: u32,
+        timestamp: u32,
+        context: u32,
+        private: *mut i32,
+        len: usize,
+    }
+
+    #[test]
+    fn a_descriptor_behind_a_pointer_is_taken() {
+        let (_, place, flags) = *IOCTLS.iter().find(|i| i.0 == ioctl_key(0xC020_0933)).unwrap();
+        // What the driver answers, what becomes of its descriptor, and the result.
+        let ask = |kind, answer: i64, room: i64| {
+            let mut fd = -7;
+            let mut e = TimestampEvent { kind, timestamp: 5, context: 1, private: &mut fd, len: 4 };
+            let (to, mut taken) = (e.private, None);
+            let make = || {
+                if answer >= 0 && kind == 2 {
+                    unsafe { to.write(40) };
+                }
+                answer
+            };
+            let take = |fd| {
+                taken = Some(fd);
+                room
+            };
+            let r = unsafe { given((&raw mut e) as usize, place, flags, make, take) };
+            (r, taken, fd)
+        };
+        assert_eq!(ask(2, 0, 600), (0, Some(40), 600));
+        assert_eq!(ask(2, 0, -24), (-24, Some(40), -24));
+        assert_eq!(ask(2, -22, 600), (-22, None, -7));
+        // Another kind of event gives none, whatever it points to.
+        assert_eq!(ask(1, 0, 600), (0, None, -7));
     }
 }
