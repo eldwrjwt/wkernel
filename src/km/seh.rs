@@ -354,6 +354,8 @@ extern "C" fn bug_check(c: &mut Context) -> u64 {
 }
 
 pub const CAPTURED: &[(&str, arch::Captured)] = &[
+    // Without the last two arguments, which are not looked at.
+    ("RtlUnwind", unwind_ex),
     ("RtlUnwindEx", unwind_ex),
     ("ExRaiseStatus", raise_status),
     ("RtlRaiseStatus", raise_status),
