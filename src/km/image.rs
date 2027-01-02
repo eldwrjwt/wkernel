@@ -458,9 +458,8 @@ fn replace(l: &mut Linker, k: &Driver) {
 
 /// Loads what there is of the drivers; without win32k there is no graphics.
 pub fn init() -> Result<bool> {
-    if fs::resolve(r"\??\C:\Windows\System32\win32kfull.sys").is_err()
-        || fs::resolve(&format!(r"\??\C:\Windows\System32\{KERNEL}")).is_err()
-    {
+    // A name of a file that is not there has a place all the same, if its directory is.
+    if !fs::resolve(&format!(r"\??\C:\Windows\System32\{KERNEL}")).is_ok_and(|h| h.exists()) {
         return Ok(false);
     }
     unsafe {
