@@ -98,7 +98,7 @@ pub fn trace_callers(sp: u64) {
 pub fn callers(sp: u64) -> impl Iterator<Item = u64> {
     let end = kernel::vm().query(sp).map_or(sp, |i| i.base + i.size);
     let narrow = crate::nt::narrow::is_stack(sp);
-    let word = move |p| unsafe { if narrow { vm::read::<u32>(p).into() } else { vm::read::<u64>(p) } };
+    let word = move |p| unsafe { if narrow { vm::read::<u32>(p).into() } else { arch::return_address(vm::read(p)) } };
     let words = (sp..end.saturating_sub(7)).step_by(if narrow { 4 } else { 8 }).map(word);
     words.filter(|a| returns_to(*a))
 }

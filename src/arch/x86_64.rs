@@ -541,6 +541,11 @@ fn features(c1: u32, d1: u32, b7: u32, dx: u32) -> Vec<usize> {
     bits.into_iter().filter(|b| b.1 & 1 != 0).map(|b| b.0).collect()
 }
 
+/// A return address as it lies on the stack.
+pub fn return_address(word: u64) -> u64 {
+    word
+}
+
 /// Whether the instruction before `pc` is a call.
 pub fn follows_call(pc: u64) -> bool {
     let b = unsafe { std::slice::from_raw_parts((pc - 7) as *const u8, 7) };

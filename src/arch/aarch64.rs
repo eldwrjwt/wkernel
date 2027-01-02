@@ -422,6 +422,11 @@ fn features(caps: u64) -> Vec<usize> {
     all.into_iter().chain(has.into_iter().filter(|h| caps & h.1 == h.1).map(|h| h.0)).collect()
 }
 
+/// A return address as it lies on the stack, without the signature that code there may put in its upper bits.
+pub fn return_address(word: u64) -> u64 {
+    word & ((1 << 47) - 1)
+}
+
 /// Whether the instruction before `pc` is a call.
 pub fn follows_call(pc: u64) -> bool {
     if pc & 3 != 0 {
