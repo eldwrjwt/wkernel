@@ -496,6 +496,32 @@ pub fn flush_code(at: u64, len: u64) {
     }
 }
 
+/// Writes a number that no other processor finds half written, and not before what was written
+/// earlier. `at` may be in the middle of 16 bytes, as the time of day in the shared page is: before
+/// ARMv8.4 a plain write there may come in parts, in any order, and who reads the parts one by one
+/// would take a new high half with an old low one for a time. The 16 bytes as a whole, which are
+/// written as they are around the number, go at once on all processors.
+///
+/// # Safety
+/// The 16 bytes are there, and no one else writes to them.
+pub unsafe fn write_at_once(at: u64, v: u64) {
+    if at % 8 == 0 {
+        return unsafe { vm::write(at, v) };
+    }
+    assert!(at % 16 == 4);
+    unsafe {
+        asm!(
+            "2: ldxp {a}, {b}, [{p}]",
+            "bfi {a}, {v}, #32, #32",
+            "bfxil {b}, {v}, #32, #32",
+            "stlxp {failed:w}, {a}, {b}, [{p}]",
+            "cbnz {failed:w}, 2b",
+            p = in(reg) at - 4, v = in(reg) v, a = out(reg) _, b = out(reg) _, failed = out(reg) _,
+            options(nostack)
+        );
+    }
+}
+
 /// Calls a function of a driver.
 ///
 /// # Safety

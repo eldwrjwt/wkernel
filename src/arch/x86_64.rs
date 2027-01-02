@@ -392,6 +392,14 @@ pub fn set_current_thread(teb: u64, thread: u64) {
 }
 /// Processors see by themselves that code was written.
 pub fn flush_code(_at: u64, _len: u64) {}
+
+/// Writes a number that no other processor finds half written. All of it is in one line of memory.
+///
+/// # Safety
+/// As for `vm::write`.
+pub unsafe fn write_at_once(at: u64, v: u64) {
+    unsafe { crate::vm::write(at, v) }
+}
 /// Whether the processor has to be told of code that was written.
 pub const CODE_IS_SEPARATE: bool = false;
 

@@ -228,7 +228,7 @@ unsafe fn put_time(at: u64, v: u64) {
     unsafe {
         vm::write(at + 8, (v >> 32) as u32);
         std::sync::atomic::fence(Release);
-        vm::write(at, v);
+        arch::write_at_once(at, v);
     }
 }
 
@@ -644,9 +644,13 @@ mod tests {
     fn nobody_finds_half_a_time() {
         let time = |high: u32| u64::from(high) << 32 | u64::from(!high);
         let fits = move |v: u64| v == time((v >> 32) as u32);
-        let at = Box::leak(Box::new([0u64; 8])).as_ptr() as u64 + 0x14;
+        #[repr(align(16))]
+        struct Page([u64; 8]);
+        let at = Box::leak(Box::new(Page([0; 8]))).0.as_ptr() as u64 + 0x14;
         let done = &*Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
         let seen = &*Box::leak(Box::new(std::sync::atomic::AtomicU32::new(0)));
+        // What is next to it stays.
+        unsafe { vm::write(at - 4, 7u32) };
         unsafe { put_time(at, time(0)) };
         let reader = std::thread::spawn(move || {
             let mut wrong = [0; 2];
@@ -673,5 +677,6 @@ mod tests {
         }
         done.store(true, Relaxed);
         assert_eq!(reader.join().unwrap(), [0, 0]);
+        assert_eq!(unsafe { vm::read::<[u32; 2]>(at - 8) }, [0, 7]);
     }
 }
