@@ -117,7 +117,7 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               move by -5 0 | button left down (right, middle, x1, x2) | wheel -120 | hwheel 120 |
               sleep 500 (ms) | wait keyboard, wait mouse (until the system reads from it) |
               screen 1080x2340@420 (another size from now on; needs --own-display)
-  --bare      start at the program's entry point, without ntdll
+  --bare      start at the program's entry point, without ntdll. For tests/guest/bare.c there need not be one
   PROGRAM     a Windows path (C:\\...) or a host path; the whole system, which is
               C:\\Windows\\System32\\smss.exe, if there is none
 The exit code is 0 when Windows was shut down, 75 when it wants to be started again, and otherwise

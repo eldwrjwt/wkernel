@@ -23,7 +23,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
     },
 };
 
@@ -40,9 +40,24 @@ pub fn ntdll_export(name: &str) -> Option<u64> {
     Some(me().ntdll.load(Relaxed) + u64::from(rva))
 }
 
+/// Programs start at their entry point, and ntdll has no part in it.
+static BARE: AtomicBool = AtomicBool::new(false);
+pub fn bare() -> bool {
+    BARE.load(Relaxed)
+}
+/// Whether there is no ntdll at all.
+pub fn alone() -> bool {
+    SYSTEM.get().is_none()
+}
+
 /// What is needed before there is a process: the system call table and the shared page.
 pub fn prepare() -> Result<()> {
     crate::gpu::look();
+    if bare() && !fs::resolve(NTDLL).is_ok_and(|f| f.exists()) {
+        say!("wkernel: no ntdll.dll in {}: only the system calls of wkernel's own test program are known", fs::root().display());
+        nt::init_alone();
+        return shared_data();
+    }
     let image = section::image(&fs::resolve(NTDLL)?)?;
     let file = fs::resolve(NTDLL)?.read().map_err(|_| OBJECT_NAME_NOT_FOUND)?;
     let mem = image.pe.layout(&file, image.pe.base)?;
@@ -168,7 +183,10 @@ fn locate(program: &str) -> Result<(Host, String)> {
     }
     let host = Path::new(program);
     let name = host.file_name().and_then(|n| n.to_str()).ok_or(OBJECT_NAME_INVALID)?;
-    Ok((Host::named(host), format!(r"\??\C:\{name}")))
+    let nt = format!(r"\??\C:\{name}");
+    // A mere name that is not in this directory is one in the root.
+    let host = if name == program && !host.exists() { fs::resolve(&nt)? } else { Host::named(host) };
+    Ok((host, nt))
 }
 
 /// KUSER_SHARED_DATA: read-only for the guest, kept up to date through a second mapping.
@@ -443,9 +461,11 @@ fn new_peb(image: u64, pe: &Pe, params: u64) -> Result<u64> {
         vm::write(peb + 0x08, u64::MAX);
         vm::write(peb + 0x10, image);
         vm::write(peb + 0x20, params);
-        vm::write(peb + 0x68, map_api_sets()?);
-        for (off, n) in [(0xA0, "C_1252.NLS"), (0xA8, "C_437.NLS"), (0xB0, "l_intl.nls")] {
-            vm::write(peb + off, map_nls(n)?.0);
+        if !alone() {
+            vm::write(peb + 0x68, map_api_sets()?);
+            for (off, n) in [(0xA0, "C_1252.NLS"), (0xA8, "C_437.NLS"), (0xB0, "l_intl.nls")] {
+                vm::write(peb + off, map_nls(n)?.0);
+            }
         }
         vm::write(peb + 0xB8, nt::sysinfo::processors());
         vm::write(peb + 0xC0, -25_920_000_000_000i64);
@@ -485,12 +505,13 @@ pub fn populate(plan: Plan) -> Result<(arch::Start, u64)> {
     nt::narrow::begin(&plan.exe)?;
     nt::hybrid::begin(&plan.exe)?;
     let (image, _) = section::map_fresh(&section::image(&plan.host)?, &plan.path)?;
-    let system = &SYSTEM.get().ok_or(UNSUCCESSFUL)?.0;
-    let (ntdll, _) = section::map_fresh(system, NTDLL)?;
     p.image.store(image, Release);
-    p.ntdll.store(ntdll, Release);
-    if nt::narrow::begun() {
-        nt::narrow::map_system((ntdll, &system.pe))?;
+    if let Some((system, _)) = SYSTEM.get() {
+        let (ntdll, _) = section::map_fresh(system, NTDLL)?;
+        p.ntdll.store(ntdll, Release);
+        if nt::narrow::begun() {
+            nt::narrow::map_system((ntdll, &system.pe))?;
+        }
     }
     let peb = new_peb(image, &plan.exe, (plan.params)()?)?;
     p.peb.store(peb, Release);
@@ -499,10 +520,6 @@ pub fn populate(plan: Plan) -> Result<(arch::Start, u64)> {
     let first = thread::prepare(peb, entry, if own == 0 { peb } else { own }, (plan.exe.stack_reserve, plan.exe.stack_commit))?;
     // InitialThread, for which the loader puts the start of .NET in the place of the entry point.
     thread::set_flags(first.teb, 0x400);
-    if plan.bare && own == 0 {
-        let sp = arch::entry_sp(unsafe { vm::read(first.teb + 8) });
-        return Ok((arch::Start { pc: entry, sp, args: [peb, 0], ..first }, entry));
-    }
     Ok((first, entry))
 }
 
@@ -607,7 +624,7 @@ fn kill(what: &str) {
 }
 
 /// A process that nobody in the guest has started.
-fn plan(program: &str, args: Vec<String>, first: bool, bare: bool) -> Result<Plan> {
+fn plan(program: &str, args: Vec<String>, first: bool) -> Result<Plan> {
     let (host, path) = locate(program)?;
     let exe = section::image(&host)?;
     if !nt::narrow::runs(&exe.pe) {
@@ -624,7 +641,6 @@ fn plan(program: &str, args: Vec<String>, first: bool, bare: bool) -> Result<Pla
         file: exe.key(),
         parent: None,
         inherit: false,
-        bare,
         system: false,
         suspended: true,
         session: 0,
@@ -641,7 +657,7 @@ fn plan(program: &str, args: Vec<String>, first: bool, bare: bool) -> Result<Pla
 /// Has Windows shut down, by the program that it has for that; the process.
 pub fn shut_down() -> Result<Arc<kernel::Process>> {
     let args = ["/s", "/f", "/t", "0"].map(String::from).to_vec();
-    let (p, t) = kernel::spawn(plan(r"C:\Windows\System32\shutdown.exe", args, false, false)?)?;
+    let (p, t) = kernel::spawn(plan(r"C:\Windows\System32\shutdown.exe", args, false)?)?;
     thread::resume(&t);
     Ok(p)
 }
@@ -655,7 +671,8 @@ pub fn start(o: &Options) -> Result<Infallible> {
     if let Some(f) = &o.files {
         catalog::load(f).inspect_err(|_| say!("wkernel: {} is not a table of files", f.display()))?;
     }
-    let (bare, args) = (o.bare, o.args.clone());
+    BARE.store(o.bare, Relaxed);
+    let args = o.args.clone();
     let (victim, input) = (o.kill.clone(), o.input.clone());
     let vnc = o.vnc.clone();
     if net {
@@ -670,7 +687,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
         nt::disk::report();
         nt::pnp::report_processors();
         nt::pnp::report_adapter();
-        let plan = plan(&program, args, first, bare)?;
+        let plan = plan(&program, args, first)?;
         if crate::km::loaded() {
             crate::km::work::start_system()?;
         }

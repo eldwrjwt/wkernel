@@ -104,7 +104,6 @@ pub fn start_system() -> Result<()> {
         file: None,
         parent: None,
         inherit: false,
-        bare: true,
         system: true,
         suspended: false,
         session: 0,

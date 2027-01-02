@@ -775,6 +775,9 @@ pub fn set_flags(teb: u64, flags: u16) {
 /// The registers of a thread that starts in LdrInitializeThunk, which then continues with
 /// a CONTEXT for RtlUserThreadStart(entry, argument).
 fn first_frame(top: u64, entry: u64, arg: u64, teb: u64) -> Result<arch::Start> {
+    if boot::bare() && !narrow::here() {
+        return Ok(arch::Start { pc: entry, sp: arch::entry_sp(top), args: [arg, 0], teb });
+    }
     let export = |n| boot::ntdll_export(n).ok_or(PROCEDURE_NOT_FOUND);
     let ctx = (top - 0x80 - arch::CONTEXT_SIZE as u64) & !0xF;
     unsafe {

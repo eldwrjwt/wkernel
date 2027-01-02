@@ -23,9 +23,11 @@ Apps may start programs only from the directory of their native libraries, and t
 `libwkernel.so`, and with the libraries unpacked at the installation (`android:extractNativeLibs`). An app starts it
 with `--system-dir DIR`, a directory of its own with Windows in it. The kernel has to have pages of 4 KiB.
 
-To see whether it runs at all, `wkernel --bare --system-dir DIR 'C:\bare.exe'` starts a small test program of ours,
-which says hello and ends with code 42. Besides it, `DIR` needs only `ntdll.dll`, `apisetschema.dll`, `C_1252.NLS`,
-`C_437.NLS` and `l_intl.nls` of Windows, in `Windows/System32`. `scripts/guests.sh` builds it.
+To see whether it runs at all, no Windows is needed: `scripts/bare.sh OUT arm64` builds `bare.exe`, a small program of
+ours, and `wkernel --bare --system-dir DIR bare.exe` starts it from a directory that has nothing else. It tries what a
+system may refuse to apps (new code, changed code, shared memory, a second process, waiting for it) and writes a line
+for each. If all went well it ends with code 42. Without `ntdll.dll` in `DIR` only the system calls of this program are
+known, and another one ends the program with a message.
 
 ## Running
 

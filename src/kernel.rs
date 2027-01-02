@@ -584,7 +584,6 @@ pub struct Plan {
     pub file: Option<crate::nt::section::Key>,
     pub parent: Option<Arc<Process>>,
     pub inherit: bool,
-    pub bare: bool,
     /// Has only threads of the kernel.
     pub system: bool,
     pub suspended: bool,

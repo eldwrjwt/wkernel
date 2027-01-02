@@ -7,6 +7,10 @@ here=$(cd "$(dirname "$0")/.." && pwd); nano=$(realpath "$1"); mkdir -p "$2"; ou
 cd "$here"; exe=target/debug/wkernel; arch=x64; [ "$(uname -m)" != aarch64 ] || arch=arm64
 cargo build; cargo test --workspace
 scripts/guests.sh "$out/guests" $arch "$nano/Windows/System32/ntdll.dll"
+scripts/bare.sh "$out/guests" $arch $exe
+# The same with an ntdll, which says the numbers of the system calls.
+mkdir -p "$out/guests/nano/up"; cp "$out/guests/bare.exe" "$out/guests/nano/up/"
+$exe --bare --root "$nano" --changes "$out/guests/nano" 'C:\bare.exe' || [ $? = 42 ]
 scripts/terminal.sh "$out/terminal" $arch "$nano/Windows/System32"
 scripts/pipes.sh $exe "$out/guests" "$nano"
 for t in tokens unwind access names sandbox files ends; do scripts/pipes.sh $exe "$out/guests" "$nano" $t; done

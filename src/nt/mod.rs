@@ -249,7 +249,8 @@ impl Attributes {
     }
 }
 
-pub fn init(ntdll: &Pe, image: &[u8]) -> Result<()> {
+/// The system calls by name.
+fn handlers() -> HashMap<&'static str, Handler> {
     let tables: &[&[(&str, Handler)]] = &[
         alpc::TABLE,
         atom::TABLE,
@@ -278,7 +279,29 @@ pub fn init(ntdll: &Pe, image: &[u8]) -> Result<()> {
         security::TABLE,
         token::TABLE,
     ];
-    let handlers: HashMap<&str, Handler> = tables.iter().copied().flatten().copied().collect();
+    tables.iter().copied().flatten().copied().collect()
+}
+
+/// Without ntdll nobody says which number a system call has. Those that our own test program makes
+/// are in a file that it is built with.
+pub fn init_alone() {
+    let handlers = handlers();
+    let mut services: Vec<Option<Service>> = vec![];
+    for (name, n) in own_calls() {
+        services.resize_with(services.len().max(n + 1), || None);
+        services[n] = Some(Service { name: name.into(), handler: handlers.get(name).copied() });
+    }
+    let _ = SERVICES.set(services);
+}
+fn own_calls() -> impl Iterator<Item = (&'static str, usize)> {
+    include_str!("../../tests/guest/bare.h").lines().filter_map(|l| {
+        let (name, n) = l.strip_prefix("CALL(")?.strip_suffix(')')?.split_once(", ")?;
+        Some((name, n.parse().ok()?))
+    })
+}
+
+pub fn init(ntdll: &Pe, image: &[u8]) -> Result<()> {
+    let handlers = handlers();
     let mut services: Vec<Option<Service>> = vec![];
     for (name, rva) in ntdll.exports(image)? {
         if !name.starts_with("Nt") {
@@ -365,6 +388,10 @@ fn call(frame: &mut Frame) {
     }
     let service = SERVICES.get().and_then(|s| s.get(n as usize)?.as_ref());
     let Some(service) = service else {
+        if crate::boot::alone() {
+            say!("wkernel: system call {n:#x} at {:#x} is none of the test program's; others need ntdll.dll", frame.pc());
+            process::exit(NOT_IMPLEMENTED);
+        }
         gap!("unknown system call {n:#x} at {:#x}", frame.pc());
         frame.set_ret(NOT_IMPLEMENTED.into());
         return;
@@ -402,5 +429,15 @@ fn call(frame: &mut Frame) {
     }
     if log::wants_follow(&service.name, command) {
         follow::begin(frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_calls_of_our_own_program_are_served() {
+        let (all, known) = (super::own_calls().collect::<Vec<_>>(), super::handlers());
+        assert_eq!(all.len(), 11);
+        assert!(all.iter().all(|(name, _)| known.contains_key(name)), "{all:?}");
     }
 }

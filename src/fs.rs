@@ -93,7 +93,7 @@ pub fn volume() -> &'static Path {
     LAYER.get().map_or_else(root, |l| l.up())
 }
 
-fn root() -> &'static Path {
+pub fn root() -> &'static Path {
     ROOT.get().expect("root is set")
 }
 
