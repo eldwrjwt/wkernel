@@ -81,8 +81,33 @@ pub fn begin(pe: &Pe) -> Result<()> {
 }
 
 thread_local! {
+    /// The calling thread writes to code of the program and knows it.
+    pub static MAY_WRITE_CODE: Cell<bool> = const { Cell::new(false) };
     /// Whether the calling thread goes on with registers that the guest gave it.
     static GIVEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How writes to code are dealt with, for the calling process or one of its threads: a version and
+/// flags. The translator has to forget what it made of code that changes: the processes' flag has
+/// writes to code refused with an exception of its own, the thread's lets them be done.
+pub fn code_writes(at: u64, len: u32, of_thread: bool) -> Result<()> {
+    const VERSION: u32 = 2;
+    const NOTICE: u32 = 0x100;
+    const MAY_WRITE: u32 = 0x200;
+    if len != 16 {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let flags: u32 = unsafe { vm::read(at) };
+    if flags & 0xFF != VERSION || !here() {
+        return Err(INVALID_PARAMETER);
+    }
+    if of_thread {
+        let old = MAY_WRITE_CODE.replace(flags & MAY_WRITE != 0);
+        unsafe { vm::write(at, flags & !MAY_WRITE | if old { MAY_WRITE } else { 0 }) };
+    } else if flags & NOTICE != 0 {
+        kernel::vm().notice_code();
+    }
+    Ok(())
 }
 
 /// To be called for such registers: if they lead to code that the processor does not run, the

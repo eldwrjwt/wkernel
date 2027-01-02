@@ -90,6 +90,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             let all = if at == 0 { kernel::vm().code() } else { vec![(at, len)] };
             crate::guard::guarded(|| all.iter().for_each(|c| arch::flush_code(c.0, c.1)))?;
             crate::lock::fence_threads(true);
+            all.iter().for_each(|c| kernel::vm().close_open_code(c.0, c.1));
             Ok(SUCCESS)
         })?
     }),
@@ -251,6 +252,11 @@ fn query(cx: &mut Cx) -> Result<Status> {
     // The books are in shared memory: no need to go to the other process.
     let p = super::process::target(cx.a(0), right::QUERY_LIMITED)?;
     let (addr, class, buf, len) = (cx.a(1), cx.d(2), cx.a(3), cx.d(4));
+    if class == 10 && cx.a(0) == u64::MAX {
+        // So the translator asks before it reads code: what was written there until now is in what
+        // it makes of it, and from here on it has to hear of writes again.
+        kernel::vm().close_open_code(addr, 1);
+    }
     // What is written to may be watched, which needs the lock on one's own books: that on any
     // others is given back first.
     if class == 4 {
@@ -287,7 +293,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
                 let b = Blob::default().q(i.base).q(i.alloc_base).d(i.alloc_protect).d(0);
                 b.q(i.size).d(i.state).d(i.protect).d(i.kind).d(0)
             }
-            3 => {
+            // With 7 from who knows all of it.
+            3 | 7 => {
                 let i = vm.query(addr)?;
                 let r = vm.region(addr).ok_or(INVALID_ADDRESS)?.1;
                 let kind = match i.kind {

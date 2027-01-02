@@ -1,7 +1,7 @@
 //! The guest address space of this process: NT's reserve/commit model over mmap.
 use crate::status::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::*},
@@ -161,6 +161,9 @@ pub struct Vm {
     /// translated.
     pub native_code: u64,
     pub sizes: Sizes,
+    /// The translator wants to know who writes to code. Here are the pages where that was let be
+    /// done since; the host lets nobody write to the others.
+    pub open_code: Option<BTreeSet<u64>>,
 }
 
 /// How much address space and memory a process has, and the most it ever had, in bytes.
@@ -235,6 +238,9 @@ fn host_map(addr: u64, size: u64) -> Result<()> {
 
 fn writable(p: u32) -> bool {
     matches!(p, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)
+}
+fn changes_code(p: u32) -> bool {
+    matches!(p, PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
 }
 /// The numbers of pages that follow one another, as ranges.
 fn runs(all: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
@@ -449,6 +455,7 @@ impl Vm {
         r.pages.fill(pages.clone(), protect);
         let more = r.charge(pages) - before;
         self.sizes.charge(more);
+        self.close_code(addr, size);
         Ok(())
     }
 
@@ -467,6 +474,7 @@ impl Vm {
         Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect)?;
         let old = r.pages.get(pages.start);
         r.pages.fill(pages, protect);
+        self.close_code(addr, size);
         Ok(old)
     }
 
@@ -653,6 +661,50 @@ impl Vm {
             protect: p,
             kind: r.kind,
         })
+    }
+
+    /// From here on writes to code of a translated program are noticed.
+    pub fn notice_code(&mut self) {
+        if self.open_code.is_none() {
+            self.open_code = Some(BTreeSet::new());
+            let all: Vec<_> = self.regions.iter().map(|(b, r)| (*b, r.size)).collect();
+            all.iter().for_each(|(b, size)| self.close_code(*b, *size));
+        }
+    }
+    /// Has the next write to code there noticed, if writes to it are.
+    pub fn close_code(&mut self, addr: u64, size: u64) {
+        if self.open_code.is_none() {
+            return;
+        }
+        let pages = addr & !(PAGE - 1)..align_up(addr.saturating_add(size), PAGE);
+        let Some((base, r)) = self.find(addr).filter(|(_, r)| r.written.is_none()) else { return };
+        let of = ((pages.start - base) / PAGE) as usize..((pages.end.min(base + r.size) - base) / PAGE) as usize;
+        let code: Vec<_> = r.pages.runs(of).filter(|p| changes_code(p.1)).map(|(p, _)| (base + p.start as u64 * PAGE, p.len() as u64 * PAGE)).collect();
+        for (at, size) in code {
+            // What the translator makes itself is no news to it.
+            for run in runs((at / PAGE..(at + size) / PAGE).filter(|p| !self.is_native(p * PAGE)).map(|p| p as usize)) {
+                let _ = host_protect(run.start as u64 * PAGE, run.len() as u64 * PAGE, PAGE_EXECUTE_READ);
+            }
+        }
+        self.open_code.iter_mut().for_each(|o| _ = o.extract_if(pages.clone(), |_| true).count());
+    }
+    /// The same for a page that somebody has written to since.
+    pub fn close_open_code(&mut self, addr: u64, size: u64) {
+        let pages = addr & !(PAGE - 1)..addr.saturating_add(size);
+        let open: Vec<u64> = self.open_code.iter().flat_map(|o| o.range(pages.clone())).copied().collect();
+        open.into_iter().for_each(|p| self.close_code(p, PAGE));
+    }
+    /// Whether a write was refused to have it noticed. If so and `allowed`, it can be done now, as
+    /// can others to that page.
+    pub fn writes_code(&mut self, addr: u64, allowed: bool) -> bool {
+        let page = addr & !(PAGE - 1);
+        let code = self.open_code.is_some() && self.query(page).is_ok_and(|i| i.state == MEM_COMMIT && changes_code(i.protect));
+        if !code || !allowed {
+            return code;
+        }
+        self.open_code.iter_mut().for_each(|o| _ = o.insert(page));
+        note!("code at {page:#x} is open");
+        host_protect(page, PAGE, PAGE_EXECUTE_READWRITE).is_ok()
     }
 
     /// Notes that a page is written to whose writes are watched, and lets that be done. False if

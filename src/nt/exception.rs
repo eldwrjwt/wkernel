@@ -34,6 +34,13 @@ pub fn watched(f: &Frame, sig: i32, addr: u64) -> bool {
         && kernel::me().watches.load(Acquire)
         && !kernel::me().vm.is_mine()
         && kernel::vm().wrote(addr)
+        || sig == libc::SIGSEGV && f.fault_kind() == 1 && addr < vm::GUEST_END && writes_code(f.pc() >= vm::GUEST_END, addr)
+}
+/// The same for code of a translated program, which the kernel may write to, and the translator
+/// when it says so.
+fn writes_code(kernel: bool, addr: u64) -> bool {
+    let allowed = kernel || super::hybrid::MAY_WRITE_CODE.get();
+    allowed && kernel::in_guest() && super::hybrid::here() && !kernel::me().vm.is_mine() && kernel::vm().writes_code(addr, true)
 }
 
 /// A host signal raised by guest code becomes an NT exception.
@@ -100,6 +107,9 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
                 }
                 info = vec![f.fault_kind(), addr];
                 0x8000_0001
+            } else if f.fault_kind() == 1 && kernel::vm().writes_code(addr, false) {
+                info = vec![1, addr, EXECUTABLE_MEMORY_WRITE as i32 as u64];
+                IN_PAGE_ERROR
             } else {
                 info = vec![f.fault_kind(), addr];
                 ACCESS_VIOLATION

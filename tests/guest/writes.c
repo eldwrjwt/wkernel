@@ -18,6 +18,7 @@ API int CompareObjectHandles(H, H);
 API U32 GetCurrentProcessId(void);
 API H CreateThread(void *, U64, U32 (*)(void *), void *, U32, U32 *);
 API U32 WaitForSingleObject(H, U32);
+API int GetExitCodeThread(H, U32 *);
 API U64 VirtualQuery(const void *, void *, U64);
 API int DeviceIoControl(H, U32, const void *, U32, void *, U32, U32 *, void *);
 API int NtOpenFile(H *, U32, void *, void *, U32, U32);
@@ -52,6 +53,30 @@ static U32 writer(void *x) {
   for (U32 v = 1; v <= 300000; v++) OWN(v * 7 % PAGES, (U64)x) = v;
   __atomic_add_fetch(&over, 1, 5); return 0;
 }
+
+#ifndef __aarch64__
+// Code that is written to and then run without a word to anybody, which x64 lets a program do. Who
+// translates the code has to notice.
+static volatile unsigned char *code;
+static void put(int f, U32 v) { *(volatile U32 *)(code + 16 * f + 1) = v; }
+static U32 runs(int f) { return ((U32 (*)(void))(code + 16 * f))(); }
+static U32 runner(void *x) { U32 wrong = 0; while (!over) wrong += runs(7) != 7; return wrong; }
+static void changes(void) {
+  U32 wrong = 0, old; code = VirtualAlloc(0, 8192, 0x3000, 0x40);
+  for (int f = 0; f < 8; f++) code[16 * f] = 0xB8, code[16 * f + 5] = 0xC3, put(f, f);
+  for (U32 i = 0; i < 3000; i++) { put(0, i); wrong += runs(0) != i; put(i & 3, i + 1); wrong += runs(i & 3) != i + 1; }
+  IS(wrong, 0);
+  // Somebody runs other code of that page meanwhile.
+  over = 0; H t = CreateThread(0, 0, runner, 0, 0, 0);
+  for (U32 i = 0; i < 3000; i++) { put(1, i); wrong += runs(1) != i; }
+  over = 1; IS(wrong, 0); IS(WaitForSingleObject(t, 5000), 0); U32 ended = 1; IS(GetExitCodeThread(t, &ended), 1); IS(ended, 0);
+  // The kernel writes, and the protection comes and goes.
+  U32 v = 77; IS(WriteProcessMemory((H)-1, (void *)(code + 1), &v, 4, 0), 1); IS(runs(0), 77);
+  IS(VirtualProtect((void *)code, 4096, 0x20, &old), 1); IS(old, 0x40); IS(runs(0), 77); IS(VirtualProtect((void *)code, 4096, 0x40, &old), 1); put(0, 78); IS(runs(0), 78);
+}
+#else
+static void changes(void) {}
+#endif
 
 void start(void) {
   U32 old, n; U64 k = 1, done; static char b[9000]; static U32 seen[PAGES][WRITERS];
@@ -102,6 +127,7 @@ void start(void) {
   // It starts anew where memory was given back, and other memory is not watched.
   VirtualFree((void *)m, 4096 * 2, 0x4000); VirtualAlloc((void *)m, 4096 * 2, 0x1000, 4); IS(asked(0) & 3, 0);
   void *other = VirtualAlloc(0, 4096, 0x3000, 4); k = 1; IS(GetWriteWatch(0, other, 4096, at, &k, &n) != 0, 1);
+  changes();
   text(bad ? "writes: FAILED\r\n" : "writes: all passed\r\n");
   ExitProcess(bad);
 }
