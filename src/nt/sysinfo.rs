@@ -411,8 +411,8 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             b.zero(rest)
         }
         0x4F => return superfetch(buf, len, ret),
-        // Keys that sign pointers, which are a matter of ARM64.
-        0xEC if cfg!(target_arch = "x86_64") => {
+        // Keys that sign pointers, which are a matter of ARM64, and which no guest has here.
+        0xEC => {
             put(ret, 0u32);
             return Err(NOT_SUPPORTED);
         }

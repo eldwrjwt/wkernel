@@ -49,10 +49,13 @@ pub const TABLE: &[(&str, Handler)] = &[
         let (limit, _, machine) = super::memory::requirements(cx.a(7), cx.d(8));
         if let Some(machine @ 1..) = machine {
             let s = section(cx.a(0), 0)?;
-            let own = s.image.as_ref().ok_or(INVALID_PARAMETER)?.pe.machine;
+            let image = s.image.as_ref().ok_or(INVALID_PARAMETER)?;
             // One for ARM64 may be for x64 as well.
-            if machine != own.into() && cfg!(target_arch = "x86_64") {
-                return Err(NOT_SUPPORTED);
+            if machine != image.pe.machine.into() {
+                let other = image.translated()?.ok_or(NOT_SUPPORTED)?;
+                if machine != other.pe.machine.into() {
+                    return Err(NOT_SUPPORTED);
+                }
             }
         }
         map(cx.a(1), cx.a(0), cx.a(2), cx.a(3), cx.a(4), (cx.d(5), cx.d(6)), limit)
