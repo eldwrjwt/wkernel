@@ -72,7 +72,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
   --vnc PLACE let VNC viewers show the screen and give keyboard and mouse. PLACE is a path with a
               slash, for a Unix socket that only you can open, or :N or ADDRESS:PORT for a port of
               the loopback interface, which everybody on this machine can use
-  --net       let guests open connections to other machines; without it they only reach each other.
+  --net       let guests open connections to other machines and resolve names as the host does;
+              without it they only reach each other.
               The host itself and link-local addresses stay out of reach. Datagrams are only
               received from the address last sent to
   --vulkan LIBRARY

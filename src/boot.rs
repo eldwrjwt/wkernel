@@ -586,6 +586,9 @@ pub fn start(o: &Options) -> Result<Infallible> {
     let (bare, args) = (o.bare, o.args.clone());
     let (victim, input) = (o.kill.clone(), o.input.clone());
     let vnc = o.vnc.clone();
+    if net {
+        nt::adapter::find();
+    }
     let program = o.program.clone();
     kernel::run(move || {
         crate::nt::afd::prepare(net);

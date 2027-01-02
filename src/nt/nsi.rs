@@ -1,7 +1,11 @@
 //! What programs ask the network store: tables of interfaces, addresses, routes, connections.
-//! Guests have no network adapters, only sockets among themselves, so the tables are empty but
-//! for the one compartment that everything is in.
-use super::{Cx, narrow};
+//! Without `--net` guests have only sockets among themselves, so the tables are empty but for the
+//! one compartment that everything is in. With it they have the one [`adapter`].
+use super::{
+    Blob, Cx,
+    adapter::{self, Adapter, adapter},
+    narrow,
+};
 use crate::{
     status::*,
     vm::{self, read},
@@ -14,11 +18,26 @@ const ROWS: u32 = 0x12_001B;
 const REGISTER: u32 = 0x12_001F;
 const DEREGISTER: u32 = 0x12_0023;
 const WAIT: u32 = 0x12_003F;
+/// The store of what is the case, and not of what is kept.
+const ACTIVE: u32 = 1;
 
-/// The module of interfaces, by the part of its identifier that differs from others'.
+/// The modules of interfaces and of the two versions of the protocol, by the part of their
+/// identifiers that differs from others'.
 const INTERFACES: u32 = 0xEB00_4A11;
+const VERSION_4: u32 = 0xEB00_4A00;
+const VERSION_6: u32 = 0xEB00_4A01;
 
-// Tables of that module.
+// Tables of the protocols. The first tells the best way to the address in the key.
+const BEST: u32 = 0;
+const PROTOCOL_INTERFACES: u32 = 7;
+const ADDRESSES: u32 = 10;
+const ROUTES: u32 = 16;
+
+// Tables of the module of interfaces. The first two have the same rows in different forms.
+const ALL: u32 = 0;
+const SHORT: u32 = 1;
+/// Their long numbers by the short ones.
+const BY_INDEX: u32 = 2;
 const COMPARTMENTS: u32 = 7;
 /// The compartments of the thread that asks, of a session and of a job.
 const OF_THREAD: u32 = 8;
@@ -34,8 +53,151 @@ const DEFAULT: u32 = 1;
 /// The parts of a row: what can be changed, what changes by itself, and what never does.
 type Row = [Vec<u8>; 3];
 
-/// The only row of a table with its key, if it is one of those about compartments.
-fn row(module: u32, table: u32) -> Option<(Vec<u8>, Row)> {
+/// The rows of a table with their keys.
+fn rows(module: u32, table: u32, adapter: Option<&Adapter>) -> Vec<(Vec<u8>, Row)> {
+    if let Some(r) = compartment(module, table) {
+        return vec![r];
+    }
+    let Some(a) = adapter else { return vec![] };
+    let luid = adapter::LUID.to_le_bytes().to_vec();
+    match (module, table) {
+        (INTERFACES, ALL) => vec![(luid, interface(a))],
+        (INTERFACES, SHORT) => vec![(luid, short(a))],
+        (INTERFACES, BY_INDEX) => vec![(adapter::INDEX.to_le_bytes().to_vec(), [vec![], vec![], luid])],
+        (VERSION_4, PROTOCOL_INTERFACES) => vec![(luid, protocol(a))],
+        (VERSION_6, PROTOCOL_INTERFACES) if !a.v6.is_empty() => vec![(luid, protocol(a))],
+        (VERSION_4, ADDRESSES) => vec![([&luid[..], &a.v4.0].concat(), address(a.v4.1))],
+        (VERSION_6, ADDRESSES) => a.v6.iter().map(|v| ([&luid[..], &v.0].concat(), address(v.1))).collect(),
+        (VERSION_4, ROUTES) => routes(&[a.v4], Some(a.gate4)).iter().map(|r| r.row()).collect(),
+        (VERSION_6, ROUTES) => routes(&a.v6, a.gate6).iter().map(|r| r.row()).collect(),
+        _ => vec![],
+    }
+}
+
+/// A text of a fixed size behind its length in bytes.
+fn text(b: Blob, s: &str, size: usize) -> Blob {
+    let n = 2 * s.encode_utf16().count();
+    b.w(n as u16).wide(s).zero(size - 2 - n)
+}
+/// The hardware address behind its length.
+fn hardware(b: Blob) -> Blob {
+    let n = adapter::HARDWARE.len();
+    and(b.w(n as u16), &adapter::HARDWARE).zero(32 - n)
+}
+fn and(b: Blob, more: &[u8]) -> Blob {
+    Blob([&b.0[..], more].concat())
+}
+
+const ETHERNET: u16 = 6;
+const UP: u32 = 1;
+const CONNECTED: u32 = 1;
+/// What the speed is when nobody knows it.
+const UNKNOWN: u64 = u64::MAX;
+
+/// What never changes of the interface: number, description, kind, identifier. `SHORT` has the
+/// hardware address among the rest, `ALL` has it here.
+fn fixed(whole: bool) -> Vec<u8> {
+    let b = text(Blob::default().d(adapter::INDEX), adapter::DESCRIPTION, 0x204);
+    // Broadcast, in both directions, always there.
+    let b = and(b.w(ETHERNET).at(0x20C).d(2).d(0).d(1), &adapter::GUID);
+    // It has a connector and is a piece of hardware; the medium is 802.3, twice.
+    let b = b.d(1);
+    let b = if whole { and(b, &adapter::HARDWARE).at(0x24C).d(1).d(0).d(14) } else { b.d(1).d(0).d(14) };
+    b.0
+}
+fn interface(a: &Adapter) -> Row {
+    let speed = a.speed.unwrap_or(UNKNOWN);
+    let b = text(Blob::default().at(0x10).d(UP), adapter::NAME, 0x204);
+    let changeable = hardware(b).at(0x444).0;
+    let counted = Blob::default().d(UP).d(0).d(CONNECTED).d(0).d(a.mtu).d(0).q(speed).q(speed);
+    [changeable, counted.at(0xD0).d(DEFAULT).d(0).0, fixed(true)]
+}
+fn short(a: &Adapter) -> Row {
+    let speed = a.speed.unwrap_or(UNKNOWN);
+    let b = text(Blob::default().d(DEFAULT).at(0x14), adapter::NAME, 0x204);
+    let b = hardware(b.d(UP).d(0).d(a.mtu)).at(0x248);
+    let b = and(b, &adapter::HARDWARE).at(0x268).d(UP).at(0x270).q(speed).q(speed);
+    [vec![], b.at(0x284).d(CONNECTED).at(0x290).0, fixed(false)]
+}
+
+/// How a version of the protocol is set up on the interface.
+fn protocol(a: &Adapter) -> Row {
+    // Neighbours are looked for, the metric is found by itself, and no router is asked.
+    let b = Blob::default().at(5).b(1).b(1).at(0x1C).d(METRIC);
+    // Times in milliseconds: neighbours are there for so long, are asked again after, and the
+    // size of packets on a way is tried again after.
+    let b = b.d(30_000).d(1000).d(600_000);
+    let changeable = b.at(0x78).d(a.mtu).at(0xF0).0;
+    let counted = Blob::default().d(0).d(DEFAULT).d(0).d(30_000).d(CONNECTED).at(0x58).0;
+    [changeable, counted, Blob::default().b(1).b(1).at(0x20).0]
+}
+const METRIC: u32 = 25;
+
+/// Of an address: for ever, set by hand, and nobody else has it.
+fn address(len: u8) -> Row {
+    const PREFERRED: u32 = 4;
+    let b = Blob::default().d(u32::MAX).d(u32::MAX).d(1).d(1).b(len).at(0x1C);
+    [b.0, Blob::default().d(0).d(PREFERRED).0, vec![0; 8]]
+}
+
+/// A way to the addresses that begin like `to`. N is the length of an address.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Route<const N: usize> {
+    to: [u8; N],
+    len: u8,
+    gate: [u8; N],
+}
+fn routes<const N: usize>(own: &[adapter::Address<N>], gate: Option<[u8; N]>) -> Vec<Route<N>> {
+    let none = [0; N];
+    let mut all = vec![];
+    if let Some(gate) = gate.filter(|_| !own.is_empty()) {
+        all.push(Route { to: none, len: 0, gate });
+    }
+    for (a, len) in own {
+        let net = std::array::from_fn(|i| a[i] & !(0xFFu32 >> len.saturating_sub(8 * i as u8).min(8)) as u8);
+        all.push(Route { to: net, len: *len, gate: none });
+        if usize::from(*len) < 8 * N {
+            all.push(Route { to: *a, len: 8 * N as u8, gate: none });
+        }
+    }
+    all
+}
+impl<const N: usize> Route<N> {
+    fn key(&self) -> Vec<u8> {
+        let b = and(Blob::default().d(DEFAULT), &self.to).b(self.len);
+        // After an address of version 6 there is room for what the sender's has to begin with.
+        let b = b.at(if N == 4 { 0x18 } else { 0x28 }).q(adapter::LUID);
+        let b = and(b.zero(8), &self.gate);
+        b.at(if N == 4 { 0x30 } else { 0x48 }).0
+    }
+    /// For ever, and set by hand.
+    fn changeable(&self) -> Blob {
+        const BY_HAND: u32 = 3;
+        let own = u8::from(usize::from(self.len) == 8 * N);
+        Blob::default().d(0).d(u32::MAX).d(u32::MAX).d(0).d(BY_HAND).b(own).b(0).b(0).b(1).zero(4)
+    }
+    fn row(&self) -> (Vec<u8>, Row) {
+        let age = vec![0; if N == 4 { 0x14 } else { 0x20 }];
+        (self.key(), [self.changeable().zero(4).0, age, Blob::default().d(0).d(adapter::INDEX).0])
+    }
+    fn leads(&self, to: &[u8]) -> bool {
+        (0..usize::from(self.len)).all(|i| (self.to[i / 8] ^ to[i / 8]) & 0x80 >> (i % 8) == 0)
+    }
+}
+/// The best way to an address, and which of the own ones to speak from.
+fn best<const N: usize>(own: &[adapter::Address<N>], gate: Option<[u8; N]>, key: &[u8]) -> Option<Row> {
+    let to = key.get(4..4 + N)?;
+    let r = *routes(own, gate).iter().filter(|r| r.leads(to)).max_by_key(|r| r.len)?;
+    // The same network if there is a choice.
+    let begins = |a: &[u8; N]| a.iter().zip(to).take_while(|(a, b)| a == b).count();
+    let from = own.iter().max_by_key(|a| begins(&a.0))?.0;
+    let (after, whole) = if N == 4 { (0x54, 0x68) } else { (0x78, 0x98) };
+    let b = and(Blob(r.key()), &r.changeable().0).at(after).d(0).d(adapter::INDEX).d(0);
+    Some([vec![], and(b, &from).at(whole).0, vec![]])
+}
+
+/// The only row of a table about compartments with its key.
+fn compartment(module: u32, table: u32) -> Option<(Vec<u8>, Row)> {
     let id = DEFAULT.to_le_bytes();
     let compartment = || {
         let mut v = vec![0; 0x668];
@@ -84,36 +246,38 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     // A length and a kind come before the identifier.
     let module: u32 = unsafe { read(id + 8) };
     note!("network store {code:#x} module {module:x} table {table}");
-    let found = row(module, table);
+    // What is kept for the next start is nothing: the adapter is found anew.
+    let now = word(4)? as u32 == ACTIVE;
+    let all = rows(module, table, adapter().filter(|_| now));
     if code == ROWS {
         let room = word(13)? as u32;
         let count = input + if narrow::pointer() == 4 { 4 * 14 } else { 8 * 13 };
-        let Some((key, parts)) = found else {
-            super::put(count, 0u32);
-            return Ok((SUCCESS, 0));
-        };
-        super::put(count, 1u32);
+        super::put(count, all.len() as u32);
         let wanted = [5, 7, 9, 11].map(|i| Ok::<_, Status>((word(i)?, word(i + 1)? as usize)));
-        if room == 0 {
+        if room < all.len() as u32 {
             let any = wanted.iter().any(|w| w.is_ok_and(|w| w.0 != 0));
             return Ok((if any { MORE_ENTRIES } else { SUCCESS }, 0));
         }
-        for (part, w) in [&key].into_iter().chain(&parts).zip(wanted) {
+        for (i, w) in wanted.into_iter().enumerate() {
             let (to, len) = w?;
-            copy(part, to, len);
+            for (n, (key, parts)) in all.iter().enumerate().filter(|_| to != 0) {
+                copy(if i == 0 { key } else { &parts[i - 1] }, to + (n * len) as u64, len);
+            }
         }
         return Ok((SUCCESS, 0));
     }
     let given_key = bytes(word(5)?, word(6)? as u32 as usize);
-    let Some((key, parts)) = found else {
+    let found = match (module, table, adapter()) {
+        (VERSION_4, BEST, Some(a)) => best(&[a.v4], Some(a.gate4), &given_key),
+        (VERSION_6, BEST, Some(a)) => best(&a.v6, a.gate6, &given_key),
+        _ => all.into_iter().find(|r| r.0.is_empty() || r.0 == given_key).map(|r| r.1),
+    };
+    let Some(parts) = found else {
         if given_key.is_empty() {
             gap!("network store: module {module:x} table {table}, which has no key");
         }
         return Err(NOT_FOUND);
     };
-    if !key.is_empty() && key != given_key {
-        return Err(NOT_FOUND);
-    }
     if code == ROW {
         for (part, i) in parts.iter().zip([7, 9, 11]) {
             copy(part, word(i)?, word(i + 1)? as usize);
@@ -134,11 +298,51 @@ mod tests {
 
     #[test]
     fn compartments() {
-        let (key, parts) = row(INTERFACES, COMPARTMENTS).unwrap();
+        let (key, parts) = compartment(INTERFACES, COMPARTMENTS).unwrap();
         assert_eq!(key, [1, 0, 0, 0]);
         assert_eq!(parts[0][0x654..0x664], GUID);
-        let (key, parts) = row(INTERFACES, BY_GUID).unwrap();
+        let (key, parts) = compartment(INTERFACES, BY_GUID).unwrap();
         assert_eq!((&key[..], &parts[2][..]), (&GUID[..], &[1, 0, 0, 0][..]));
-        assert!(row(INTERFACES, 1).is_none() && row(0xEB00_4A00, COMPARTMENTS).is_none());
+        assert!(compartment(INTERFACES, 1).is_none() && compartment(VERSION_4, COMPARTMENTS).is_none());
+    }
+
+    fn one() -> Adapter {
+        let v6 = vec![([0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7], 64)];
+        let gate6 = Some([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        Adapter { v4: ([10, 1, 130, 7], 17), gate4: [10, 1, 128, 1], v6, gate6, mtu: 1400, speed: None }
+    }
+
+    #[test]
+    fn sizes() {
+        let a = one();
+        let all = |m, t| rows(m, t, Some(&a));
+        let size = |m, t| all(m, t).iter().map(|(k, [x, y, z])| [k.len(), x.len(), y.len(), z.len()]).collect::<Vec<_>>();
+        assert_eq!(size(INTERFACES, ALL), [[8, 0x444, 0xD8, 0x258]]);
+        assert_eq!(size(INTERFACES, SHORT), [[8, 0, 0x290, 0x238]]);
+        assert_eq!(size(INTERFACES, BY_INDEX), [[4, 0, 0, 8]]);
+        for (m, key) in [(VERSION_4, 0), (VERSION_6, 12)] {
+            assert_eq!(size(m, PROTOCOL_INTERFACES), [[8, 0xF0, 0x58, 0x20]]);
+            assert_eq!(size(m, ADDRESSES), [[12 + key, 0x1C, 8, 8]]);
+            assert_eq!(size(m, ROUTES), [[0x30 + 2 * key, 0x20, 0x14 + key, 8]; 3]);
+        }
+        assert!(rows(INTERFACES, ALL, None).is_empty() && rows(VERSION_4, ROUTES, None).is_empty());
+        assert_eq!(rows(INTERFACES, COMPARTMENTS, None).len(), 1);
+    }
+
+    #[test]
+    fn best_ways() {
+        let a = one();
+        let by = |to: [u8; 4]| {
+            let [_, b, _] = best(&[a.v4], Some(a.gate4), &[&[0; 4][..], &to, &[0; 24]].concat()).unwrap();
+            assert_eq!((b.len(), &b[0x58..0x5C], &b[0x60..0x64]), (0x68, &[2, 0, 0, 0][..], &a.v4.0[..]));
+            (b[8], [b[0x28], b[0x29], b[0x2A], b[0x2B]])
+        };
+        assert_eq!(by([10, 1, 200, 1]), (17, [0; 4]));
+        assert_eq!(by([10, 1, 100, 1]), (0, a.gate4));
+        assert_eq!(by(a.v4.0), (32, [0; 4]));
+        assert_eq!(routes(&[a.v4], None)[0].to, [10, 1, 128, 0]);
+        let [_, b, _] = best(&a.v6, a.gate6, &[0; 0x38]).unwrap();
+        assert_eq!((b.len(), b[0x38], b[0x7C], b[0x84 + 15]), (0x98, 0xFE, 2, 7));
+        assert!(best::<16>(&[], None, &[0; 0x38]).is_none());
     }
 }

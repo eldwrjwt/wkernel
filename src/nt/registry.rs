@@ -144,6 +144,28 @@ fn settings(r: &mut Registry) {
     }
 }
 
+/// How the network adapter is set up, if there is one. It is found anew at every start.
+fn network(r: &mut Registry) {
+    use super::adapter::{Setting::*, settings};
+    let text = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    for (key, values) in settings() {
+        let key = format!(r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\{key}");
+        let made = r.create_key(None, &utf16(&key), &CreateOptions { volatile: true, ..Default::default() });
+        let Ok((k, _)) = made else {
+            gap!("cannot make {key}");
+            continue;
+        };
+        for (name, v) in values {
+            let (kind, data) = match v {
+                Number(n) => (4, n.to_le_bytes().to_vec()),
+                Text(s) => (1, text(&s)),
+                List(s) => (7, text(&(s + "\0"))),
+            };
+            let _ = r.set_value(k, &utf16(name), kind, &data);
+        }
+    }
+}
+
 /// What the merged changes of an image's upper layers are called, next to the hive.
 fn changes(hive: &std::path::Path) -> std::path::PathBuf {
     let mut p = hive.as_os_str().to_owned();
@@ -255,6 +277,7 @@ fn mount() -> Registry {
         }
     }
     hardware(&mut r);
+    network(&mut r);
     settings(&mut r);
     if let Some(p) = PROGRAM.get() {
         terminal(&mut r, p);

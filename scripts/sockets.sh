@@ -36,9 +36,9 @@ def address(card, *a):
     i = socket.socket()
     fcntl.ioctl(i, 0x8916, struct.pack("16sHH4s16x", card, 2, 0, bytes(a)))
     fcntl.ioctl(i, 0x8914, struct.pack("16sh14x", card, 0x43))  # up
-def serve():
-    """Listens on all addresses of a namespace that only the other one reaches."""
-    t = socket.create_server(("0.0.0.0", 80)); u = socket.socket(type=socket.SOCK_DGRAM); u.bind(("0.0.0.0", 80))
+def serve(ip="0.0.0.0", port=80):
+    """Listens in a namespace that only the other one reaches."""
+    t = socket.create_server((ip, port)); u = socket.socket(type=socket.SOCK_DGRAM); u.bind((ip, port))
     liar = socket.socket(type=socket.SOCK_DGRAM)
     def udp():
         while True:
@@ -57,7 +57,11 @@ if (child := os.fork()) == 0:
 os.read(ready[0], 1); pair(child)
 address(b"lo", 127, 0, 0, 1); address(b"e0", 10, 0, 0, 2); address(b"e0:1", 169, 254, 0, 1)
 os.write(up[1], b"1"); os.read(ready[0], 1)
+# The way to all others, and who knows their names.
+at = lambda *a: struct.pack("HH4s8x", 2, 0, bytes(a))
+fcntl.ioctl(socket.socket(), 0x890B, struct.pack("8x16s16s16sH62x", at(0, 0, 0, 0), at(10, 0, 0, 1), at(0, 0, 0, 0), 3))
 threading.Thread(target=serve, daemon=True).start()
+threading.Thread(target=serve, args=("127.0.0.11", 53), daemon=True).start()
 # What guests are to be refused is there.
 for a in "10.0.0.1", "10.0.0.2", "169.254.169.254":
     for i in range(50):
@@ -67,4 +71,5 @@ for a in "10.0.0.1", "10.0.0.2", "169.254.169.254":
 print("machines are up", flush=True)
 time.sleep(100)
 E
-unshare -Urmn --kill-child bash -c "$start"' && { python3 -I machines.py & sleep 4; run --net --run "C:\\sockets.exe net"; kill %1; }' || true
+echo nameserver 127.0.0.11 > resolv.conf
+unshare -Urmn --kill-child bash -c "$start"' && mount --bind resolv.conf /etc/resolv.conf && { python3 -I machines.py & sleep 4; run --net --run "C:\\sockets.exe net"; kill %1; }' || true

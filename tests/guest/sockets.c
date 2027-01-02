@@ -36,6 +36,7 @@ API int WSAGetOverlappedResult(S, OV *, U32 *, int, U32 *);
 API int WSAIoctl(S, U32, void *, U32, void *, U32, U32 *, OV *, void *);
 API int WSAEventSelect(S, H, int);
 API int WSAEnumNetworkEvents(S, H, EVENTS *);
+API int WSASendMsg(S, void *, U32, U32 *, OV *, void *);
 API int WSAGetLastError(void);
 API H GetStdHandle(U32);
 API int WriteFile(H, const void *, U32, U32 *, void *);
@@ -48,6 +49,8 @@ API H CreateIoCompletionPort(H, H, S, U32);
 API int GetQueuedCompletionStatus(H, U32 *, S *, OV **, U32);
 API int CloseHandle(H);
 API const W *GetCommandLineW(void);
+API H LoadLibraryExW(const W *, H, U32);
+API void *GetProcAddress(H, const char *);
 
 #define NONE (~(S)0)
 static int bad;
@@ -366,6 +369,7 @@ static void options(void) {
 
 // With --net, on a machine 10.0.0.2 next to which 10.0.0.1:80 answers with what it gets. So does
 // UDP, after another port has answered. Both machines, and 169.254.169.254, listen everywhere.
+// The host asks a server on 127.0.0.11 for names, which answers in the same way.
 static void outside(void) {
   S c = tcp(), u = WSASocketW(2, 2, 17, 0, 0, 1); IN4 a = at(10, 80), f; char b[8]; int n = sizeof f; U32 on = 1;
   a.ip[3] = 1;
@@ -378,10 +382,14 @@ static void outside(void) {
   a = at(127, 80); FAILS(sendto(u, "x", 1, 0, &a, sizeof a), 10051);
   c = tcp(); FAILS(connect(c, &a, sizeof a), 10061);
   a = at(239, 80); FAILS(sendto(u, "x", 1, 0, &a, sizeof a), 10051);
-  // Nor are the machine's other addresses, and where a cloud has its metadata, on new sockets
+  // The machine's address is there, and nothing of the host behind it.
+  a = (IN4){2, swap(80), {10, 0, 0, 2}}; FAILS(connect(c, &a, sizeof a), 10061); FAILS(sendto(u, "x", 1, 0, &a, sizeof a), 10051);
+  S l = tcp(), d = tcp(); IS(bind(l, &a, sizeof a), 0); IS(listen(l, 1), 0); IS(connect(d, &a, sizeof a), 0);
+  n = sizeof f; S e = accept(l, &f, &n); IS(e != NONE, 1); IS(f.ip[0], 10); IS(f.ip[3], 2); closesocket(l); closesocket(d); closesocket(e);
+  // Nor is where a cloud has its metadata, or another port of who knows the names, on new sockets
   // and on those that have been outside.
   for (int i = 0; i < 2; i++) {
-    a = (IN4){2, swap(80), {10, 0, 0, 2}}; if (i) a = (IN4){2, swap(80), {169, 254, 169, 254}};
+    a = (IN4){2, swap(80), {192, 0, 2, 53}}; if (i) a = (IN4){2, swap(80), {169, 254, 169, 254}};
     FAILS(connect(c, &a, sizeof a), 10051); FAILS(sendto(u, "x", 1, 0, &a, sizeof a), 10051);
     S v = WSASocketW(2, 2, 17, 0, 0, 1); FAILS(sendto(v, "x", 1, 0, &a, sizeof a), 10051); FAILS(connect(v, &a, sizeof a), 10051); closesocket(v);
     IN6 m = {23, swap(80)}; m.ip[10] = m.ip[11] = 255; for (int j = 0; j < 4; j++) m.ip[12 + j] = a.ip[j];
@@ -392,6 +400,81 @@ static void outside(void) {
   }
   a = (IN4){2, swap(80), {10, 0, 0, 1}}; IS(sendto(u, "last", 4, 0, &a, sizeof a), 4); IS(recv(u, b, 8, 0), 4); IS(b[0], 'l');
   closesocket(c); closesocket(u);
+}
+
+static void names(void) {
+  IN4 a = {2, swap(53), {192, 0, 2, 53}}, h = {2, swap(53), {127, 0, 0, 11}}, f; char b[8]; int n = sizeof f; U32 off = 0;
+  S u = WSASocketW(2, 2, 17, 0, 0, 1), c = tcp();
+#define IS_RESOLVER(x) (IS((x).ip[0], 192), IS((x).ip[3], 53), IS((x).port, swap(53)))
+  IS(sendto(u, "name", 4, 0, &a, sizeof a), 4); IS(recvfrom(u, b, 8, 0, &f, &n), 4); IS(b[0], 'n'); IS_RESOLVER(f);
+  // Where that server really is stays out of reach, before and after.
+  FAILS(sendto(u, "x", 1, 0, &h, sizeof h), 10051); FAILS(connect(c, &h, sizeof h), 10061);
+  IS(connect(c, &a, sizeof a), 0); IS(send(c, "name", 4, 0), 4); IS(recv(c, b, 8, 0), 4); IS(b[3], 'e');
+  n = sizeof f; IS(getpeername(c, &f, &n), 0); IS_RESOLVER(f);
+  n = sizeof f; IS(getsockname(c, &f, &n), 0); IS(f.ip[0], 10); IS(f.ip[3], 2);
+  // One socket for it and others.
+  IN4 o = {2, swap(80), {10, 0, 0, 1}};
+  IS(sendto(u, "pong", 4, 0, &o, sizeof o), 4); n = sizeof f; IS(recvfrom(u, b, 8, 0, &f, &n), 4); IS(f.ip[0], 10); IS(b[0], 'p');
+  IS(sendto(u, "last", 4, 0, &a, sizeof a), 4); n = sizeof f; IS(recvfrom(u, b, 8, 0, &f, &n), 4); IS_RESOLVER(f); IS(b[0], 'l');
+  closesocket(c); closesocket(u);
+  IN6 m = {23, swap(53), 0, {[10] = 255, 255, 192, 0, 2, 53}}, g;
+  u = WSASocketW(23, 2, 17, 0, 0, 1); IS(setsockopt(u, 41, 27, (char *)&off, 4), 0);
+  IS(sendto(u, "name", 4, 0, &m, sizeof m), 4); n = sizeof g; IS(recvfrom(u, b, 8, 0, &g, &n), 4); IS(g.ip[10], 255); IS(g.ip[12], 192); IS(g.ip[15], 53);
+  closesocket(u);
+}
+
+// What the system tells of the adapter, where it has the library for that.
+static void adapters(void) {
+  static const W dll[] = u"iphlpapi.dll"; static U64 all[2048], row[170]; U32 size = sizeof all, n = 0; IN4 to = {2, 0, {11, 9, 9, 9}}, from[2];
+  H l = LoadLibraryExW(dll, 0, 0x800); if (!l) { text("  no library\n"); return; }
+#define CALL(f, ...) ((U32 (*)())GetProcAddress(l, #f))(__VA_ARGS__)
+  IS(CALL(GetAdaptersAddresses, 0, 0x80, 0, all, &size), 0);
+  // In it: the number, the next one, its addresses, its servers for names, and its gateways.
+#define AT(p, i32, i64) (*(unsigned char **)((char *)(p) + (sizeof(S) == 8 ? i64 : i32)))
+  U32 index = ((U32 *)all)[1]; IS((S)AT(all, 8, 8), 0);
+  unsigned char *a = AT(all, 16, 24), *s = AT(all, 28, 48), *g = AT(all, 164, 208);
+  IS(a && s && g, 1);
+  if (a) a = AT(a, 12, 16), IS(a[4], 10), IS(a[7], 2);
+  if (s) s = AT(s, 12, 16), IS(s[4], 192), IS(s[7], 53);
+  if (g) g = AT(g, 12, 16), IS(g[4], 10), IS(g[7], 1);
+  IS(CALL(GetBestInterfaceEx, &to, &n), 0); IS(n, index);
+  IS(CALL(GetBestRoute2, 0, 0, 0, &to, 0, row, from), 0); IS(((IN4 *)from)->ip[3], 2); IS(((IN4 *)((char *)row + 0x2C))->ip[3], 1);
+  // Of its row: the size of packets, the kind, and that it is up.
+  for (U32 i = 0; i < 170; i++) row[i] = 0;
+  ((U32 *)row)[2] = index; IS(CALL(GetIfEntry2, row), 0); IS(((U32 *)row)[0x464 / 4], 1500); IS(((U32 *)row)[0x468 / 4], 6); IS(((U32 *)row)[0x484 / 4], 1);
+}
+
+// What comes beside the data: where it arrived, and the mark of a busy way.
+static void beside(void) {
+  typedef struct { void *name; int len; BUF *bufs; U32 count; BUF control; U32 flags; } MSG;
+  typedef struct { S len; int level, kind; unsigned char data[8]; } ITEM;
+  U32 id[4] = {0xF689D7C8, 0x436B6F1F, 0x4FE5538A, 0x22C351E3}, n, on = 1; int (*receive)(S, MSG *, U32 *, OV *, void *) = 0;
+  S a = WSASocketW(2, 2, 17, 0, 0, 1), b = WSASocketW(2, 2, 17, 0, 0, 1); IN4 to = at(127, 0), from; int len = sizeof to; char c[8];
+  IS(bind(a, &to, sizeof to), 0); IS(getsockname(a, &to, &len), 0);
+  IS(WSAIoctl(a, 0xC8000006, id, 16, &receive, sizeof receive, &n, 0, 0), 0); if (!receive) return;
+  IS(setsockopt(a, 0, 19, (char *)&on, 4), 0); IS(setsockopt(a, 0, 50, (char *)&on, 4), 0);
+  ITEM mark = {sizeof(S) + 12, 0, 50, {2}}, got[4]; BUF data = {3, "way"}, room = {8, c};
+  MSG m = {&to, sizeof to, &data, 1, {sizeof mark, (char *)&mark}, 0}, r = {&from, sizeof from, &room, 1, {sizeof got, (char *)got}, 0};
+  IS(WSASendMsg(b, &m, 0, &n, 0, 0), 0); IS(n, 3); IS(receive(a, &r, &n, 0, 0), 0); IS(n, 3); IS(c[2], 'y'); IS(from.ip[0], 127); IS(r.flags, 0);
+  int seen = 0;
+  for (char *p = (char *)got; p < (char *)got + r.control.len; p += ((ITEM *)p)->len + sizeof(S) - 1 & ~(sizeof(S) - 1)) {
+    ITEM *i = (ITEM *)p; IS(i->level, 0);
+    if (i->kind == 19) seen |= 1, IS(i->data[0], 127), IS(i->data[4], 1); else IS(i->kind, 50), IS(i->data[0], 2), seen |= 2;
+  }
+  IS(seen, 3);
+  // Later, and without room for all.
+  OV o = {0}; o.event = CreateEventW(0, 1, 0, 0); r.control.len = 8; r.len = sizeof from;
+  FAILS(receive(a, &r, &n, &o, 0), 997); IS(WSASendMsg(b, &m, 0, &n, 0, 0), 0);
+  IS(WSAGetOverlappedResult(a, &o, &n, 1, &on), 1); IS(n, 3); IS(r.control.len, 0); IS(r.flags, 0x200);
+  // From an address of ours, as the DNS client says it, and from one that is not.
+  struct { S len; int level, kind; unsigned char from[4]; U32 on, zone; } way = {sizeof(S) + 20, 0, 51, {127, 0, 0, 1}, 1, 0};
+  m.control.len = sizeof way; m.control.buf = (char *)&way; r.control.len = sizeof got; r.len = sizeof from; r.flags = 0;
+  IS(WSASendMsg(b, &m, 0, &n, 0, 0), 0); IS(receive(a, &r, &n, 0, 0), 0); IS(n, 3); IS(from.ip[3], 1);
+  way.from[0] = 11; FAILS(WSASendMsg(b, &m, 0, &n, 0, 0), 10049);
+  way.from[0] = 127; way.kind = 77; FAILS(WSASendMsg(b, &m, 0, &n, 0, 0), 10045);
+  // Over an interface that there is, and over one that there is not.
+  U32 over = 1 << 24; IS(setsockopt(b, 0, 31, (char *)&over, 4), 0); over = 77 << 24; FAILS(setsockopt(b, 0, 31, (char *)&over, 4), 10049);
+  closesocket(a); closesocket(b); CloseHandle(o.event);
 }
 
 static char big[1 << 20];
@@ -419,8 +502,8 @@ void start(void) {
   IS(WSAStartup(0x202, data), 0);
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
-  if (*w == 't') { RUN(outside); } else {
-  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(speed);
+  if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); } else {
+  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(beside); RUN(version6); RUN(options); RUN(speed);
 #ifdef _WIN64
   RUN(filters);
 #endif

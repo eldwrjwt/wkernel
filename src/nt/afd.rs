@@ -6,7 +6,12 @@
 //! takes the place of the first one at that moment. Nothing listens there. A socket for datagrams
 //! gets a port of the host, so it is connected to whom it speaks to, and what others send is
 //! dropped. The host itself and link-local addresses, where a cloud gives a machine its
-//! credentials, are refused.
+//! credentials, are refused. The one exception is the host's server for names, often an address
+//! of the host itself: who speaks to port 53 of [`RESOLVER`], which is nobody, speaks to that
+//! server, and sees only the address that it asked for.
+//!
+//! The address of the network adapter leads to the guests' own sockets, as it does elsewhere on
+//! the machine that has it.
 //!
 //! A call first goes straight to the host, with the buffers of the caller. What has to wait is
 //! queued with the socket and carried on by one thread that watches all sockets of the system.
@@ -18,6 +23,8 @@
 //! Lock order: the object tables, a socket, the list of sockets or the filters.
 use super::{
     Attributes, Cx,
+    adapter::{self, RESOLVER, adapter},
+    ancillary,
     filters::{FROM_APP, FROM_NO_APP, LOOPBACK, Place, RAW, WILDCARD},
     io::{self, Call, Device, Io, Request},
     narrow::{self, word},
@@ -42,7 +49,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INVALID_ADDRESS_COMPONENT: Status = 0xC000_0207;
+pub(super) const INVALID_ADDRESS_COMPONENT: Status = 0xC000_0207;
 const ADDRESS_ALREADY_EXISTS: Status = 0xC000_020A;
 const CONNECTION_RESET: Status = 0xC000_020D;
 const CONNECTION_REFUSED: Status = 0xC000_0236;
@@ -186,10 +193,25 @@ fn address(name: &[u8]) -> &[u8] {
 }
 /// Whether a host address is on this machine.
 fn near(name: &[u8]) -> bool {
-    match address(name) {
-        a @ [_, _, _, _] => a[0] == 127 || a[0] == 0,
-        a => a[..15] == [0; 15] && a[15] <= 1,
+    here(address(name))
+}
+fn here(address: &[u8]) -> bool {
+    let own = adapter();
+    match address {
+        a @ [_, _, _, _] => a[0] == 127 || a[0] == 0 || own.is_some_and(|o| o.v4.0 == *a),
+        a if a.len() < 16 => false,
+        a => a[..15] == [0; 15] && a[15] <= 1 || own.is_some_and(|o| o.v6.iter().any(|o| o.0 == *a)),
     }
+}
+/// Whether a host address is that of the server for names.
+fn resolver(name: &[u8]) -> bool {
+    address(name) == RESOLVER && name[2..4] == 53u16.to_be_bytes()
+}
+/// A host address with another one of version 4 in it.
+fn with(name: &[u8], ip: [u8; 4]) -> Vec<u8> {
+    let (mut v, at) = (name.to_vec(), if i32::from(family(name)) == libc::AF_INET { 4 } else { 20 });
+    v[at..at + 4].copy_from_slice(&ip);
+    v
 }
 /// Whether a host address stands for all of the machine.
 fn unspecified(name: &[u8]) -> bool {
@@ -211,6 +233,7 @@ fn end(name: &[u8]) -> Option<Name> {
 /// the machine itself is to reach, such as the metadata service of its cloud.
 fn barred(name: &[u8]) -> bool {
     near(name)
+        || address(name) == RESOLVER && !resolver(name)
         || match address(name) {
             a @ [_, _, _, _] => a[0] >= 224 || a[..2] == [169, 254],
             // Groups, fe80::/10, and the range in which EC2 has the same services.
@@ -224,6 +247,9 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 /// The host's number for an option of a socket.
 fn option(level: u32, name: u32) -> Option<(i32, i32)> {
+    if let Some(o) = ancillary::WANTED.iter().find(|o| (o.0 as u32, o.1) == (level, name)) {
+        return Some((o.0, o.2));
+    }
     let (level, all): (i32, &[(u32, i32)]) = match level {
         0xFFFF => (
             libc::SOL_SOCKET,
@@ -322,6 +348,17 @@ struct Caller {
     told: bool,
 }
 
+/// Where a receiving call wants to know more than data and sender.
+#[derive(Clone)]
+struct More {
+    list: u64,
+    len: u64,
+    room: usize,
+    flags: u64,
+    /// The size of a pointer in the program.
+    w: u64,
+}
+
 /// A call that takes something from a socket.
 #[derive(Clone)]
 enum Take {
@@ -333,6 +370,7 @@ enum Take {
         all: bool,
         /// Where the sender's address and its length go.
         name: (u64, u64),
+        more: Option<More>,
     },
     /// Learns of the next connection.
     Caller,
@@ -411,6 +449,8 @@ struct Give {
     done: usize,
     flags: i32,
     to: Vec<u8>,
+    /// What goes with it, in the host's form.
+    beside: Vec<u8>,
 }
 
 /// The end of a call: what it returns, and data for the buffer of the call.
@@ -422,7 +462,7 @@ struct State {
     /// The host's socket is one that can reach other machines.
     outside: bool,
     /// To whom it has spoken there, the present one last.
-    peers: Vec<Vec<u8>>,
+    peers: Vec<(Vec<u8>, Vec<u8>)>,
     closed: bool,
     /// Why the last attempt to connect failed.
     failed: Status,
@@ -463,6 +503,8 @@ pub struct Socket {
     /// It is to get a connection, and cannot listen or connect. So of two sockets, the one that
     /// listens is always locked first.
     promised: AtomicBool,
+    /// It speaks to the server for names.
+    asks: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -569,6 +611,7 @@ impl Socket {
             owner: Owner::caller(),
             io: Io::new(options),
             promised: AtomicBool::new(false),
+            asks: AtomicBool::new(false),
             state: Mutex::new(State {
                 phase: Phase::Idle,
                 blocks: true,
@@ -737,7 +780,7 @@ impl Socket {
     }
     /// Whether it must not learn that what it sent to another machine did not arrive.
     fn deaf(&self, s: &State) -> bool {
-        let far = s.peers.last().filter(|_| s.outside && !self.stream());
+        let far = s.peers.last().map(|p| &p.0).filter(|_| s.outside && !self.stream());
         far.is_some_and(|p| kernel().filters.any(Place::Error) && !self.may(Place::Error, None, end(p), 0))
     }
 
@@ -766,6 +809,13 @@ impl Socket {
         let f = if other { libc::getpeername } else { libc::getsockname };
         checked(unsafe { f(self.fd(), v.as_mut_ptr().cast(), &mut n) })?;
         v.truncate(n as usize);
+        if self.asks.load(Acquire) {
+            // The host's own addresses are nobody's business.
+            v = with(&v, if other { RESOLVER } else { adapter().map_or([0; 4], |a| a.v4.0) });
+            if other {
+                v[2..4].copy_from_slice(&53u16.to_be_bytes());
+            }
+        }
         Ok(to_guest(v))
     }
 
@@ -792,7 +842,7 @@ impl Socket {
         if !s.outside && (near(to) || !kernel().net.outside.load(Acquire)) {
             return Ok(());
         }
-        if barred(to) {
+        if barred(to) || resolver(to) && self.kind[1] == libc::SOCK_RAW {
             return Err(NETWORK_UNREACHABLE);
         }
         if s.closed {
@@ -802,7 +852,8 @@ impl Socket {
             self.replace(&fd)?;
             s.outside = true;
             for (level, name, value) in &s.options {
-                if [libc::SOL_SOCKET, libc::IPPROTO_TCP].contains(level) {
+                let wanted = ancillary::WANTED.iter().any(|o| (o.0, o.2) == (*level, *name));
+                if wanted || [libc::SOL_SOCKET, libc::IPPROTO_TCP].contains(level) {
                     let _ = self.set(*level, *name, value);
                 }
             }
@@ -816,17 +867,31 @@ impl Socket {
         }
         self.meet(s, Place::Connect, to, None).inspect_err(|e| s.failed = *e)?;
         self.leave(s, to)?;
+        let asks = s.outside && resolver(to);
+        let real = if asks { with(to, adapter::server().ok_or(NETWORK_UNREACHABLE)?) } else { to.to_vec() };
+        if self.asks.swap(asks, AcqRel) != asks && !self.stream() {
+            // Its own address is the one that led to the last peer, of the loopback interface
+            // perhaps. It gets another one, and another port: what the last peer still sends is lost.
+            let none = [0u8; 16];
+            unsafe { libc::connect(self.fd(), none.as_ptr().cast(), none.len() as u32) };
+        }
         if s.outside {
-            s.peers.retain(|p| !same(p, to));
+            s.peers.retain(|p| !same(&p.0, to));
             if s.peers.len() == 16 {
                 s.peers.remove(0);
             }
-            s.peers.push(to.to_vec());
+            s.peers.push((to.to_vec(), real.clone()));
         }
         s.flow = Some((Place::Connect, to.to_vec()));
         s.failed = SUCCESS;
         s.told &= !(CONNECT | CONNECT_FAIL | SEND);
-        match checked(unsafe { libc::connect(self.fd(), to.as_ptr().cast(), to.len() as u32) }) {
+        let attempt = || unsafe { libc::connect(self.fd(), real.as_ptr().cast(), real.len() as u32) };
+        let mut n = attempt();
+        if n < 0 && errno() == libc::ECONNABORTED {
+            // That is the end of an earlier attempt. The host then is ready for another one.
+            n = attempt();
+        }
+        match checked(n) {
             Ok(_) => {
                 s.phase = Phase::Connected;
                 s.since = Some(Instant::now());
@@ -939,7 +1004,7 @@ impl Socket {
 
     /// One attempt to receive, by who asked or by the thread that does it for `r`.
     fn take(&self, s: &mut State, t: &mut Take, r: Option<&Request>) -> End {
-        let Take::Data { to, done, flags, all, name } = t else {
+        let Take::Data { to, done, flags, all, name, more } = t else {
             // Passing one on is not done here.
             let c = self.caller(s)?;
             c.told = true;
@@ -973,6 +1038,11 @@ impl Socket {
             m.msg_namelen = from.len() as u32;
             m.msg_iov = parts.as_mut_ptr();
             m.msg_iovlen = parts.len();
+            let mut beside = [0u64; 32];
+            if more.is_some() {
+                m.msg_control = beside.as_mut_ptr().cast();
+                m.msg_controllen = size_of_val(&beside) as _;
+            }
             let n = unsafe { libc::recvmsg(self.fd(), &mut m, flags | libc::MSG_DONTWAIT) };
             if n < 0 {
                 let e = errno();
@@ -985,11 +1055,18 @@ impl Socket {
                 return Ok((SUCCESS, 0, vec![]));
             }
             // The port is there a moment before the peer is fixed.
-            if s.outside && !self.stream() && !s.peers.iter().any(|p| same(p, &from)) {
-                if flags & libc::MSG_PEEK != 0 {
-                    unsafe { libc::recv(self.fd(), std::ptr::null_mut(), 0, libc::MSG_DONTWAIT) };
+            let mut named = false;
+            if s.outside && !self.stream() {
+                let Some((asked, _)) = s.peers.iter().rfind(|p| same(&p.1, &from)) else {
+                    if flags & libc::MSG_PEEK != 0 {
+                        unsafe { libc::recv(self.fd(), std::ptr::null_mut(), 0, libc::MSG_DONTWAIT) };
+                    }
+                    continue;
+                };
+                named = resolver(asked);
+                if named {
+                    from[..asked.len()].copy_from_slice(asked);
                 }
-                continue;
             }
             let n = n as usize;
             let mut fits = true;
@@ -1011,6 +1088,20 @@ impl Socket {
                     None => {
                         unsafe { vm::store(name.0, &from) };
                         put(name.1, from.len() as u32);
+                    }
+                }
+            }
+            if let Some(b) = more {
+                let list = unsafe { std::slice::from_raw_parts(beside.as_ptr().cast(), m.msg_controllen as usize) };
+                let (list, whole) = ancillary::to_guest(list, b.w as usize, b.room, named);
+                let cut = |bit: i32| m.msg_flags & bit != 0;
+                let now = u32::from(cut(libc::MSG_TRUNC)) << 8 | u32::from(!whole || cut(libc::MSG_CTRUNC)) << 9;
+                let (len, now) = ((list.len() as u32).to_le_bytes(), now.to_le_bytes());
+                for (at, data) in [(b.list, &list[..]), (b.len, &len), (b.flags, &now)] {
+                    match away {
+                        _ if at == 0 || data.is_empty() => {}
+                        Some(r) => fits &= r.scatter(&[(at, data.len())], data),
+                        None => unsafe { vm::store(at, data) },
                     }
                 }
             }
@@ -1086,7 +1177,7 @@ impl Socket {
         if p.first == 0 {
             return Ok(Some((SUCCESS, 0)));
         }
-        let mut t = Take::Data { to: vec![(p.at, p.first)], done: 0, flags: 0, all: false, name: (0, 0) };
+        let mut t = Take::Data { to: vec![(p.at, p.first)], done: 0, flags: 0, all: false, name: (0, 0), more: None };
         let mut state = p.to.state.lock();
         match p.to.take(&mut state, &mut t, Some(r)) {
             Err(PENDING) => {
@@ -1106,7 +1197,7 @@ impl Socket {
         if !g.to.is_empty() && (s.outside || !near(&g.to)) && kernel().net.outside.load(Acquire) {
             // The peer is fixed, so that nobody else can answer.
             let to = std::mem::take(&mut g.to);
-            if s.phase != Phase::Connected || !s.peers.last().is_some_and(|p| same(p, &to)) {
+            if s.phase != Phase::Connected || !s.peers.last().is_some_and(|p| same(&p.0, &to)) {
                 self.connect(s, &to)?;
             }
         } else if !g.to.is_empty() {
@@ -1128,6 +1219,10 @@ impl Socket {
             }
             m.msg_iov = parts.as_mut_ptr();
             m.msg_iovlen = parts.len();
+            if !g.beside.is_empty() {
+                m.msg_control = g.beside.as_mut_ptr().cast();
+                m.msg_controllen = g.beside.len() as _;
+            }
             let flags = g.flags | libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
             g.done += match checked(unsafe { libc::sendmsg(self.fd(), &m, flags) } as i32) {
                 Err(CONNECTION_REFUSED) if self.deaf(s) => continue,
@@ -1270,6 +1365,31 @@ fn outside(kind: Option<[i32; 3]>, to: &[u8]) -> Result<Option<OwnedFd>> {
     }
 }
 
+/// Gives the loopback interface the addresses of the adapter, each without its network: what is
+/// sent there stays among the guests.
+fn own(socket: i32, a: &adapter::Adapter) -> Result<()> {
+    let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (to, from) in r.ifr_name.iter_mut().zip(b"lo:1") {
+        *to = *from as _;
+    }
+    for (code, ip) in [(libc::SIOCSIFADDR, a.v4.0), (libc::SIOCSIFNETMASK, [255; 4])] {
+        let name = [&(libc::AF_INET as u16).to_ne_bytes()[..], &[0; 2], &ip, &[0; 8]].concat();
+        unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut r.ifr_ifru).cast(), name.len()) };
+        checked(unsafe { libc::ioctl(socket, code as _, &r) })?;
+    }
+    if a.v6.is_empty() {
+        return Ok(());
+    }
+    let s = checked(unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
+    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    for (ip, _) in &a.v6 {
+        // The address, the length of its network's part, and the interface, which is the first.
+        let r = [&ip[..], &128u32.to_ne_bytes(), &1i32.to_ne_bytes()].concat();
+        checked(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFADDR as _, r.as_ptr()) })?;
+    }
+    Ok(())
+}
+
 /// To be called by the first thread before there are others, whose namespace it decides.
 /// `reach`: guests may speak to other machines.
 pub fn prepare(reach: bool) {
@@ -1281,7 +1401,7 @@ pub fn prepare(reach: bool) {
             loop {
                 let n = net.bell.count();
                 for a in std::mem::take(&mut *net.asks.lock()) {
-                    let fd = match (other_machine(&a.to), a.kind) {
+                    let fd = match (if resolver(&a.to) { Ok(()) } else { other_machine(&a.to) }, a.kind) {
                         (Err(e), _) => -e,
                         (_, None) => ALLOWED,
                         (_, Some([f, k, p])) => {
@@ -1306,6 +1426,9 @@ pub fn prepare(reach: bool) {
         r.ifr_name[1] = b'o' as _;
         r.ifr_ifru.ifru_flags = libc::IFF_UP as _;
         checked(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &r) })?;
+        if let Some(a) = adapter() {
+            own(s.as_raw_fd(), a)?;
+        }
         net.nothing.store(nothing()?, Release);
         checked(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })
     };
@@ -1564,6 +1687,13 @@ fn option_call(s: &Socket, op: u32, (level, name): (u32, u32), value: (u64, usiz
             if level == 0xFFFF && matches!(name, 0xFFFF_FFFB | 0x3005..=0x3007) {
                 return Ok((SUCCESS, 0));
             }
+            // Over which interface it is to send, for version 4 in the order of the network. There
+            // is one to others, and the way decides between that and the loopback interface.
+            if let (0 | 41, 31, [a, b, c, d]) = (level, name, v) {
+                let n = u32::from_le_bytes(if level == 0 { [*d, *c, *b, *a] } else { [*a, *b, *c, *d] });
+                let there = n <= 1 || n == adapter::INDEX && adapter().is_some();
+                return if there { Ok((SUCCESS, 0)) } else { Err(INVALID_ADDRESS_COMPONENT) };
+            }
             gap!("socket option {level:#x} {name:#x}");
             return Err(NOT_SUPPORTED);
         };
@@ -1658,9 +1788,9 @@ fn control_call(s: &Socket, code: u32, value: (u64, usize), out: (u64, usize)) -
 pub fn transfer(cx: &mut Cx, c: Call, s: &Arc<Socket>, write: bool) -> Result<Status> {
     let data = vec![(cx.a(5), cx.d(6) as usize)];
     if write {
-        return give(cx, c, s, Give { from: data, kept: None, done: 0, flags: 0, to: vec![] }, true);
+        return give(cx, c, s, Give { from: data, kept: None, done: 0, flags: 0, to: vec![], beside: vec![] }, true);
     }
-    take(cx, c, s, Take::Data { to: data, done: 0, flags: 0, all: false, name: (0, 0) }, (0, 0), true)
+    take(cx, c, s, Take::Data { to: data, done: 0, flags: 0, all: false, name: (0, 0), more: None }, (0, 0), true)
 }
 
 fn bytes((at, len): (u64, usize)) -> Vec<u8> {
@@ -1729,17 +1859,23 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
                 Err(PENDING)
             });
         }
-        0x12017 | 0x1201B => {
+        0x12017 | 0x1201B | 0x120CF => {
             let names = 2 * w + 8;
-            need(if code == 0x12017 { names } else { names + 2 * w })?;
+            need(names + [(0x12017, 0), (0x1201B, 2 * w), (0x120CF, 5 * w)].iter().find(|n| n.0 == code).map_or(0, |n| n.1))?;
             let [how, flags]: [u32; 2] = unsafe { read(input.0 + w + 4) };
-            let name = if code == 0x1201B { unsafe { (word(input.0 + names, w), word(input.0 + names + w, w)) } } else { (0, 0) };
+            let name = if code != 0x12017 { unsafe { (word(input.0 + names, w), word(input.0 + names + w, w)) } } else { (0, 0) };
             let mut host = if flags & 0x40 != 0 { libc::MSG_OOB } else { 0 };
             if flags & 0x80 != 0 {
                 host |= libc::MSG_PEEK;
             }
             let all = flags & 0x4000 != 0 && s.stream();
-            let t = Take::Data { to: buffers(input.0, w)?, done: 0, flags: host, all, name };
+            // After the name: a list of what else there is, its length, and flags.
+            let more = (code == 0x120CF).then(|| unsafe {
+                let [list, len, flags] = [2, 3, 4].map(|i| word(input.0 + names + i * w, w));
+                let room = if list == 0 || len == 0 { 0 } else { read::<u32>(len) as usize };
+                More { list, len, room, flags, w }
+            });
+            let t = Take::Data { to: buffers(input.0, w)?, done: 0, flags: host, all, name, more };
             return take(cx, c, s, t, (0, 0), how & OVERLAPPED != 0);
         }
         0x1201F | 0x12023 => {
@@ -1753,7 +1889,20 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
             } else {
                 (vec![], if flags & 0x20 != 0 { libc::MSG_OOB } else { 0 })
             };
-            let g = Give { from: buffers(input.0, w)?, kept: None, done: 0, flags, to };
+            let g = Give { from: buffers(input.0, w)?, kept: None, done: 0, flags, to, beside: vec![] };
+            return give(cx, c, s, g, how & OVERLAPPED != 0);
+        }
+        0x120D3 => {
+            let names = 2 * w + 8;
+            need(names + 4 * w)?;
+            let how: u32 = unsafe { read(input.0 + w + 4) };
+            let [name, beside] = [0, 2].map(|i| unsafe {
+                (word(input.0 + names + i * w, w), read::<u32>(input.0 + names + (i + 1) * w) as usize)
+            });
+            let to = if name.1 == 0 { vec![] } else { to_host(&bytes(name))? };
+            let own = |a: &[u8]| a.iter().all(|b| *b == 0) || here(a);
+            let beside = ancillary::to_host(&bytes(beside), w as usize, own)?;
+            let g = Give { from: buffers(input.0, w)?, kept: None, done: 0, flags: 0, to, beside };
             return give(cx, c, s, g, how & OVERLAPPED != 0);
         }
         _ => {}

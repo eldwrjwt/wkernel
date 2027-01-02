@@ -84,8 +84,22 @@ and the picture stays black. They need one more option:
     --set 'SYSTEM\ControlSet001\Control\Session Manager\NumberOfInitialSessions=2'
 
 `boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`; it needs user namespaces. Paths
-in the options count from `STATE`. Guests reach no other machine unless `--net` is given.
-`wkernel` without arguments lists all options.
+in the options count from `STATE`. `wkernel` without arguments lists all options.
+
+## Network
+
+Guests reach no other machine unless `--net` is given: they have the loopback interface only. With it,
+
+- programs of the guest open connections to any machine that the host reaches, with the host's
+  addresses. Nothing listens for others, and the host's own services and its link-local addresses
+  stay refused;
+- there is a network adapter with the addresses, the gateway and the MTU of the host's default
+  interface, so guests can read these. Its hardware address is made up;
+- names are resolved by the first IPv4 name server in the host's `/etc/resolv.conf`. Guests see it as
+  192.0.2.53, of which only port 53 answers. **Names that only the host's network knows can be
+  resolved too**, and the machines behind them reached. The host's search domains are not passed on.
+
+`ping` does not work yet.
 
 ## Vulkan and Direct3D 11
 

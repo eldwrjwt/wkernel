@@ -1,7 +1,9 @@
 //! NT system calls. Handlers are registered by name; the numbers come from the guest's own
 //! ntdll, since they change with every build of Windows.
 pub mod access;
+pub mod adapter;
 pub mod afd;
+mod ancillary;
 pub mod security;
 pub mod sddl;
 pub mod alpc;
@@ -138,6 +140,11 @@ impl Blob {
     pub fn q(mut self, v: u64) -> Self {
         self.0.extend(v.to_le_bytes());
         self
+    }
+    /// Fills up to where the next member is.
+    pub fn at(self, place: usize) -> Self {
+        let n = place - self.0.len();
+        self.zero(n)
     }
     pub fn zero(mut self, n: usize) -> Self {
         self.0.resize(self.0.len() + n, 0);
