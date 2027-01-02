@@ -11,11 +11,13 @@ use crate::{status::*, vm};
 pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const SYSTEM_SECURITY: u32 = 0x0100_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 /// READ_CONTROL and WRITE_DAC, which owners have.
 const OWNER_RIGHTS: u32 = 0x0006_0000;
 const SE_SECURITY: u32 = 8;
 const SE_TAKE_OWNERSHIP: u32 = 9;
 const SE_RELABEL: u32 = 32;
+const MEDIUM: u32 = 0x2000;
 const ENABLED: u32 = 4;
 const DENY_ONLY: u32 = 0x10;
 
@@ -66,10 +68,10 @@ unsafe fn entries(acl: u64) -> Vec<(u8, u8, u32, u64)> {
 }
 
 /// The rights that its integrity leaves to a token, by the label of the object; one without is
-/// as good as medium, and not to be written from below.
+/// as good as medium, and not to be written from below. Who may not read may not have the rights that
+/// make up reading in any way, as far as these are also for something else.
 unsafe fn left_by_label(sacl: u64, integrity: u32, map: &Mapping) -> u32 {
     const LABEL: u8 = 0x11;
-    const MEDIUM: u32 = 0x2000;
     const NO_WRITE_UP: u32 = 1;
     const NO_READ_UP: u32 = 2;
     const NO_EXECUTE_UP: u32 = 4;
@@ -80,7 +82,8 @@ unsafe fn left_by_label(sacl: u64, integrity: u32, map: &Mapping) -> u32 {
         return !0;
     }
     let left = |bit, rights| if policy & bit == 0 { rights } else { 0 };
-    left(NO_READ_UP, map[0]) | left(NO_WRITE_UP, map[1]) | left(NO_EXECUTE_UP, map[2])
+    let all = left(NO_READ_UP, map[0]) | left(NO_WRITE_UP, map[1]) | left(NO_EXECUTE_UP, map[2] | SYNCHRONIZE);
+    if policy & NO_READ_UP == 0 { all } else { all & !map[0] }
 }
 
 /// The rights granted out of those wanted, or a refusal.
@@ -114,9 +117,15 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
         granted |= SYSTEM_SECURITY;
     }
     let relabels = if privileged(SE_RELABEL) { WRITE_OWNER } else { 0 };
-    let left = unsafe { left_by_label(sacl, s.integrity, map) } | relabels | granted;
+    // What an app container may do is for the entries of its own to say, so that it counts as medium.
+    let integrity = if t.package.is_some() { s.integrity.max(MEDIUM) } else { s.integrity };
+    let left = unsafe { left_by_label(sacl, integrity, map) } | relabels | granted;
     if want & !left != 0 {
         note!("refused: integrity {:#x} leaves {left:#x} of {want:#x}", s.integrity);
+        return Err(ACCESS_DENIED);
+    }
+    if dacl == 0 && t.package.is_some() {
+        note!("refused: no list names the app");
         return Err(ACCESS_DENIED);
     }
     if dacl == 0 {
@@ -126,6 +135,15 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
         granted |= WRITE_OWNER;
     }
     let entries = unsafe { entries(dacl) };
+    // What is for an app is not for others that are as low as apps are.
+    let for_app = |e: &(u8, u8, u32, u64)| {
+        let who = unsafe { sid_at(e.3) };
+        e.0 == 0 && e.1 & 8 == 0 && who.len() > 16 && who.starts_with(&[1, who[1], 0, 0, 0, 0, 0, 15, 2])
+    };
+    if integrity < MEDIUM && entries.iter().any(for_app) {
+        note!("refused: integrity {integrity:#x}, and it is an app's");
+        return Err(ACCESS_DENIED);
+    }
     // An entry for OWNER RIGHTS replaces what owners have by themselves.
     let limited = entries.iter().any(|e| e.0 < 2 && e.1 & 8 == 0 && unsafe { sid_at(e.3) } == sid(3, &[4]));
     let owns = owner != 0 && has(unsafe { sid_at(owner) }, false);
@@ -136,8 +154,8 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
     // Whether an entry is for the app that the process is confined to.
     let app = |x: &[u8]| {
         t.package.as_ref().is_some_and(|p| {
-            // ALL APPLICATION PACKAGES
-            x == p.sid || x == sid(15, &[2, 1]) || p.capabilities.iter().any(|c| c.0 == x && c.1 & ENABLED != 0)
+            // ALL APPLICATION PACKAGES, and all those that have less.
+            x == p.sid || x == sid(15, &[2, 1]) || x == sid(15, &[2, 2]) || p.capabilities.iter().any(|c| c.0 == x && c.1 & ENABLED != 0)
         })
     };
     let mut apps = granted & SYSTEM_SECURITY;
@@ -317,6 +335,48 @@ mod tests {
         labelled.extend(label);
         assert_eq!((may(&labelled, &medium, 4), may(&labelled, &medium, 1)), (Ok(4), Err(ACCESS_DENIED)));
         assert_eq!(may(&labelled, &high, 0xF_0007), Ok(0xF_0007));
+    }
+
+    #[test]
+    fn labels_up_to_medium_are_nothing_to_an_app() {
+        let (user, all, app, other) = (sid(5, &[18]), 0x1F_0007, sid(15, &[2, 1, 2, 3, 4, 5, 6, 7]), sid(15, &[3, 2]));
+        let map = [0x2_0001, 0x2_0002, 0x2_0004, all];
+        let token = |package| {
+            let t = Token { package, ..Token::system() };
+            t.state.lock().integrity = 0x1000;
+            t.state.lock().privileges.clear();
+            t
+        };
+        let low = token(None);
+        let boxed = token(Some(Package { sid: app.clone(), number: 1, capabilities: vec![(sid(15, &[3, 1]), ENABLED)] }));
+        // A descriptor for the user and for `who` with a label.
+        let of = |who: &[u8], label: Option<(u32, u32)>| {
+            let mut sd = descriptor(&[(user.clone(), all), (who.to_vec(), all)]);
+            if let Some((level, policy)) = label {
+                sd[2] |= 0x10;
+                let end = sd.len() as u32;
+                sd[12..16].copy_from_slice(&end.to_le_bytes());
+                sd.extend(Blob::default().b(2).b(0).w(28).w(1).w(0).b(0x11).b(0).w(20).d(policy).b(1).b(1).w(0).d(0x1000_0000).d(level).0);
+            }
+            sd
+        };
+        let may = |sd: &[u8], t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) }.unwrap_or(0);
+        for who in [&app, &sid(15, &[3, 1]), &sid(15, &[2, 1]), &sid(15, &[2, 2])] {
+            for label in [None, Some((0x1000, 1)), Some((0x2000, 1)), Some((0x2000, 7))] {
+                assert_eq!(may(&of(who, label), &boxed, MAXIMUM_ALLOWED), all, "{} {label:x?}", text(who));
+            }
+            assert_eq!((may(&of(who, Some((0x2100, 1))), &boxed, MAXIMUM_ALLOWED), may(&of(who, None), &boxed, 0x1_0001)), (0x12_0005, 0x1_0001));
+            assert_eq!(may(&of(who, Some((0x3000, 3))), &boxed, MAXIMUM_ALLOWED), 0x10_0004);
+        }
+        // A capability that it has not, and no list at all.
+        assert_eq!(may(&of(&other, None), &boxed, MAXIMUM_ALLOWED), 0);
+        let open = Blob::default().b(1).b(0).w(0x8004).zero(16).0;
+        assert_eq!((may(&open, &boxed, 1), may(&open, &low, 3), may(&open, &low, 1)), (0, 0, 1));
+        // One that is low without being an app. It gets nothing of what is for one.
+        assert_eq!(may(&of(&app, Some((0x1000, 1))), &low, MAXIMUM_ALLOWED), 0);
+        for (label, left) in [(None, 0x12_0005), (Some((0x1000, 1)), all), (Some((0x2000, 3)), 0x10_0004), (Some((0x2000, 7)), 0)] {
+            assert_eq!(may(&of(&other, label), &low, MAXIMUM_ALLOWED), left, "{label:x?}");
+        }
     }
 
     /// WRITE_OWNER is left to who may change labels.

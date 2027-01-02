@@ -30,6 +30,7 @@ API NT NtSetInformationThread(H, U32, void *, U32);
 API NT NtQueryInformationThread(H, U32, void *, U32, U32 *);
 API NT NtQueryInformationProcess(H, U32, void *, U32, U32 *);
 API NT NtSetSecurityObject(H, U32, void *);
+API NT NtAccessCheck(void *, H, U32, U32 *, void *, U32 *, U32 *, U32 *);
 API NT NtAllocateVirtualMemory(H, void **, U64, U64 *, U32, U32);
 API NT NtReadVirtualMemory(H, void *, void *, U64, U64 *);
 API NT NtWriteVirtualMemory(H, void *, void *, U64, U64 *);
@@ -88,6 +89,19 @@ static H made(U32 integrity, U32 debug) {
   IS(NtCreateToken(&t, ALL, &plain, 2, &logon, &never, &who, &groups, &rights, &owner, &owner, &acl, source), 0);
   return t;
 }
+// Whether an object without a label that gives its user and `who` the rights 0x10001 gives them to the
+// caller. So apps find out whether they have a capability.
+static U32 given(H token, U32 *who) {
+  static U32 list[32], map[] = {0x20001, 0x30000, 0x20000, 0x1F0001}; U64 sd[] = {0x00040001, (U64)system, (U64)system, 0, (U64)list}; U32 n = 2, set[64], size = sizeof set, got = 0, e = 0;
+  for (int i = 0; i < 2; i++) {
+    U32 *sid = i ? who : system, k = 2 + (sid[0] >> 8 & 15);
+    list[n++] = (8 + 4 * k) << 16; list[n++] = 0x10001;
+    for (U32 j = 0; j < k; j++) list[n++] = sid[j];
+  }
+  list[0] = 2 | 4 * n << 16; list[1] = 2;
+  IS(NtAccessCheck(sd, token, 0x10001, map, set, &size, &got, &e), 0); IS(got, e ? 0 : 0x10001); if (e) IS(e, DENIED);
+  return !e;
+}
 // A process in an app container has every right to itself and to what it makes, as its package is in the
 // default list of its token.
 static void boxed(void) {
@@ -99,6 +113,10 @@ static void boxed(void) {
   for (n = acl[1] & 0xFFFF; n > 1; n--) ace += ace[0] >> 18;
   IS(ace[0], 0x300000); IS(ace[1], 0x10000000);
   for (n = 0; n < 10; n++) IS(ace[2 + n], package[n]);
+  // Its integrity is low, but what has no label may still be for it to write.
+  static U32 apps[] = {0x201, 0x0F000000, 2, 1}, lesser[] = {0x201, 0x0F000000, 2, 2}, capability[] = {0x201, 0x0F000000, 3, 1};
+  IS(NtDuplicateToken(t, ALL, &plain, 0, 2, &h), 0);
+  IS(given(h, package), 1); IS(given(h, apps), 1); IS(given(h, lesser), 1); IS(given(h, capability), 0); IS(given(h, everyone), 0);
 }
 static void contained(H mine) {
   static const W path[] = L"\\??\\C:\\access.exe", line[] = L"access.exe boxed";
@@ -121,7 +139,7 @@ void start(void) {
   // The system itself, and with less integrity: then the label lets it see and end the process, as
   // it only keeps from reading and writing, and the privilege to debug does not help.
   IS(processes(), 0xFFF); IS(threads(), 0x7FF);
-  for (U32 i = 0; i <= 0x2000; i += 0x1000) { act(t = lesser(mine, i)); IS(processes(), 0xB01); IS(threads(), 0x580); act(0); NtClose(t); }
+  for (U32 i = 0; i <= 0x2000; i += 0x1000) { act(t = lesser(mine, i)); IS(processes(), 0xB01); IS(threads(), 0x580); act(0); IS(given(t, everyone), i == 0x2000); IS(given(t, package), i == 0x2000); NtClose(t); }
   // Without privileges and restricted to everyone, who is not given anything.
   struct { U32 n; WHO who[1]; } only = {1, {{everyone, 0}}};
   IS(NtFilterToken(mine, 1, 0, 0, &only, &h), 0); IS(NtDuplicateToken(h, ALL, &plain, 0, 2, &t), 0);
