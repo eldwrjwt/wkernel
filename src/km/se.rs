@@ -234,16 +234,22 @@ exports! { TABLE:
     }
     SeDeleteClientSecurity(p: u64) { super::obj::ObfDereferenceObject(unsafe { vm::read(p + 0x10) }); }
     SeImpersonateClientEx(_p: u64, _thread: u64) -> Status { SUCCESS }
-    SeSecurityAttributePresent() -> u8 { 0 }
+    SeSecurityAttributePresent(t: u64, name: u64) -> u8 {
+        crate::nt::claims::names(name, 1).is_ok_and(|n| has(t, &n[0])).into()
+    }
     SeIsParentOfChildAppContainer() -> u8 { 0 }
     RtlQueryPackageIdentity(t: u64, package: u64, size: u64, app: u64, app_size: u64, packaged: *mut u8) -> Status {
         let r = unsafe { query_package(t, (package, size), (app, app_size), 0) };
-        r.map_or_else(|e| e, |a| { unsafe { packaged.put(u8::from(a.present & 2 != 0)) }; SUCCESS })
+        r.map_or_else(|e| e, |a| {
+            if !packaged.is_null() { unsafe { packaged.put(u8::from(a.present & 2 != 0)) } }
+            SUCCESS
+        })
     }
     RtlQueryPackageClaims(t: u64, package: u64, size: u64, app: u64, app_size: u64, dynamic: u64, claim: *mut u64, present: *mut u64) -> Status {
-        unsafe { present.put(0) };
+        let tell = |p: *mut u64, v| if !p.is_null() { unsafe { p.put(v) } };
+        tell(present, 0);
         let r = unsafe { query_package(t, (package, size), (app, app_size), dynamic) };
-        r.map_or_else(|e| e, |a| { unsafe { claim.put(a.claim); present.put(a.present) }; SUCCESS })
+        r.map_or_else(|e| e, |a| { tell(claim, a.claim); tell(present, a.present); SUCCESS })
     }
     RtlCapabilityCheck(_t: u64, _name: u64, has: *mut u8) -> Status { unsafe { has.put(0) }; SUCCESS }
     RtlCapabilityCheckForSingleSessionSku(_t: u64, _name: u64, has: *mut u8) -> Status { unsafe { has.put(0) }; SUCCESS }
@@ -310,6 +316,10 @@ unsafe fn query_package(t: u64, package: (u64, u64), app: (u64, u64), dynamic: u
         unsafe { vm::write(dynamic, a.dynamic.unwrap_or_default()) };
     }
     Ok(a)
+}
+/// Whether a token has an attribute of this name.
+pub fn has(t: u64, name: &[u16]) -> bool {
+    token_of(t).is_some_and(|t| claims::find(&t.state.lock().claims, name).is_some())
 }
 fn token_of(p: u64) -> Option<std::sync::Arc<Token>> {
     let mut t = crate::ob::tables();

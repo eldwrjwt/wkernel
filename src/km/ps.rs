@@ -430,10 +430,10 @@ exports! { TABLE:
         if new != 0 || now == old { set(t, field::WIN32, new) }
         now
     }
-    PsQueryProcessAttributesByToken(_token: u64, packaged: *mut u8, system: *mut u8) {
-        // No token of ours has the claims of packaged programs.
-        for p in [packaged, system] {
-            if !p.is_null() { unsafe { p.put(0) } }
+    PsQueryProcessAttributesByToken(token: u64, app: *mut u8, package: *mut u8) {
+        for (p, name) in [(app, "WIN://SYSAPPID"), (package, "WIN://PKG")] {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            if !p.is_null() { unsafe { p.put(super::se::has(token, &name).into()) } }
         }
     }
     PsGetJobSessionId(_job: u64) -> u32 { 1 }

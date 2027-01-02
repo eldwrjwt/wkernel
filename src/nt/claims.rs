@@ -262,11 +262,11 @@ fn guid(s: &str) -> Option<[u8; 16]> {
     b[6..8].reverse();
     Some(b)
 }
+pub fn find<'a>(all: &'a [Claim], name: &[u16]) -> Option<&'a Claim> {
+    all.iter().find(|c| c.is(name))
+}
 pub fn app(all: &[Claim]) -> Option<App> {
-    let find = |name: &str| {
-        let name: Vec<u16> = name.encode_utf16().collect();
-        all.iter().find(|c| c.is(&name))
-    };
+    let find = |name: &str| find(all, &name.encode_utf16().collect::<Vec<_>>());
     let text = |v: &Value| if let Value::Text(s) = v { Some(s.clone()) } else { None };
     let id = find("WIN://SYSAPPID")?;
     let claim = find("WIN://PKG");
@@ -346,6 +346,9 @@ mod tests {
         let number = guid("{00112233-4455-6677-8899-AABBCCDDEEFF}").unwrap();
         assert_eq!(number[..9], [0x33, 0x22, 0x11, 0, 0x55, 0x44, 0x77, 0x66, 0x88]);
         assert_eq!(guid("{0011}"), None);
+        let both = [id.clone(), pkg.clone()];
+        assert_eq!(find(&both, &wide("win://pkg")), Some(&pkg));
+        assert_eq!(find(&both[..1], &wide("WIN://PKG")), None);
         assert_eq!(of(&[id, pkg]), Some((wide("P_1_x64__h"), wide("App"), 0x30001, 3)));
     }
 }
