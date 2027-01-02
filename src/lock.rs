@@ -111,8 +111,33 @@ pub fn fence_threads(code: bool) {
         false => (MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED),
     };
     // The first process, or a host that refused before.
-    if !ask(what) && !(ask(register) && ask(what)) && !ask(MEMBARRIER_CMD_GLOBAL) {
-        gap!("this host has no barrier for all threads: {}", std::io::Error::last_os_error());
+    if !ask(what) && !(ask(register) && ask(what)) && !ask(MEMBARRIER_CMD_GLOBAL) && !visit_processors() {
+        say!("wkernel: this host has no barrier for all threads any more, and programs could run old code");
+        unsafe { _exit(134) }
+    }
+}
+/// Whether `fence_threads` can be done here.
+pub fn can_fence_threads() -> bool {
+    membarrier(libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) || membarrier(libc::MEMBARRIER_CMD_GLOBAL) || visit_processors()
+}
+/// The same without the host's help: the calling thread runs on each processor in turn. What ran there
+/// has been interrupted then, and its return to the program does what is wanted. Processors that the
+/// host keeps this process from have none of its threads. False if it could go to none.
+fn visit_processors() -> bool {
+    const SIZE: usize = size_of::<libc::cpu_set_t>();
+    unsafe {
+        let mut before: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, SIZE, &mut before) != 0 {
+            return false;
+        }
+        let mut been = false;
+        for i in 0..libc::sysconf(libc::_SC_NPROCESSORS_CONF).max(1) as usize {
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(i, &mut one);
+            been |= libc::sched_setaffinity(0, SIZE, &one) == 0;
+        }
+        libc::sched_setaffinity(0, SIZE, &before);
+        been
     }
 }
 
@@ -367,6 +392,18 @@ impl Deref for Doorbell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processors_can_be_visited() {
+        let now = || unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(libc::sched_getaffinity(0, size_of_val(&set), &mut set), 0);
+            (0..libc::CPU_SETSIZE as usize).filter(|i| libc::CPU_ISSET(*i, &set)).collect::<Vec<_>>()
+        };
+        let before = now();
+        assert!(can_fence_threads() && visit_processors());
+        assert_eq!(now(), before);
+    }
 
     /// In memory that is shared with the processes that are forked.
     fn shared<T>(value: T) -> &'static T {

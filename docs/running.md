@@ -210,6 +210,10 @@ Android and other systems with SELinux may not let a page of a file run that the
 Programs do change their code. Where the host refuses, such pages are replaced by copies in other memory, and only
 those; the rest of a program stays shared with its file. Other hosts never come to that. `WKERNEL_NO_EXECMOD=1` in the environment has it done on any host, to try it out.
 
+On ARM64, threads must not run old code after a change of it. That takes the host's `membarrier`; where a host refuses
+it, the thread that changed the code visits each processor instead, which is slower. If that is refused too, wkernel
+does not start.
+
 ## x64 programs on ARM64
 
 Windows' own translator runs them, and learns from the registry what the processor can do. That is what the host

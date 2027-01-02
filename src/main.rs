@@ -166,6 +166,10 @@ fn main() {
         eprintln!("wkernel: {why}");
         std::process::exit(1);
     }
+    if arch::CODE_IS_SEPARATE && !lock::can_fence_threads() {
+        eprintln!("wkernel: this host refuses membarrier and sched_setaffinity, so threads could run old code after a change of it");
+        std::process::exit(1);
+    }
     // What is shared takes the host minutes to write, and a dead process keeps its locks until then.
     let _ = std::fs::write("/proc/self/coredump_filter", "0x1");
     let mut o = Options { root: "/".into(), changes: None, files: None, bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
