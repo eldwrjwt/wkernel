@@ -27,6 +27,7 @@ API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W
 API U32 WaitForSingleObject(H, U32);
 API int GetExitCodeProcess(H, U32 *);
 API long RegCloseKey(H);
+API long RegGetValueW(H, const W *, const W *, U32, U32 *, void *, U32 *);
 API U32 GetLastError(void);
 API void ExitProcess(U32);
 // bcrypt
@@ -132,7 +133,10 @@ static void devices(void) {
   IS(CM_Get_Device_ID_ListW(other, all, 4096, 1), 0); n = 0; for (W *s = all; *s; s += length(s) + 1) n++; IS(n >= 1 && n <= count, 1);
   IS(CM_Get_DevNode_Status(&status, &problem, child, 0), 0); IS(problem, 0); IS(status & 8, 8);
   size = sizeof data; IS(CM_Get_DevNode_PropertyW(child, &id, &type, data, &size, 0), 0); IS(type, 0x12); IS(size, 2 * length(name) + 2);
-  size = sizeof data; IS(CM_Get_DevNode_Registry_PropertyW(child, 0xC, &type, data, &size, 0), 0);
+  // Its maker is told if the setup of devices has written it down, which it has not in an image that is new.
+  static W key_of[300] = L"SYSTEM\\CurrentControlSet\\Enum\\"; U32 made = 0; end = key_of + length(key_of); for (W *s = name; *s; s++) *end++ = *s;
+  int known = !RegGetValueW((H)(long long)(int)0x80000002, key_of, L"Mfg", 0xFFFF, 0, 0, &made);
+  size = sizeof data; IS(CM_Get_DevNode_Registry_PropertyW(child, 0xC, &type, data, &size, 0), known ? 0 : 0x25);
   IS(CM_Open_DevNode_Key(child, 0x20019, 0, 1, &key, 0), 0); IS(key != 0, 1); if (key) IS(RegCloseKey(key), 0);
   // Keyboards, mice, disks, volumes: what is there is the same by each way to ask.
   static const GUID kinds[] = {
