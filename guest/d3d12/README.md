@@ -4,7 +4,7 @@
 [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), which makes Vulkan of them. All but `windows` knows
 nothing of Windows, and its tests run on Linux.
 
-It is at its beginning: a device comes to be, and a triangle is drawn. Compute, textures in shaders, indexed drawing, queries,
+It is not complete: it draws, with buffers, images and samplers for the shaders. Compute, indexed drawing, queries,
 tiled resources, ray tracing and showing a picture in a window are not written yet. A function that is not written
 says so once in the log, and fails where it can.
 
@@ -17,10 +17,12 @@ says so once in the log, and fails where it can.
 | `order` | the order between a queue and the kernel's fences |
 | `shader` | a container of a shader, made again from the code and the signatures that a driver gets |
 | `parts` | root signatures and pipelines, and the checks of what they are made of |
+| `views` | what a view says, in the words of the API |
 | `create`, `settings` | a device of vkd3d-proton's, and its settings |
 | `windows` | the export and the log |
 | `core_test`, `draw_test` | tests without and with a GPU. `draw_test bench` measures, `draw_test damage` tries damaged parts. |
-| `guest_test` | `guest_test12.exe`, for the guest: a triangle on the first adapter and on WARP, the order of queues, what is too much, processes that are killed |
+| `scenes`, `runtime` | pictures that `draw_test` and `guest_test` both draw, and how `draw_test` draws them with the tables of the driver. With `WKGPU_PICTURES` both save them into that directory. |
+| `guest_test` | `guest_test12.exe`, for the guest: a triangle and the scenes on the first adapter and on WARP, the order of queues, what is too much, processes that are killed |
 | `lose` | for tests: a Vulkan that loses the device when it is told to |
 
 `build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler

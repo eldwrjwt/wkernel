@@ -6,13 +6,14 @@
 #include "missing.h"
 #include "order.h"
 #include "parts.h"
+#include "views.h"
 
 using namespace ddi;
 
 // What is in the memory of the runtime's handles. One object of vkd3d-proton's each, so a call costs one
 // load more than calling vkd3d-proton.
 struct ddi::Device {
-  ID3D12Device10 *p;
+  ID3D12Device12 *p;
   CreateDevice with;
   void *list_table; // the runtime's
 
@@ -24,7 +25,10 @@ struct ddi::PipelineState {
 struct ddi::Resource {
   ID3D12Resource *p;
   uint32_t dimension;
-  bool multisampled;
+  bool multisampled, array;
+
+  static Viewed viewed(const Resource *r) { return r ? Viewed{true, r->multisampled, r->array} : Viewed{}; }
+  static ID3D12Resource *of(const Resource *r) { return r ? r->p : nullptr; }
 };
 struct ddi::Heap {
   ID3D12Resource *whole; // the resource that it was made with
@@ -122,6 +126,7 @@ bool barrier_layout(uint32_t layout, D3D12_BARRIER_LAYOUT &out) {
   switch (layout) {
   case FROM_COPY_SOURCE: return out = D3D12_BARRIER_LAYOUT_COPY_SOURCE, true;
   case FROM_COPY_DEST: return out = D3D12_BARRIER_LAYOUT_COPY_DEST, true;
+  case FROM_OTHER_RESOURCE:
   case FROM_PIXEL_RESOURCE: return out = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, true;
   }
   out = D3D12_BARRIER_LAYOUT(layout);
@@ -169,6 +174,7 @@ Result create_heap_and_resource(Device *d, const CreateHeap *h, Heap *heap, void
   if (result < 0) return say("resource", result);
   r->dimension = c->type;
   r->multisampled = c->samples > 1;
+  r->array = c->type != D3D12_RESOURCE_DIMENSION_TEXTURE3D && c->depth_or_slices > 1;
   heap->whole = r->p;
   return OK;
 }
@@ -279,18 +285,39 @@ uint64_t gpu_descriptor_start(Device *, DescriptorHeap *h) {
   D3D12_GPU_DESCRIPTOR_HANDLE start;
   return h->p->GetGPUDescriptorHandleForHeapStart(&start)->ptr;
 }
+// Creating a view cannot fail in the interface, and a program would use what is not there.
+void no_view(Device *d, const char *what) { d->fail(refuse(what, "of a kind that is not written yet", NOT_IMPLEMENTED)); }
+void create_shader_resource_view(Device *d, const CreateShaderResourceView *c, size_t descriptor) {
+  D3D12_SHADER_RESOURCE_VIEW_DESC v;
+  if (!shader_resource_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view for shaders");
+  d->p->CreateShaderResourceView(Resource::of(c->resource), &v, {descriptor});
+}
+void create_unordered_access_view(Device *d, const CreateUnorderedAccessView *c, size_t descriptor) {
+  D3D12_UNORDERED_ACCESS_VIEW_DESC v;
+  if (!unordered_access_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "view to write to");
+  d->p->CreateUnorderedAccessView(Resource::of(c->resource), c->type == BUFFER ? Resource::of(c->buffer.counter) : nullptr, &v, {descriptor});
+}
 void create_render_target_view(Device *d, const CreateRenderTargetView *c, size_t descriptor) {
-  D3D12_RENDER_TARGET_VIEW_DESC v = {};
-  v.Format = DXGI_FORMAT(c->format);
-  if (c->type != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return void(refuse("render target", "only two dimensions are written", NOT_IMPLEMENTED));
-  if (c->resource && c->resource->multisampled) {
-    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-    v.Texture2DMSArray = {c->first_slice, c->slices};
-  } else {
-    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-    v.Texture2DArray = {c->mip, c->first_slice, c->slices, c->plane};
-  }
-  d->p->CreateRenderTargetView(c->resource ? c->resource->p : nullptr, &v, {descriptor});
+  D3D12_RENDER_TARGET_VIEW_DESC v;
+  if (!render_target_desc(*c, Resource::viewed(c->resource), v)) return no_view(d, "render target");
+  d->p->CreateRenderTargetView(Resource::of(c->resource), &v, {descriptor});
+}
+void create_constant_buffer_view(Device *d, const ConstantBufferView *c, size_t descriptor) {
+  static_assert(sizeof(ConstantBufferView) == sizeof(D3D12_CONSTANT_BUFFER_VIEW_DESC));
+  d->p->CreateConstantBufferView(reinterpret_cast<const D3D12_CONSTANT_BUFFER_VIEW_DESC *>(c), {descriptor});
+}
+void create_sampler(Device *d, const CreateSampler *c, size_t descriptor) {
+  static_assert(sizeof(Sampler) == sizeof(D3D12_SAMPLER_DESC2));
+  d->p->CreateSampler2(reinterpret_cast<const D3D12_SAMPLER_DESC2 *>(c->sampler), {descriptor});
+}
+void copy_descriptors(Device *d, uint32_t to_count, const size_t *to, const uint32_t *to_sizes, uint32_t from_count, const size_t *from,
+                      const uint32_t *from_sizes, uint32_t type) {
+  static_assert(sizeof(size_t) == sizeof(D3D12_CPU_DESCRIPTOR_HANDLE) && sizeof(uint32_t) == sizeof(UINT));
+  d->p->CopyDescriptors(to_count, reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE *>(to), to_sizes, from_count,
+                        reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE *>(from), from_sizes, D3D12_DESCRIPTOR_HEAP_TYPE(type));
+}
+void copy_descriptors_simple(Device *d, uint32_t count, size_t to, size_t from, uint32_t type) {
+  d->p->CopyDescriptorsSimple(count, {to}, {from}, D3D12_DESCRIPTOR_HEAP_TYPE(type));
 }
 
 // --- Queues, pools and lists
@@ -410,6 +437,13 @@ void set_graphics_root_signature(CommandList *l, RootSignature *r) { l->p->SetGr
 void set_graphics_constants(CommandList *l, uint32_t parameter, uint32_t count, const void *data, uint32_t offset) {
   l->p->SetGraphicsRoot32BitConstants(parameter, count, data, offset);
 }
+void set_compute_root_signature(CommandList *l, RootSignature *r) { l->p->SetComputeRootSignature(r ? r->p : nullptr); }
+void set_compute_constants(CommandList *l, uint32_t parameter, uint32_t count, const void *data, uint32_t offset) {
+  l->p->SetComputeRoot32BitConstants(parameter, count, data, offset);
+}
+template <auto F> void set_constant(CommandList *l, uint32_t parameter, uint32_t value, uint32_t offset) { (l->p->*F)(parameter, value, offset); }
+template <auto F> void set_table(CommandList *l, uint32_t parameter, uint64_t descriptor) { (l->p->*F)(parameter, {descriptor}); }
+template <auto F> void set_root_view(CommandList *l, uint32_t parameter, uint64_t address) { (l->p->*F)(parameter, address); }
 void set_vertex_buffers(CommandList *l, uint32_t first, uint32_t count, const VertexBufferView *v) {
   static_assert(sizeof(VertexBufferView) == sizeof(D3D12_VERTEX_BUFFER_VIEW));
   l->p->IASetVertexBuffers(first, count, reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW *>(v));
@@ -580,7 +614,13 @@ DeviceTable make_device_table() {
   t.descriptor_size = descriptor_size;
   t.cpu_descriptor_start = cpu_descriptor_start;
   t.gpu_descriptor_start = gpu_descriptor_start;
+  t.create_shader_resource_view = create_shader_resource_view;
+  t.create_constant_buffer_view = create_constant_buffer_view;
+  t.create_sampler = create_sampler;
+  t.create_unordered_access_view = create_unordered_access_view;
   t.create_render_target_view = create_render_target_view;
+  t.copy_descriptors = copy_descriptors;
+  t.copy_descriptors_simple = copy_descriptors_simple;
   t.root_signature_size = size_of<RootSignature>;
   t.create_root_signature = Answered<create_root_signature>::call;
   t.destroy_root_signature = release;
@@ -623,6 +663,19 @@ CommandListTable make_command_list_table() {
   t.set_pipeline_state = set_pipeline_state;
   t.set_graphics_root_signature = set_graphics_root_signature;
   t.set_graphics_constants = set_graphics_constants;
+  using List = ID3D12GraphicsCommandList;
+  t.set_compute_root_signature = set_compute_root_signature;
+  t.set_compute_constants = set_compute_constants;
+  t.set_compute_table = set_table<&List::SetComputeRootDescriptorTable>;
+  t.set_graphics_table = set_table<&List::SetGraphicsRootDescriptorTable>;
+  t.set_compute_constant = set_constant<&List::SetComputeRoot32BitConstant>;
+  t.set_graphics_constant = set_constant<&List::SetGraphicsRoot32BitConstant>;
+  t.set_compute_constant_buffer = set_root_view<&List::SetComputeRootConstantBufferView>;
+  t.set_graphics_constant_buffer = set_root_view<&List::SetGraphicsRootConstantBufferView>;
+  t.set_compute_shader_resource = set_root_view<&List::SetComputeRootShaderResourceView>;
+  t.set_graphics_shader_resource = set_root_view<&List::SetGraphicsRootShaderResourceView>;
+  t.set_compute_unordered_access = set_root_view<&List::SetComputeRootUnorderedAccessView>;
+  t.set_graphics_unordered_access = set_root_view<&List::SetGraphicsRootUnorderedAccessView>;
   t.set_vertex_buffers = set_vertex_buffers;
   t.set_render_targets = set_render_targets;
   t.barrier = barrier;
@@ -650,7 +703,7 @@ const TableOf27 table_27 = fill_missing(TableOf27{[]() -> Result { return OK; },
 size_t device_size() { return sizeof(Device); }
 Result create_device(ID3D12Device *api, const CreateDevice &c) {
   *c.device = {nullptr, c, nullptr};
-  return say("device", api->QueryInterface(IID_ID3D12Device10, address(&c.device->p)));
+  return say("device", api->QueryInterface(IID_ID3D12Device12, address(&c.device->p)));
 }
 void set_list_table(Device *d, void *runtime_table) { d->list_table = runtime_table; }
 void destroy_device(Device *d) {

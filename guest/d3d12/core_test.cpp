@@ -202,10 +202,10 @@ static void tables() {
   } none;
   EXPECT(create_device(reinterpret_cast<ID3D12Device *>(&none), c) == ddi::OK);
   auto call = [&](void *f) { return reinterpret_cast<size_t (*)(ddi::Device *)>(f)(d); };
-  EXPECT(int32_t(call(device_table.create_query_heap)) == ddi::OUT_OF_MEMORY && lines == 1 && !lost);
-  EXPECT(int32_t(call(device_table.create_query_heap)) == ddi::OUT_OF_MEMORY && lines == 1 && !lost);
-  EXPECT(call(device_table.query_heap_size) == sizeof(void *) && !lost);
-  call(device_table.create_sampler);
+  EXPECT(int32_t(call(device_table.create_scheduling_group)) == ddi::OUT_OF_MEMORY && lines == 1 && !lost);
+  EXPECT(int32_t(call(device_table.create_scheduling_group)) == ddi::OUT_OF_MEMORY && lines == 1 && !lost);
+  EXPECT(call(device_table.scheduling_group_size) == sizeof(void *) && !lost);
+  call(device_table.create_mesh_shader);
   EXPECT(lost == 1 && lines == 3);
   EXPECT(call(device_table.program_identifier) == reinterpret_cast<size_t>(d)); // the place for a structure
   host.log = nullptr;

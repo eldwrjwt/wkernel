@@ -246,10 +246,79 @@ struct CreateDescriptorHeap { // Observed
   uint32_t type, count, flags, node_mask;
 };
 constexpr uint32_t SHADER_VISIBLE = 2; // Observed. All heaps have 1
-struct CreateRenderTargetView { // Observed for images of two dimensions
+// What a view is of. The numbers of D3D12_RESOURCE_DIMENSION, and one more. Observed for all views below.
+// A view without a resource is allowed.
+enum ViewType : uint32_t { BUFFER = 1, IMAGE_1D, IMAGE_2D, IMAGE_3D, CUBE };
+struct Slices { // of depth for an image of three dimensions
+  uint32_t first_slice, slices;
+};
+struct CreateShaderResourceView {
   Resource *resource;
   uint32_t format, type;
-  uint32_t mip, first_slice, slices, plane;
+  uint32_t components; // as Shader4ComponentMapping
+  union {
+    struct {
+      uint64_t first;
+      uint32_t count, stride, flags; // the flags of the API
+    } buffer;
+    struct {
+      uint32_t mip, first_slice, mips, slices;
+      float least_mip;
+    } line;
+    struct {
+      uint32_t mip, first_slice, mips, slices, plane;
+      float least_mip;
+    } image; // with samples too, which nothing says
+    struct {
+      uint32_t mip, mips;
+      float least_mip;
+    } volume;
+    struct {
+      uint32_t mip, mips, first_face, cubes;
+      float least_mip;
+    } cube;
+  };
+};
+static_assert(offsetof(CreateShaderResourceView, buffer) == 24 && offsetof(CreateShaderResourceView, image) == 24);
+struct ViewedImage {
+  uint32_t mip;
+  Slices slices;
+  uint32_t plane;
+};
+struct CreateUnorderedAccessView {
+  Resource *resource;
+  uint32_t format, type;
+  union {
+    struct {
+      Resource *counter;
+      uint64_t first;
+      uint32_t count, stride;
+      uint64_t counter_offset;
+      uint32_t flags; // the flags of the API
+    } buffer;
+    ViewedImage image;
+  };
+};
+static_assert(sizeof(CreateUnorderedAccessView) == 56);
+struct CreateRenderTargetView { // not for buffers
+  Resource *resource;
+  uint32_t format, type;
+  ViewedImage image;
+};
+struct ConstantBufferView {
+  uint64_t address;
+  uint32_t size;
+};
+struct Sampler { // as D3D12_SAMPLER_DESC2
+  uint32_t filter, address[3];
+  float lod_bias;
+  uint32_t anisotropy, comparison;
+  uint32_t border[4]; // or numbers of four bytes, which the flags say
+  float min_lod, max_lod;
+  uint32_t flags;
+};
+struct CreateSampler {
+  const Sampler *sampler;
 };
 
 // --- Commands
@@ -288,8 +357,9 @@ struct Barrier { // D3D12DDIARG_BARRIER_0094
   };
 };
 // D3D12DDI_BARRIER_LAYOUT is the API's, and has more for what comes of the older ResourceBarrier.
-// Observed: these, for its states copy source, copy destination and pixel shader resource.
-constexpr uint32_t FROM_COPY_SOURCE = 0x80000000, FROM_COPY_DEST = 0x80000001, FROM_PIXEL_RESOURCE = 0x80000003;
+// Observed: these, for its states copy source, copy destination, non pixel shader resource and pixel shader resource.
+constexpr uint32_t FROM_COPY_SOURCE = 0x80000000, FROM_COPY_DEST = 0x80000001, FROM_OTHER_RESOURCE = 0x80000002,
+                   FROM_PIXEL_RESOURCE = 0x80000003;
 
 struct Footprint {
   uint32_t format, width, height, depth, row_pitch;
@@ -388,7 +458,10 @@ struct DeviceTable {
   uint32_t (*descriptor_size)(Device *, uint32_t type);
   size_t (*cpu_descriptor_start)(Device *, DescriptorHeap *);
   uint64_t (*gpu_descriptor_start)(Device *, DescriptorHeap *);
-  void *create_shader_resource_view, *create_constant_buffer_view, *create_sampler, *create_unordered_access_view;
+  void (*create_shader_resource_view)(Device *, const CreateShaderResourceView *, size_t descriptor);
+  void (*create_constant_buffer_view)(Device *, const ConstantBufferView *, size_t descriptor);
+  void (*create_sampler)(Device *, const CreateSampler *, size_t descriptor);
+  void (*create_unordered_access_view)(Device *, const CreateUnorderedAccessView *, size_t descriptor);
   void (*create_render_target_view)(Device *, const CreateRenderTargetView *, size_t descriptor);
   void *create_depth_stencil_view;
   size_t (*root_signature_size)(Device *, const CreateRootSignature *);
@@ -403,7 +476,11 @@ struct DeviceTable {
   Result (*make_resident)(Device *, MakeObjectsResident *);
   Result (*evict)(Device *, const void *);
   HeapAndResourceSizes (*opened_heap_and_resource_sizes)(Device *, const void *, void *session);
-  void *open_heap_and_resource, *copy_descriptors, *copy_descriptors_simple;
+  void *open_heap_and_resource;
+  // Ranges of one list go to ranges of the other. Without sizes each has one descriptor.
+  void (*copy_descriptors)(Device *, uint32_t to_count, const size_t *to, const uint32_t *to_sizes, uint32_t from_count, const size_t *from,
+                           const uint32_t *from_sizes, uint32_t type);
+  void (*copy_descriptors_simple)(Device *, uint32_t count, size_t to, size_t from, uint32_t type);
   void *query_heap_size, *create_query_heap, *destroy_query_heap, *command_signature_size, *create_command_signature,
       *destroy_command_signature;
   uint64_t (*resource_address)(Device *, Resource *);
@@ -448,11 +525,20 @@ struct CommandListTable {
   void (*set_stencil_ref)(CommandList *, uint32_t);
   void (*set_pipeline_state)(CommandList *, PipelineState *);
   void (*set_descriptor_heaps)(CommandList *, uint32_t count, DescriptorHeap *const *);
-  void *set_compute_root_signature;
+  void (*set_compute_root_signature)(CommandList *, RootSignature *);
   void (*set_graphics_root_signature)(CommandList *, RootSignature *);
-  void *set_compute_table, *set_graphics_table, *set_compute_constant, *set_graphics_constant, *set_compute_constants;
+  void (*set_compute_table)(CommandList *, uint32_t parameter, uint64_t descriptor);
+  void (*set_graphics_table)(CommandList *, uint32_t parameter, uint64_t descriptor);
+  void (*set_compute_constant)(CommandList *, uint32_t parameter, uint32_t value, uint32_t offset);
+  void (*set_graphics_constant)(CommandList *, uint32_t parameter, uint32_t value, uint32_t offset);
+  void (*set_compute_constants)(CommandList *, uint32_t parameter, uint32_t count, const void *, uint32_t offset);
   void (*set_graphics_constants)(CommandList *, uint32_t parameter, uint32_t count, const void *, uint32_t offset);
-  void *set_root_views[6];
+  void (*set_compute_constant_buffer)(CommandList *, uint32_t parameter, uint64_t address);
+  void (*set_graphics_constant_buffer)(CommandList *, uint32_t parameter, uint64_t address);
+  void (*set_compute_shader_resource)(CommandList *, uint32_t parameter, uint64_t address);
+  void (*set_graphics_shader_resource)(CommandList *, uint32_t parameter, uint64_t address);
+  void (*set_compute_unordered_access)(CommandList *, uint32_t parameter, uint64_t address);
+  void (*set_graphics_unordered_access)(CommandList *, uint32_t parameter, uint64_t address);
   void (*set_index_buffer)(CommandList *, const IndexBufferView *);
   void (*set_vertex_buffers)(CommandList *, uint32_t first, uint32_t count, const VertexBufferView *);
   void (*set_stream_targets)(CommandList *, uint32_t first, uint32_t count, const StreamBufferView *);

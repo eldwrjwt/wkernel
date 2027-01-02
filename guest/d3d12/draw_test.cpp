@@ -18,7 +18,8 @@
 #include "core.h"
 #include "create.h"
 #include "lose.h"
-#include "shaders.h"
+#include "runtime.h"
+#include "scenes.h"
 
 System host;
 
@@ -226,8 +227,8 @@ struct Driver {
   Memory resource(const ddi::CreateResource &r, uint32_t cpu_page) {
     ddi::AllocationInfo i;
     t.resource_allocation_info(d, &r, 1, 65536, 1, &i);
-    if (!i.size || i.size > 65536 || i.alignment > 65536) printf("FAILED: a resource of %llu bytes\n", static_cast<unsigned long long>(i.size)), exit(1);
-    ddi::CreateHeap h = {65536, 65536, ddi::POOL_0, cpu_page, 0x26, 1, 1};
+    if (!i.size || i.size > 1 << 20 || i.alignment > 65536) printf("FAILED: a resource of %llu bytes\n", static_cast<unsigned long long>(i.size)), exit(1);
+    ddi::CreateHeap h = {i.size, 65536, ddi::POOL_0, cpu_page, 0x26, 1, 1};
     auto size = t.heap_and_resource_sizes(d, &h, &r, nullptr);
     Memory m = {memory<ddi::Heap>(size.heap), memory<ddi::Resource>(size.resource)};
     DO(t.create_heap_and_resource(d, &h, m.heap, nullptr, &r, nullptr, nullptr, m.resource));
@@ -332,13 +333,17 @@ struct Driver {
     c.copy_texture_region(l, &to, &to_as, 0, 0, 0, &from, &from_as, nullptr);
     c.close(l);
     u.execute(q, 1, &l);
-    ID3D12Device *api;
-    DO(queue_of(q)->GetDevice(IID_ID3D12Device, reinterpret_cast<void **>(&api)));
-    wait(api, queue_of(q)), api->Release();
+    wait(q);
     DO(t.map_heap(d, back.heap, &data));
     Picture picture = rows(data);
     t.unmap_heap(d, back.heap);
     return picture;
+  }
+
+  void wait(ddi::CommandQueue *q) {
+    ID3D12Device *api;
+    DO(queue_of(q)->GetDevice(IID_ID3D12Device, reinterpret_cast<void **>(&api)));
+    ::wait(api, queue_of(q)), api->Release();
   }
 
   // As the runtime starts a list that the program has not said anything about.
@@ -595,6 +600,21 @@ static int pictures() {
     printf("%s: %zu pixels drawn, %zu differ%s\n", s.name, drawn, differ, good ? "" : ": FAILED");
     failed += !good;
   }
+  ID3D12Device *d;
+  DO(device_here(&d));
+  auto compare = [&](const char *name, auto scene) {
+    scenes::ApiWay api(d, [](const D3D12_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob) { return vkd3d_serialize_root_signature(desc, D3D_ROOT_SIGNATURE_VERSION_1, blob, nullptr); });
+    Driver one;
+    DriverWay<Driver> own(one);
+    auto theirs = scene(api), ours = scene(own);
+    auto x = scenes::difference(theirs, ours);
+    if (const char *directory = getenv("WKGPU_PICTURES")) scenes::save(ours, directory, name, "own");
+    bool good = !x.differ && x.drawn > 2000;
+    printf("%s: %zu pixels drawn, %zu differ%s\n", name, x.drawn, x.differ, good ? "" : ": FAILED");
+    failed += !good;
+  };
+  compare("views", [](auto &w) { return scenes::views(w); });
+  d->Release();
   return failed;
 }
 

@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <vector>
 
+#include "scenes.h"
+
 static int failed;
 #define DO(x) did(#x, x)
 static void did(const char *what, HRESULT r) {
@@ -188,6 +190,33 @@ static std::vector<UINT> triangle(IDXGIAdapter *adapter, void (*also)(Device &, 
   return picture;
 }
 
+// The scenes that draw_test has too. Numbers are rounded, so a color may be off by a little.
+static void same_pictures(IDXGIAdapter *first, IDXGIAdapter *warp) {
+  using Way = scenes::ApiWay;
+  struct {
+    const char *name;
+    scenes::Picture (*draw)(Way &);
+    int most;
+  } all[] = {{"views", scenes::views<Way>, 1}};
+  for (auto &s : all) {
+    scenes::Picture pictures[2];
+    for (int i = 0; i < 2; i++) {
+      Device x(i ? warp : first);
+      {
+        Way way(x.d, [](const D3D12_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob) {
+          return function<decltype(D3D12SerializeRootSignature)>("d3d12.dll", "D3D12SerializeRootSignature")(desc, D3D_ROOT_SIGNATURE_VERSION_1, blob, nullptr);
+        });
+        pictures[i] = s.draw(way);
+      }
+      DO(x.d->GetDeviceRemovedReason());
+      if (const char *directory = getenv("WKGPU_PICTURES")) scenes::save(pictures[i], directory, s.name, i ? "warp" : "own");
+    }
+    auto d = scenes::difference(pictures[0], pictures[1]);
+    printf("%s: %zu pixels drawn, %zu colors differ by at most %d\n", s.name, d.drawn, d.differ, d.most);
+    EXPECT(d.drawn > 2000 && d.most <= s.most);
+  }
+}
+
 // Work must not start before what the program lets the queue wait for, nor its signal come before its end.
 static void order(IDXGIAdapter *adapter) {
   Device x(adapter);
@@ -342,6 +371,7 @@ int main(int argc, char **argv) {
   }
   printf("triangle: middle %08x corner %08x, %zu pixels covered, %zu elsewhere, %zu colors differ by at most %d\n", own[SIDE / 2 * SIDE + SIDE / 2], own[0], covered, elsewhere, rounded, most);
   EXPECT(covered > 100 && !elsewhere && most <= 1 && own[0] == CLEAR);
+  same_pictures(first, warp);
   order(first);
   left_waiting(first);
   killed(first);
