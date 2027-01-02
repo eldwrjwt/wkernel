@@ -147,7 +147,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let need = match class {
             12 => NONE,
             21 | WOW64_CONTEXT => right::GET_CONTEXT,
-            6 | 9 | 11 | 16..=18 | 34 => right::QUERY_INFORMATION,
+            6 | 9 | 11 | 16..=18 | 26 | 34 | 58 => right::QUERY_INFORMATION,
             _ => right::QUERY_LIMITED,
         };
         let t = target(cx.a(0), need)?;
@@ -160,6 +160,9 @@ pub const TABLE: &[(&str, Handler)] = &[
             let mut c = unsafe { vm::bytes(buf, narrow::CONTEXT) };
             narrow::registers(&t, saved.as_deref(), &mut c)?;
             return reply(buf, len, ret, &c);
+        }
+        if let 26 | 58 = class {
+            return part_of_teb(&t, buf, len, ret);
         }
         let b = Blob::default();
         let b = match class {
@@ -192,7 +195,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             // No ticket for work on behalf of another thread.
             44 => b.d(0),
             c => {
-                gap!("NtQueryInformationThread class {c}");
+                gap!("NtQueryInformationThread class {c} length {len:#x}");
                 return Err(INVALID_INFO_CLASS);
             }
         };
@@ -424,6 +427,29 @@ fn queue(cx: &mut Cx, first: usize) -> Result<Status> {
     let apc = std::array::from_fn(|i| cx.a(first + i));
     t.apcs.lock().push_back(apc);
     t.bell.ring();
+    Ok(SUCCESS)
+}
+
+/// Copies a part of a thread's TEB to where the caller wants it: the address of that, then where in
+/// the TEB and how much. Class 58 promises to read a number at once. ntdll.dll for ARM64 does so
+/// to learn what another thread is at.
+fn part_of_teb(t: &Arc<Thread>, buf: u64, len: u32, ret: u64) -> Result<Status> {
+    if len != 16 {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let (to, [from, n]): (u64, [u32; 2]) = unsafe { (vm::read(buf), vm::read(buf + 8)) };
+    if u64::from(from) + u64::from(n) > TEB_SIZE {
+        return Err(INVALID_PARAMETER);
+    }
+    let p = tables().processes.get(&t.pid).cloned().ok_or(THREAD_IS_TERMINATING)?;
+    let at = t.teb + u64::from(from);
+    let part = p.run(move || {
+        crate::guard::guarded(|| unsafe {
+            if n == 8 { vm::read::<u64>(at).to_le_bytes().to_vec() } else { vm::bytes(at, n as usize) }
+        })
+    })??;
+    unsafe { vm::store(to, &part) };
+    put(ret, len);
     Ok(SUCCESS)
 }
 

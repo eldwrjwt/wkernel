@@ -162,6 +162,11 @@ void start(void) {
   IS(NtDuplicateObject(ME, h, ME, &more, 0x1000, 0, 0), 0); IS(NtTerminateProcess(more, 1), DENIED);
   IS(NtDuplicateObject(ME, h, ME, &more, 0x10, 0, 0), 0); IS(NtReadVirtualMemory(more, &bad, &n, 4, &n64), 0);
   IS(NtOpenThread(&h, 0x800, &none, (U64[]){0, id[1]}), 0); IS(NtSuspendThread(h, &old), DENIED);
+  // A part of a TEB: the thread's own number.
+  struct { void *to; U32 from, n; } part = {&n64, 0x48, 8};
+  IS(NtQueryInformationThread(h, 26, &part, 16, &n), DENIED);
+  for (U32 i = 26; i <= 58; i += 32) { n64 = 0; IS(NtQueryInformationThread(HERE, i, &part, 16, &n), 0); IS(n64, id[1]); IS(n, 16); }
+  part.from = 0x1FFC; IS(NtQueryInformationThread(HERE, 26, &part, 16, &n), 0xC000000D);
   IS(NtCreateEvent(&event, 0x100000, 0, 0, 1), 0); IS(NtWaitForSingleObject(event, 0, 0), 0); IS(NtSetEvent(event, 0), DENIED);
   IS(NtCreateEvent(&event, 2, 0, 0, 1), 0); IS(NtSetEvent(event, 0), 0); IS(NtWaitForSingleObject(event, 0, 0), DENIED);
 

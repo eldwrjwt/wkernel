@@ -525,6 +525,8 @@ exports! { TABLE:
     KeReleaseInStackQueuedSpinLock(handle: u64) { unlock_rw(unsafe { vm::read(handle + 8) }, true) }
     KeReleaseInStackQueuedSpinLockFromDpcLevel(handle: u64) { unlock_rw(unsafe { vm::read(handle + 8) }, true) }
     KeLowerIrql(_to: u8) {}
+    // What drivers for ARM64 call for it.
+    KfLowerIrql(_to: u8) {}
     KfRaiseIrql(_to: u8) -> u8 { 0 }
     ExInterlockedInsertHeadList(list: u64, entry: u64, lock: u64) -> u64 {
         lock_rw(lock, true);
