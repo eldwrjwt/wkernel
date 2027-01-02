@@ -1011,6 +1011,7 @@ fn end_when_asked() {
         unsafe { libc::alarm(20) };
         crate::clock::sums();
         crate::nt::registry::keep_all();
+        crate::fs::end();
         unsafe { libc::_exit(0) }
     });
 }
@@ -1079,6 +1080,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
     // Work for this thread may come from the processes it makes.
     let followed = main()?;
     end_when_asked();
+    host_thread(1 << 20, crate::fs::settle_copies);
     host_thread(1 << 20, move || {
         loop {
             let mut status = 0;

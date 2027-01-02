@@ -154,7 +154,11 @@ pub fn make(file: Option<Arc<ob::File>>, max: u64, protect: u32, attributes: u32
         s.size = i.pe.image_size.into();
         s.image = Some(i);
     } else {
-        let (data, size) = Data::new(&kernel().images, &f.fd, max, protect & 0x44 != 0)?;
+        let writes = protect & 0x44 != 0;
+        if writes && max > fstat(&f.fd)?.len() {
+            f.fd.to_write().map_err(super::file::from_host)?;
+        }
+        let (data, size) = Data::new(&kernel().images, &f.fd, max, writes)?;
         (s.data, s.size) = (Some(data.into()), size);
     }
     note!("{}", f.path);
@@ -223,6 +227,9 @@ pub fn map_view(s: &Section, want: u64, offset: u64, size: u64, prot: u32) -> Re
 /// The same, and with `fills` in the place of a placeholder, or if there is no wish up to `limit`.
 fn view(s: &Section, want: u64, offset: u64, size: u64, prot: u32, fills: bool, limit: u64) -> Result<u64> {
     let size = align_up(size, PAGE);
+    if let Some(f) = s.file.as_ref().filter(|_| s.image.is_none() && matches!(prot & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) {
+        f.fd.to_write().map_err(super::file::from_host)?;
+    }
     let fd = s.descriptor().ok_or(INVALID_PARAMETER)?;
     let mut vm = kernel::vm();
     let base = if fills { vm.replace(want, size, prot, MEM_MAPPED).map(|()| want) } else { vm.reserve(want, size, prot, MEM_MAPPED, limit, 0) }?;
@@ -413,7 +420,7 @@ pub struct Data(&'static Mutex<Images>, Key, u64);
 impl Data {
     /// Of the file as it is, or of as much as `max` if that is not 0. One that may be written to
     /// gets longer if it has to.
-    fn new(images: &'static Mutex<Images>, fd: &OwnedFd, max: u64, writes: bool) -> Result<(Data, u64)> {
+    fn new(images: &'static Mutex<Images>, fd: &impl AsRawFd, max: u64, writes: bool) -> Result<(Data, u64)> {
         let mut all = images.lock();
         let m = fstat(fd)?;
         let size = if max == 0 { m.len() } else { max };
@@ -443,14 +450,14 @@ impl Drop for Data {
         }
     }
 }
-pub fn fstat(fd: &OwnedFd) -> Result<Metadata> {
+pub fn fstat(fd: &impl AsRawFd) -> Result<Metadata> {
     Metadata::of(fd).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
 }
-fn set_length(fd: &OwnedFd, size: u64) -> Result<()> {
+fn set_length(fd: &impl AsRawFd, size: u64) -> Result<()> {
     if unsafe { libc::ftruncate(fd.as_raw_fd(), size as i64) } == 0 { Ok(()) } else { Err(host_error()) }
 }
 /// Gives an open file another length. Nobody can make a section of it in between.
-pub fn resize(fd: &OwnedFd, size: u64) -> Result<()> {
+pub fn resize(fd: &impl AsRawFd, size: u64) -> Result<()> {
     let all = kernel().images.lock();
     all.may_end(&key(&fstat(fd)?), size)?;
     set_length(fd, size)
@@ -837,9 +844,9 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64
 
 /// The file of a program, or of what should have been one, as process creation returns it.
 pub fn open_program(nt: &str, host: &Host) -> Result<(u64, Arc<ob::File>)> {
-    let f = host.open().map_err(|_| ACCESS_DENIED)?;
+    let f = host.open_to_keep(libc::O_RDONLY).map_err(|_| ACCESS_DENIED)?;
     let f = Arc::new(ob::File {
-        fd: f.into(),
+        fd: f,
         path: nt.into(),
         host: host.clone(),
         dir: false,

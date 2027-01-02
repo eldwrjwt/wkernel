@@ -60,6 +60,57 @@ impl Metadata {
     pub fn ino(&self) -> u64 {
         self.id.1
     }
+    /// How many names it has now.
+    pub fn nlink(&self) -> u64 {
+        LAYER.get().map_or_else(|| self.host.nlink(), |l| l.links(&self.host))
+    }
+}
+
+/// A file that is open. If it is the image's and somebody writes to it, the copy takes its place under
+/// the same number.
+pub struct Opened {
+    fd: OwnedFd,
+    /// Whether the changes to the drive know of it.
+    noted: bool,
+}
+
+impl From<OwnedFd> for Opened {
+    fn from(fd: OwnedFd) -> Opened {
+        Opened { fd, noted: false }
+    }
+}
+impl AsRawFd for Opened {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+impl Opened {
+    /// A descriptor of its own for the same file.
+    pub fn another(&self) -> io::Result<OwnedFd> {
+        self.fd.try_clone()
+    }
+    /// Has the disk have all that was written to it.
+    pub fn flush(&self) -> io::Result<()> {
+        if let Some(l) = LAYER.get() {
+            l.settle();
+        }
+        checked(unsafe { libc::fsync(self.as_raw_fd()) })
+    }
+    /// To be called before anything is written to it.
+    pub fn to_write(&self) -> io::Result<()> {
+        match LAYER.get().filter(|_| self.noted) {
+            Some(l) => l.raise_open(self.as_raw_fd()),
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // Before the number can be that of another file.
+        if let Some(l) = LAYER.get().filter(|_| self.noted) {
+            l.closes(self.as_raw_fd());
+        }
+    }
 }
 
 fn checked(r: i32) -> io::Result<()> {
@@ -85,6 +136,9 @@ impl Host {
     }
     /// What `open_as` stands for, by the name that it has now.
     pub fn of_open(fd: RawFd) -> io::Result<Host> {
+        if let Some(name) = LAYER.get().and_then(|l| l.name_of_open(fd)) {
+            return Ok(Host(root().join(name?)));
+        }
         let name = Host::open_as(fd).0.read_link()?;
         Ok(LAYER.get().and_then(|l| l.seen(&name)).map_or(Host(name), |p| Host(root().join(p))))
     }
@@ -179,14 +233,26 @@ impl Host {
 
     /// With the host's flags.
     pub fn open_with(&self, flags: i32) -> io::Result<OwnedFd> {
-        let Some((l, p)) = self.layered() else { return layer::host_open(&self.0, flags) };
-        match l.open(p, flags) {
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => match self.clone().follow()? {
-                // The image has a link to somewhere else.
-                to if to != *self => to.open_with(flags),
-                _ => Err(e),
-            },
-            r => r,
+        self.opened(flags, |l, p| l.open(p, flags), |fd| fd)
+    }
+    /// The same for who calls `to_write` before he writes, and so has no copy made if he does not.
+    pub fn open_to_keep(&self, flags: i32) -> io::Result<Opened> {
+        self.opened(flags, |l, p| l.open_noted(p, flags).map(|(fd, noted)| Opened { fd, noted }), Opened::from)
+    }
+    fn opened<R>(&self, flags: i32, kept: impl Fn(&Layer, &Path) -> io::Result<R>, plain: impl Fn(OwnedFd) -> R) -> io::Result<R> {
+        let mut host = self.clone();
+        loop {
+            let Some((l, p)) = host.layered() else { return layer::host_open(&host.0, flags).map(plain) };
+            let r = kept(l, p);
+            if !r.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ELOOP)) {
+                return r;
+            }
+            // The image has a link to somewhere else.
+            let to = host.clone().follow()?;
+            if to == host {
+                return r;
+            }
+            host = to;
         }
     }
     /// For reading.

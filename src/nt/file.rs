@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     catalog,
-    fs::{self, Host, Metadata},
+    fs::{self, Host, Metadata, Opened},
     kernel::kernel,
     lock::Mutex,
     ob::{self, File, Object},
@@ -153,7 +153,13 @@ fn flush(cx: &mut Cx, iosb: usize) -> Result<Status> {
     match object {
         Object::Pipe(e) => pipe::flush(cx, &e, iosb),
         Object::Console(e) => condrv::flush(cx, &e, iosb),
-        Object::File(_) => needs(has, right::WRITE).and_then(|()| done(iosb, 0)),
+        Object::File(f) => {
+            needs(has, right::WRITE)?;
+            if !f.shared && !is_device(&f) {
+                f.fd.flush().map_err(from_host)?;
+            }
+            done(iosb, 0)
+        }
         _ => done(iosb, 0),
     }
 }
@@ -643,8 +649,8 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     let ours = started_with(&path);
     let sys = |f| match ours {
         // Opened by its name a file would have another position, and lose O_APPEND.
-        Some(fd) => unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned(),
-        None => host.open_with(f),
+        Some(fd) => unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map(Opened::from),
+        None => host.open_to_keep(f),
     };
     let gets_empty = before.as_ref().filter(|_| flags & libc::O_TRUNC != 0);
     let still = gets_empty.map(super::section::emptying).transpose()?;
@@ -658,7 +664,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         writer = None;
         fd = sys(flags);
     }
-    let fd = std::fs::File::from(fd.map_err(from_host)?);
+    let fd = fd.map_err(from_host)?;
     if file && (mask.is_some() || before.is_none()) {
         let m = Metadata::of(&fd).map_err(|_| ACCESS_DENIED)?;
         if share_guard.as_ref().is_none_or(|s| !s.is_for(&m)) {
@@ -689,7 +695,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         gap!("the security descriptor of {path} is lost: {e}");
     }
     let opened = File {
-        fd: fd.into(),
+        fd,
         path,
         host,
         dir: dir && !disk,
@@ -797,6 +803,9 @@ fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
         to.extend(v.iter().map(|p| Landing::new(p.iov_base as u64, p.iov_len)));
         v.iter_mut().zip(&mut to).for_each(|(p, l)| p.iov_base = l.at() as *mut _);
     }
+    if write {
+        f.fd.to_write().map_err(from_host)?;
+    }
     let fd = f.fd.as_raw_fd();
     let mut pos = f.pos.lock();
     let at = place(cx, &f, *pos, write)?;
@@ -833,6 +842,9 @@ fn transfer_host(cx: &Cx, c: &mut Call, f: &File, write: bool) -> Result<(Status
     let (iosb, buf, len) = (cx.a(4), cx.a(5), cx.d(6) as usize);
     if f.dir {
         return Err(INVALID_DEVICE_REQUEST);
+    }
+    if write && len != 0 {
+        f.fd.to_write().map_err(from_host)?;
     }
     let fd = f.fd.as_raw_fd();
     let mut pos = f.pos.lock();
@@ -1134,6 +1146,7 @@ fn copy(cx: &mut Cx) -> Result<Status> {
     let (a, b) = (from.fd.as_raw_fd(), to.fd.as_raw_fd());
     unlocked(&from, cx.a(7), i as u64, len as u64, false)?;
     unlocked(&to, cx.a(8), o as u64, len as u64, true)?;
+    to.fd.to_write().map_err(from_host)?;
     let mut done = 0;
     while done < len {
         let n = unsafe { libc::copy_file_range(a, &mut i, b, &mut o, len - done, 0) };
@@ -1471,10 +1484,14 @@ fn set(cx: &mut Cx) -> Result<Status> {
         19 => {
             let size: u64 = unsafe { vm::read(buf) };
             if size < super::section::fstat(&f.fd)?.len() {
+                f.fd.to_write().map_err(from_host)?;
                 super::section::resize(&f.fd, size)?;
             }
         }
-        20 => super::section::resize(&f.fd, unsafe { vm::read(buf) })?,
+        20 => {
+            f.fd.to_write().map_err(from_host)?;
+            super::section::resize(&f.fd, unsafe { vm::read(buf) })?;
+        }
         // Priority hint, valid data length, the storage reserve to charge.
         43 | 39 | 74 => {}
         c => {

@@ -130,7 +130,7 @@ impl Object {
 }
 
 pub struct File {
-    pub fd: OwnedFd,
+    pub fd: crate::fs::Opened,
     /// Path in the NT namespace, `\??\C:\...`.
     pub path: String,
     pub host: crate::fs::Host,

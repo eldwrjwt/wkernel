@@ -141,7 +141,7 @@ fn std_handles() -> Result<()> {
             return Err(host_error());
         }
         let f = File {
-            fd: unsafe { OwnedFd::from_raw_fd(dup) },
+            fd: unsafe { OwnedFd::from_raw_fd(dup) }.into(),
             path: format!(r"\Device\NamedPipe\Std{n}"),
             host: Host::open_as(dup),
             dir: false,

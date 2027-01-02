@@ -18,6 +18,8 @@ API int SetFileAttributesW(const W *, U32);
 API int ReadFile(H, void *, U32, U32 *, void *);
 API int WriteFile(H, const void *, U32, U32 *, void *);
 API int LockFile(H, U32, U32, U32, U32);
+API int UnlockFile(H, U32, U32, U32, U32);
+API U32 SetFilePointer(H, int, int *, U32);
 API int CloseHandle(H);
 API U32 GetLastError(void);
 API H GetStdHandle(U32);
@@ -45,6 +47,8 @@ static U32 links(const W *name) { struct { U64 a, b; U32 links; char deleted, di
 // The first four characters.
 static U32 begins(const W *name) { U32 v = 0, n; H h = file(name, READ, 7, 3); if (h == (H)-1) return -1; ReadFile(h, &v, 4, &n, 0); CloseHandle(h); return v; }
 static U32 put(const W *name, const char *four, U32 how) { U32 n = 0; H h = file(name, READ | WRITE, 7, how); if (h == (H)-1) return 0; WriteFile(h, four, 4, &n, 0); CloseHandle(h); return n; }
+static U32 at(H h, int place) { U32 v = 0, n; SetFilePointer(h, place, 0, 0); ReadFile(h, &v, 4, &n, 0); return v; }
+static U32 put_at(H h, int place, const char *four) { U32 n = 0; SetFilePointer(h, place, 0, 0); return WriteFile(h, four, 4, &n, 0) ? 0 : GetLastError(); }
 #define IS4(name, s) IS(begins(name), *(const U32 *)(s))
 static U32 count(const W *all) { static struct { U32 a[11]; W name[280]; } f; H h = FindFirstFileW(all, &f); U32 n = 0; if (h == (H)-1) return 0; do n++; while (FindNextFileW(h, &f)); FindClose(h); return n; }
 
@@ -57,17 +61,38 @@ static void change(void) {
   H other = file(ETC L"\\hosts", READ, 3, 3);
   IS(put(ETC L"\\hosts", "# 1#", 3), 4);
   IS(number(ETC L"\\hosts") == id, 1); IS4(ETC L"\\hosts", "# 1#");
+  // Who had it open before sees what others write.
+  IS(at(other, 0), *(const U32 *)"# 1#");
   // Who had it open still counts.
   IS(DeleteFileW(ETC L"\\hosts"), 0); IS(GetLastError(), 32);
   IS(LockFile(other, 0, 0, 4, 0), 1);
   IS(put(ETC L"\\hosts", "# 2#", 3), 0);
   CloseHandle(other);
   IS(count(ETC L"\\*"), many);
+  // Locks and the number go on while it is copied, and so does who keeps others off.
+  H a = file(ETC L"\\protocol", READ | WRITE, 7, 3), b = file(ETC L"\\protocol", READ | WRITE, 7, 3);
+  id = number(ETC L"\\protocol");
+  IS(LockFile(a, 0, 0, 4, 0), 1); IS(put_at(b, 0, "no! "), 33);
+  IS(put_at(b, 8, "# 8#"), 0); IS(at(a, 8), *(const U32 *)"# 8#");
+  IS(put_at(b, 0, "no! "), 33); IS(UnlockFile(a, 0, 0, 4, 0), 1); IS(put_at(b, 0, "# 0#"), 0); IS(at(a, 0), *(const U32 *)"# 0#");
+  IS(number(ETC L"\\protocol") == id, 1);
+  CloseHandle(a); CloseHandle(b);
+  a = file(ETC L"\\services", READ | WRITE, 1, 3);
+  U32 was = at(a, 4);
+  IS(put_at(a, 4, "# 4#"), 0); IS(file(ETC L"\\services", WRITE, 7, 3) == (H)-1, 1); IS(GetLastError(), 32);
+  IS(put_at(a, 4, (char *)&was), 0);
+  CloseHandle(a);
   // Two names.
   IS(CreateHardLinkW(D L"\\second", ETC L"\\networks", 0), 1);
   IS(number(D L"\\second") == number(ETC L"\\networks"), 1); IS(links(D L"\\second"), 2);
   IS(put(D L"\\second", "# 2#", 3), 4); IS4(ETC L"\\networks", "# 2#");
   IS(put(ETC L"\\networks", "# 3#", 3), 4); IS4(D L"\\second", "# 3#");
+  // By a third one of two that nobody has written to.
+  IS(CreateHardLinkW(D L"\\third", ETC L"\\lmhosts.sam", 0), 1); IS(CreateHardLinkW(D L"\\fourth", D L"\\third", 0), 1);
+  IS(links(D L"\\third"), 3);
+  a = file(ETC L"\\lmhosts.sam", READ, 7, 3);
+  IS(put(D L"\\fourth", "# 4#", 3), 4); IS4(D L"\\third", "# 4#"); IS(at(a, 0), *(const U32 *)"# 4#");
+  CloseHandle(a);
   // Deleted, and another one in its place. One is only deleted.
   id = number(ETC L"\\lmhosts.sam");
   IS(DeleteFileW(ETC L"\\lmhosts.sam"), 1); IS(THERE(ETC L"\\lmhosts.sam"), 0); IS(count(ETC L"\\*"), many - 1);
@@ -75,7 +100,7 @@ static void change(void) {
   IS(DeleteFileW(L"C:\\License.txt"), 1);
   // Moved without a change, and over another one.
   id = number(ETC L"\\services");
-  U32 was = begins(ETC L"\\services");
+  was = begins(ETC L"\\services");
   IS(MoveFileExW(ETC L"\\services", ETC L"\\protocol", 1), 1);
   IS(number(ETC L"\\protocol") == id, 1); IS(begins(ETC L"\\protocol"), was); IS(THERE(ETC L"\\services"), 0);
   // A whole directory, and a new one with its name, which is empty.
@@ -92,6 +117,7 @@ static void again(void) {
   IS4(D L"\\etc\\hosts", "# 1#"); IS(GetFileAttributesW(D L"\\etc\\hosts"), 2);
   IS4(D L"\\etc\\networks", "# 3#"); IS4(D L"\\second", "# 3#");
   IS(number(D L"\\second") == number(D L"\\etc\\networks"), 1); IS(links(D L"\\second"), 2);
+  IS(number(D L"\\third") == number(D L"\\fourth"), 1); IS(links(D L"\\third"), 2); IS4(D L"\\third", "# 4#");
   IS4(D L"\\etc\\lmhosts.sam", "new "); IS4(D L"\\etc\\protocol", "# 4#"); IS(THERE(D L"\\etc\\services"), 0);
   IS(THERE(L"C:\\License.txt"), 0);
   IS(THERE(ETC), 1); IS(count(ETC L"\\*"), 2); IS(THERE(ETC L"\\hosts"), 0);

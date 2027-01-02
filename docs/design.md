@@ -40,14 +40,14 @@ directory of the image is deleted or moved without copying it, in one step of th
 processes share an index of `up`, which is read at the start. Only one system at a time can have a
 directory of changes, but several can share an image.
 
-- A file is copied when it is opened for writing, or its attributes, times or descriptor change, and
-  keeps its number. A file that gets a second name is copied first, and then both are the same file of
-  the host's. Names that the image itself has for one file are copied each for itself.
-- Not as with Windows yet: who opened a file of the image for reading, or has a view of it, before it
-  was copied goes on seeing what the image has.
-- A file that was moved and then changed has its old number until the system ends, and another one
-  after that.
-- A loss of power may take with it what was written last, as the host's file system sees fit.
+- A file is copied before the first write to it, or when its attributes, times or descriptor change. It
+  keeps its number, also if it has moved. A handle that could write, but does not, causes no copy.
+- All names of a file get the same copy, those that the image has for it and those that came later. To know
+  the image's, all its directories are read when the first file with several names changes, and the result is kept.
+- Who has the file open sees what is written to the copy: the processes share one table of descriptors, and the
+  copy is put in the place of each one that is open. Who has a view of the file goes on seeing what the image has.
+- If power is lost, a copy whose contents the disk may not have gives way to the image's file. Who wants a file
+  to be on the disk flushes it, as on Windows. If only the system ends, nothing is lost.
 
 ## What is refused to whom
 

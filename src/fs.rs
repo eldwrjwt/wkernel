@@ -2,7 +2,7 @@
 use crate::{catalog, ob, status::*};
 mod host;
 mod layer;
-pub use host::{Host, Metadata};
+pub use host::{Host, Metadata, Opened};
 use layer::Layer;
 use std::{
     collections::HashMap,
@@ -53,6 +53,26 @@ pub fn keep_apart(changes: &Path) -> std::io::Result<()> {
     };
     _ = LAYER.set(layer.into());
     Ok(())
+}
+
+/// Has the copies of files that were made lately on the disk before long. Called in a host thread of the first
+/// process, which it keeps.
+pub fn settle_copies() {
+    let Some(l) = LAYER.get() else { return };
+    loop {
+        let seen = l.copied.count();
+        // One file seldom comes alone.
+        std::thread::sleep(Duration::from_secs(1));
+        l.settle();
+        l.copied.sleep(seen, None);
+    }
+}
+
+/// To be called when the system ends and nothing more is written.
+pub fn end() {
+    if let Some(l) = LAYER.get() {
+        l.end();
+    }
 }
 
 /// The host's file system that what is written to the drive goes to.

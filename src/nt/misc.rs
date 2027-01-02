@@ -141,6 +141,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtShutdownSystem", |cx| {
         note!("the system shuts down{}", if cx.d(0) == 1 { " to start again" } else { "" });
         super::registry::keep_all();
+        crate::fs::end();
         crate::kernel::halt();
         Ok(SUCCESS)
     }),

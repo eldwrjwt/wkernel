@@ -659,7 +659,7 @@ fn save(cx: &mut Cx, format: u32) -> Result<Status> {
     let now = fs::nt_time(std::time::SystemTime::now());
     let hive = look().save_hive(k, format != 1, now).map_err(status)?;
     note!("{} bytes to {}", hive.len(), f.path);
-    let to = f.fd.try_clone().map(std::fs::File::from);
+    let to = f.fd.to_write().and_then(|()| f.fd.another()).map(std::fs::File::from);
     let wrote = to.and_then(|to| to.set_len(0).and_then(|_| to.write_all_at(&hive, 0)));
     wrote.map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
     let _ = changes(&f.host).remove();
