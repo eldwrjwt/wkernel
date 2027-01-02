@@ -265,9 +265,14 @@ pub fn init(ntdll: &Pe, image: &[u8]) -> Result<()> {
 
 /// The command line of the calling process, as the program sees it.
 fn command() -> String {
+    let peb = kernel::me().peb.load(std::sync::atomic::Ordering::Relaxed);
+    // The system process has none.
+    if peb == 0 {
+        return String::new();
+    }
     unsafe {
         // PEB, RTL_USER_PROCESS_PARAMETERS, CommandLine
-        let parameters: u64 = vm::read(kernel::me().peb.load(std::sync::atomic::Ordering::Relaxed) + 0x20);
+        let parameters: u64 = vm::read(peb + 0x20);
         if parameters == 0 { String::new() } else { ustr(parameters + 0x70) }
     }
 }
@@ -317,6 +322,7 @@ pub fn serve(frame: &mut Frame) {
     }
 }
 fn call(frame: &mut Frame) {
+    log::look(command);
     let n = frame.syscall_number();
     if n & crate::win32k::TABLE_BIT != 0 {
         return crate::win32k::dispatch(&mut Cx { frame, name: "", replaced: false }, n);

@@ -43,9 +43,31 @@ pub fn set_trace_from(seconds: f64) {
     let _ = FROM.set(std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds));
     set_trace();
 }
+/// The part of the command line of the only programs that are traced.
+static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The host's number of the process that `look` was last called in, times two, and one more if it
+/// is traced: what a new process finds here is its parent's.
+static HERE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Traces only programs with this in their command line.
+pub fn set_trace_in(program: String) {
+    let _ = PROGRAM.set(program);
+    set_trace();
+}
+/// At a system call: whether this process is one to trace.
+#[inline]
+pub fn look(program: impl Fn() -> String) {
+    let Some(part) = PROGRAM.get() else { return };
+    let me = u64::from(std::process::id()) * 2;
+    if HERE.load(Relaxed) & !1 != me {
+        HERE.store(me | u64::from(program().contains(part)), Relaxed);
+    }
+}
 #[inline]
 pub fn trace() -> bool {
-    TRACE.load(Relaxed) && FROM.get().is_none_or(|t| std::time::Instant::now() >= *t)
+    TRACE.load(Relaxed)
+        && FROM.get().is_none_or(|t| std::time::Instant::now() >= *t)
+        && (PROGRAM.get().is_none() || HERE.load(Relaxed) == u64::from(std::process::id()) * 2 + 1)
 }
 pub fn set_strict() {
     STRICT.store(true, Relaxed)

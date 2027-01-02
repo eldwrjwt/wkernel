@@ -27,7 +27,7 @@ mod win32k;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
+const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--trace-in PROGRAM] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
                [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--refuse LIST] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
@@ -41,6 +41,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
   --trace     log every system call
   --trace-from SECONDS
               as --trace, but only from so long after the start
+  --trace-in PROGRAM
+              as --trace, but only programs with PROGRAM in their command line
   --clock     tell when programs start and end, which system calls take long, and at the end how
               often each was made and how long all took
   --clock-long MS
@@ -139,6 +141,7 @@ fn main() {
             "--clock" => clock::set(250),
             "--clock-long" => clock::set(it.next().and_then(|s| s.parse().ok()).unwrap_or(250)),
             "--trace-from" => log::set_trace_from(it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
+            "--trace-in" => log::set_trace_in(it.next().unwrap_or_default()),
             "--callers" => log::set_callers(it.next().unwrap_or_default()),
             "--follow" => {
                 log::set_follow(it.next().unwrap_or_default());
