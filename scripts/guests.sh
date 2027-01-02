@@ -10,7 +10,7 @@ llvm-dlltool -m $m -d "$out/ntdll.def" -l "$out/ntdll.lib"
 cflags="--target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -fasynchronous-unwind-tables -mno-stack-arg-probe"
 clang $cflags -c "$here/tests/guest/bare.S" -o "$out/bare.obj"
 lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:"$out/bare.exe" "$out/bare.obj"
-names="hello bench pipes load faults entry system tokens unwind access names"; if [ $arch = x64 ]; then names="$names pku"; fi
+names="hello bench pipes load faults entry system tokens unwind access names sandbox"; if [ $arch = x64 ]; then names="$names pku"; fi
 names="$names contend"
 for n in $names; do
   clang $cflags -c "$here/tests/guest/$n.c" -o "$out/$n.obj"
