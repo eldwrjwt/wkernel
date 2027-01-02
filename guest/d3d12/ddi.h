@@ -197,6 +197,8 @@ constexpr uint32_t POOL_0 = 0, POOL_1 = 1, NOT_AVAILABLE = 0, WRITE_COMBINED = 1
 constexpr uint32_t HAS_BUFFERS = 2, HAS_OTHER_IMAGES = 4, HAS_TARGETS = 0x20;
 
 // The place of a resource in another: a heap has one that is as large as itself. Observed.
+// Some functions have it by value. On x64 that is an address, as for a pointer, and on ARM64 two registers.
+// Observed there: the copying of buffers and indirect drawing have it so, the copying of images has a pointer.
 struct Placement {
   Resource *resource;
   union {
@@ -405,7 +407,8 @@ struct Footprint {
   uint32_t format, width, height, depth, row_pitch;
   uint32_t size; // of all. Observed
 };
-// How a Placement is laid out. Observed: with ROWS there is a footprint, and the place is an offset.
+// How a Placement is laid out. Observed: with ROWS there is a footprint, and the place is an offset. It is
+// passed by value: as an address on x64, in two registers on ARM64.
 struct Arrangement {
   uint32_t layout;
   const Footprint *footprint;
@@ -575,15 +578,15 @@ struct CommandListTable {
   void (*clear_depth_stencil)(CommandList *, size_t descriptor, uint32_t flags, float depth, uint32_t stencil, uint32_t count, const Rect *);
   // region: as in the API, null for all. What comes after it was seen as 1 and 5, and is not understood.
   void (*discard)(CommandList *, Resource *, const void *region);
-  void (*copy_texture_region)(CommandList *, const Placement *to, const Arrangement *, uint32_t x, uint32_t y, uint32_t z,
-                              const Placement *from, const Arrangement *, const Box *);
+  void (*copy_texture_region)(CommandList *, const Placement *to, Arrangement, uint32_t x, uint32_t y, uint32_t z,
+                              const Placement *from, Arrangement, const Box *);
   void (*copy_resource)(CommandList *, Resource *to, Resource *from);
   void *copy_tiles;
-  void (*copy_buffer_region)(CommandList *, const Placement *to, const Placement *from, uint64_t size);
+  void (*copy_buffer_region)(CommandList *, Placement to, Placement from, uint64_t size);
   void (*resolve)(CommandList *, Resource *to, uint32_t to_subresource, Resource *from, uint32_t from_subresource, uint32_t format);
   void (*execute_bundle)(CommandList *, CommandList *bundle);
   // Observed: count has no resource if there is none.
-  void (*execute_indirect)(CommandList *, CommandSignature *, uint32_t most, const Placement *arguments, const Placement *count);
+  void (*execute_indirect)(CommandList *, CommandSignature *, uint32_t most, Placement arguments, Placement count);
   void *old_barrier, *blt, *present;
   void (*begin_query)(CommandList *, QueryHeap *, uint32_t type, uint32_t index);
   void (*end_query)(CommandList *, QueryHeap *, uint32_t type, uint32_t index);

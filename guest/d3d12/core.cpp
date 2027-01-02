@@ -487,12 +487,12 @@ void clear_render_target(CommandList *l, size_t descriptor, const float *color, 
   l->p->ClearRenderTargetView({descriptor}, color, count, reinterpret_cast<const D3D12_RECT *>(rects));
 }
 
-D3D12_TEXTURE_COPY_LOCATION place(const Placement *p, const Arrangement *a) {
+D3D12_TEXTURE_COPY_LOCATION place(const Placement *p, const Arrangement &a) {
   D3D12_TEXTURE_COPY_LOCATION l = {};
   l.pResource = p->resource->p;
   if (const Surface *s = p->resource->surface) return l.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, l.PlacedFootprint = {0, s->rows}, l;
-  if (a->layout == ROWS && a->footprint) {
-    const Footprint &f = *a->footprint;
+  if (a.layout == ROWS && a.footprint) {
+    const Footprint &f = *a.footprint;
     l.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     l.PlacedFootprint = {p->offset, {DXGI_FORMAT(f.format), f.width, f.height, f.depth, f.row_pitch}};
   } else {
@@ -506,8 +506,8 @@ void write_to(CommandList *l, Resource *to) {
   if (l->shown && l->shown != to->surface) return fail(l, "surface", "more than one in a list", NOT_IMPLEMENTED);
   l->shown = to->surface;
 }
-void copy_texture_region(CommandList *l, const Placement *to, const Arrangement *to_as, uint32_t x, uint32_t y, uint32_t z, const Placement *from,
-                         const Arrangement *from_as, const Box *box) {
+void copy_texture_region(CommandList *l, const Placement *to, Arrangement to_as, uint32_t x, uint32_t y, uint32_t z, const Placement *from,
+                         Arrangement from_as, const Box *box) {
   D3D12_TEXTURE_COPY_LOCATION t = place(to, to_as), f = place(from, from_as);
   static_assert(sizeof(Box) == sizeof(D3D12_BOX));
   write_to(l, to->resource);
@@ -555,10 +555,10 @@ void copy_resource(CommandList *l, Resource *to, Resource *from) {
   if (!to->surface && !from->surface) return l->p->CopyResource(to->p, from->p);
   Placement t = {to, {0}}, f = {from, {0}};
   Arrangement as = {};
-  copy_texture_region(l, &t, &as, 0, 0, 0, &f, &as, nullptr);
+  copy_texture_region(l, &t, as, 0, 0, 0, &f, as, nullptr);
 }
-void copy_buffer_region(CommandList *l, const Placement *to, const Placement *from, uint64_t size) {
-  l->p->CopyBufferRegion(to->resource->p, to->offset, from->resource->p, from->offset, size);
+void copy_buffer_region(CommandList *l, Placement to, Placement from, uint64_t size) {
+  l->p->CopyBufferRegion(to.resource->p, to.offset, from.resource->p, from.offset, size);
 }
 void resolve(CommandList *l, Resource *to, uint32_t to_subresource, Resource *from, uint32_t from_subresource, uint32_t format) {
   l->p->ResolveSubresource(to->p, to_subresource, from->p, from_subresource, DXGI_FORMAT(format));
@@ -603,9 +603,8 @@ void set_shading_rate(CommandList *l, uint32_t rate, const uint32_t *) {
   if (rate) fail(l, "shading rate", "is not written yet", NOT_IMPLEMENTED);
 }
 void execute_bundle(CommandList *l, CommandList *bundle) { l->p->ExecuteBundle(bundle->p); }
-void execute_indirect(CommandList *l, CommandSignature *s, uint32_t most, const Placement *arguments, const Placement *count) {
-  bool counted = count && count->resource;
-  l->p->ExecuteIndirect(s->p, most, arguments->resource->p, arguments->offset, counted ? count->resource->p : nullptr, counted ? count->offset : 0);
+void execute_indirect(CommandList *l, CommandSignature *s, uint32_t most, Placement arguments, Placement count) {
+  l->p->ExecuteIndirect(s->p, most, arguments.resource->p, arguments.offset, count.resource ? count.resource->p : nullptr, count.resource ? count.offset : 0);
 }
 void begin_query(CommandList *l, QueryHeap *h, uint32_t type, uint32_t index) { l->p->BeginQuery(h->p, D3D12_QUERY_TYPE(type), index); }
 void end_query(CommandList *l, QueryHeap *h, uint32_t type, uint32_t index) { l->p->EndQuery(h->p, D3D12_QUERY_TYPE(type), index); }

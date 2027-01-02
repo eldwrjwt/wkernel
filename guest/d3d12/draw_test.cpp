@@ -345,7 +345,7 @@ struct Driver {
     ddi::Footprint footprint = {FORMAT, SIZE, SIZE, 1, PITCH, SIZE * PITCH};
     ddi::Placement to = {back.resource, {0}}, from = {target.resource, {0}};
     ddi::Arrangement to_as = {ddi::ROWS, &footprint}, from_as = {0x40, nullptr};
-    c.copy_texture_region(l, &to, &to_as, 0, 0, 0, &from, &from_as, nullptr);
+    c.copy_texture_region(l, &to, to_as, 0, 0, 0, &from, from_as, nullptr);
     c.close(l);
     u.execute(q, 1, &l);
     wait(q);

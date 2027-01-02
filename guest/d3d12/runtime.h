@@ -117,12 +117,12 @@ template <class X> struct DriverWay {
       }
       ddi::Box part;
       if (box) memcpy(&part, box, sizeof part);
-      x.c.copy_texture_region(l, places, as, tx, ty, tz, places + 1, as + 1, box ? &part : nullptr);
+      x.c.copy_texture_region(l, places, as[0], tx, ty, tz, places + 1, as[1], box ? &part : nullptr);
     }
     void CopyResource(ID3D12Resource *to, ID3D12Resource *from) { x.c.copy_resource(l, resource_of(to), resource_of(from)); }
     void CopyBufferRegion(ID3D12Resource *to, UINT64 at, ID3D12Resource *from, UINT64 from_at, UINT64 size) {
       ddi::Placement t = {resource_of(to), {at}}, f = {resource_of(from), {from_at}};
-      x.c.copy_buffer_region(l, &t, &f, size);
+      x.c.copy_buffer_region(l, t, f, size);
     }
     void ResolveSubresource(ID3D12Resource *to, UINT i, ID3D12Resource *from, UINT k, DXGI_FORMAT format) { x.c.resolve(l, resource_of(to), i, resource_of(from), k, format); }
     void ResolveSubresourceRegion(ID3D12Resource *to, UINT i, UINT tx, UINT ty, ID3D12Resource *from, UINT k, const D3D12_RECT *r, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) {
@@ -131,7 +131,7 @@ template <class X> struct DriverWay {
     void ExecuteBundle(List *bundle) { x.c.execute_bundle(l, bundle->l); }
     void ExecuteIndirect(ID3D12CommandSignature *s, UINT most, ID3D12Resource *arguments, uint64_t at, ID3D12Resource *count, uint64_t count_at) {
       ddi::Placement a = {resource_of(arguments), {at}}, n = {resource_of(count), {count_at}};
-      x.c.execute_indirect(l, reinterpret_cast<ddi::CommandSignature *>(s), most, &a, &n);
+      x.c.execute_indirect(l, reinterpret_cast<ddi::CommandSignature *>(s), most, a, n);
     }
     void BeginQuery(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT i) { x.c.begin_query(l, reinterpret_cast<ddi::QueryHeap *>(h), type, i); }
     void EndQuery(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT i) { x.c.end_query(l, reinterpret_cast<ddi::QueryHeap *>(h), type, i); }
