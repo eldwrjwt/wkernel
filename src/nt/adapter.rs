@@ -80,7 +80,7 @@ impl Limits {
 /// in memory, as somebody may be reading it: the host's network seldom changes.
 static ADAPTER: OnceLock<&AtomicPtr<Adapter>> = OnceLock::new();
 
-/// None without `--net`, or if the host itself reached nobody when the system started.
+/// None without `--net`.
 pub fn adapter() -> Option<&'static Adapter> {
     ADAPTER.get().map(|a| unsafe { &*a.load(Acquire) })
 }
@@ -92,10 +92,11 @@ pub fn connected() -> Option<&'static Adapter> {
 /// Looks for it. To be called in the host's namespace, before there are other processes and before
 /// the registry is read.
 pub fn find() {
-    match look() {
-        Some(a) => _ = ADAPTER.set(Box::leak(Box::new(AtomicPtr::new(Box::leak(Box::new(a)))))),
-        None => gap!("the host has no default route of version 4 with an address, so guests find no network adapter"),
-    }
+    let a = look().unwrap_or_else(|| {
+        gap!("the host has no default route of version 4 with an address, so the network adapter is not connected");
+        Adapter::unconnected()
+    });
+    let _ = ADAPTER.set(Box::leak(Box::new(AtomicPtr::new(Box::leak(Box::new(a))))));
 }
 /// Looks at the host again, in its namespace. Gives how the adapter was, and how it is, if that is
 /// not the same. Not for two threads at once.
@@ -110,6 +111,11 @@ pub fn again() -> Option<[&'static Adapter; 2]> {
     Some([old, new])
 }
 impl Adapter {
+    /// One that was never connected, of which little is known.
+    fn unconnected() -> Adapter {
+        let (v4, limits) = (([0; 4], 0), Limits::read());
+        Adapter { name: String::new(), on: false, epoch: 0, v4, gate4: [0; 4], v6: vec![], gate6: None, mtu: 1500, speed: None, limits }
+    }
     /// What it has become, if the host now has `found`.
     fn then(&self, found: Option<Adapter>) -> Adapter {
         let Some(mut new) = found else { return Adapter { on: false, ..self.clone() } };
@@ -242,17 +248,15 @@ pub fn guid() -> String {
 pub fn settings(a: &Adapter) -> Vec<(String, Vec<(&'static str, Setting)>)> {
     let ip = |a: [u8; 4]| Ipv4Addr::from(a).to_string();
     let mask = u32::MAX.checked_shl(32 - u32::from(a.v4.1)).unwrap_or(0);
+    let mut own = vec![("EnableDHCP", Setting::Number(0)), ("NameServer", Setting::Text(ip(RESOLVER)))];
+    // As long as it was never connected it has none.
+    if a.v4.0 != [0; 4] {
+        own.push(("IPAddress", Setting::List(ip(a.v4.0))));
+        own.push(("SubnetMask", Setting::List(ip(mask.to_be_bytes()))));
+        own.push(("DefaultGateway", Setting::List(ip(a.gate4))));
+    }
     vec![
-        (
-            format!(r"Tcpip\Parameters\Interfaces\{}", guid()),
-            vec![
-                ("EnableDHCP", Setting::Number(0)),
-                ("IPAddress", Setting::List(ip(a.v4.0))),
-                ("SubnetMask", Setting::List(ip(mask.to_be_bytes()))),
-                ("DefaultGateway", Setting::List(ip(a.gate4))),
-                ("NameServer", Setting::Text(ip(RESOLVER))),
-            ],
-        ),
+        (format!(r"Tcpip\Parameters\Interfaces\{}", guid()), own),
         (format!(r"Tcpip6\Parameters\Interfaces\{}", guid()), vec![("EnableDHCP", Setting::Number(0))]),
         // From here others get to the first one.
         (
@@ -292,6 +296,11 @@ pub mod tests {
         let other = Adapter { name: "e1".into(), v4: ([10, 2, 0, 1], 24), ..one() };
         assert_eq!(a.then(Some(other.clone())), Adapter { epoch: 1, ..other });
         assert_eq!(a.then(Some(Adapter { mtu: 1300, ..one() })).epoch, 0);
+        // The host is offline when the system starts.
+        let first = Adapter::unconnected();
+        assert_eq!((first.on, settings(&first)[0].1.len()), (false, 2));
+        let later = first.then(Some(one()));
+        assert_eq!((later.on, later.epoch, settings(&later)[0].1.len()), (true, 1, 5));
     }
 
     #[test]

@@ -51,6 +51,8 @@ API int GetQueuedCompletionStatus(H, U32 *, S *, OV **, U32);
 API int NtSetInformationFile(H, void *, const void *, U32, U32);
 API int CloseHandle(H);
 API const W *GetCommandLineW(void);
+API H CreateFileW(const W *, U32, U32, void *, U32, U32, H);
+API void Sleep(U32);
 API H LoadLibraryExW(const W *, H, U32);
 API void *GetProcAddress(H, const char *);
 
@@ -470,6 +472,54 @@ static void adapters(void) {
   ((U32 *)row)[2] = index; IS(CALL(GetIfEntry2, row), 0); IS(((U32 *)row)[0x464 / 4], 1500); IS(((U32 *)row)[0x468 / 4], 6); IS(((U32 *)row)[0x484 / 4], 1);
 }
 
+// Echoes of this machine and of the other one, which the system itself asks for through a service.
+static void echoes(void) {
+  static const W dll[] = u"iphlpapi.dll"; static U64 answer[64]; static const unsigned char near[4] = {127, 0, 0, 1}, own[4] = {10, 0, 0, 2}, far[4] = {10, 0, 0, 1}, none[4] = {10, 0, 0, 77};
+  H l = LoadLibraryExW(dll, 0, 0x800); if (!l) { text("  no library\n"); return; }
+  H h = ((H (*)(void))GetProcAddress(l, "IcmpCreateFile"))(); IS(h != (H)NONE, 1);
+  // Of an answer: who gave it, how it went, and how much came back.
+#define ECHO(a, n) (IS(CALL(IcmpSendEcho, h, *(U32 *)a, answer, n, 0, answer + 32, 256, 3000), 1), IS(((U32 *)(answer + 32))[0], *(U32 *)a), IS(((U32 *)(answer + 32))[1], 0), IS(((W *)(answer + 32))[6], n))
+  ECHO(near, 32); ECHO(own, 32); ECHO(far, 32); ECHO(far, 0);
+  IS(CALL(IcmpSendEcho, h, *(U32 *)none, answer, 32, 0, answer + 32, 256, 500), 0); IS(WSAGetLastError(), 11010);
+  IS(CALL(IcmpCloseHandle, h), 1);
+}
+
+// The network of the host changes while programs look. It does so when this one says so, by a file.
+// What is told of the addresses 10.0.0.2 and 10.0.0.3 is counted: that they are there, and gone.
+static int came[2], went[2];
+static void told(void *c, const unsigned char *row, U32 kind) {
+  if (!row || row[4] != 10 || row[7] < 2 || row[7] > 3) return;
+  if (kind == 1) __atomic_add_fetch(&came[row[7] - 2], 1, 5); if (kind == 2) __atomic_add_fetch(&went[row[7] - 2], 1, 5);
+}
+static void step(char n) {
+  W name[] = u"C:\\step0"; name[7] = n; H f = CreateFileW(name, 0x40000000, 7, 0, 2, 0, 0); IS(f != (H)NONE, 1); CloseHandle(f);
+}
+static void reaches(int own) {
+  IN4 a = {2, swap(80), {10, 0, 0, 1}}, b; S c = tcp(); char t[8]; int n = sizeof b;
+  // Its neighbours the host still reaches.
+  if (!own) { a.ip[0] = 11; FAILS(connect(c, &a, sizeof a), 10051); closesocket(c); return; }
+  IS(connect(c, &a, sizeof a), 0); IS(send(c, "here", 4, 0), 4); IS(recv(c, t, 8, 0), 4); IS(getsockname(c, &b, &n), 0); IS(b.ip[3], own); closesocket(c);
+}
+static void changes(void) {
+  static const W dll[] = u"iphlpapi.dll"; static U64 all[2048]; static OV o[2]; static EVENTS e; H l = LoadLibraryExW(dll, 0, 0x800), h = 0, d = 0; U32 n;
+  S s = tcp(), q = tcp(); H v = CreateEventW(0, 0, 0, 0); o[0].event = CreateEventW(0, 0, 0, 0); o[1].event = CreateEventW(0, 0, 0, 0);
+  // Whether the adapter is connected, and that there is one in any case.
+#define STATE(x) if (l) { U32 size = sizeof all; IS(CALL(GetAdaptersAddresses, 0, 0, 0, all, &size), 0); IS(((U32 *)all)[sizeof(S) == 8 ? 25 : 16], 6); IS(((U32 *)all)[sizeof(S) == 8 ? 26 : 17], x); }
+#define ASK() (FAILS(WSAIoctl(s, 0x28000017, 0, 0, 0, 0, &n, o, 0), 997), FAILS(WSAIoctl(q, 0x28000017, 0, 0, 0, 0, &n, 0, 0), 10035)); if (l) IS(CALL(NotifyAddrChange, &d, o + 1), 997)
+#define TOLD() IS(WaitForSingleObject(o[0].event, 5000), 0); IS(WaitForSingleObject(v, 5000), 0); IS(WSAEnumNetworkEvents(q, v, &e), 0); IS(e.events, 1 << 9); IS(e.codes[9], 0); if (l) IS(WaitForSingleObject(o[1].event, 5000), 0); Sleep(700)
+#define COUNTS(a, b, c, d) if (l) IS(came[0], a), IS(went[0], b), IS(came[1], c), IS(went[1], d)
+  IS(WSAEventSelect(q, v, 1 << 9), 0); if (l) IS(CALL(NotifyUnicastIpAddressChange, 2, told, 0, 0, &h), 0);
+  STATE(2); reaches(0); ASK(); IS(WaitForSingleObject(o[0].event, 300), 258);
+  // A way to others, another address, no way, and one again.
+  step('1'); TOLD(); COUNTS(1, 0, 0, 0); STATE(1); reaches(2); ASK();
+  step('2'); TOLD(); COUNTS(1, 1, 1, 0); STATE(1); reaches(3); ASK();
+  step('3'); TOLD(); COUNTS(1, 1, 1, 1); STATE(2); reaches(0); ASK();
+  step('4'); TOLD(); COUNTS(1, 1, 2, 1); STATE(1); reaches(3);
+  // Who has enough of waiting is told so.
+  if (l) { IS(CALL(NotifyAddrChange, &d, o + 1), 997); IS(CALL(CancelIPChangeNotify, o + 1), 1); IS(o[1].status, 0xC0000120); IS(CALL(CancelMibChangeNotify2, h), 0); }
+  closesocket(s); closesocket(q);
+}
+
 // What others see of sockets: rows of state, own address and port, the others', and the process.
 static int seen(H l, int kind, U32 state, W port, W other) {
   static U32 t[4096]; U32 size = sizeof t, n = 0;
@@ -556,7 +606,7 @@ void start(void) {
   IS(WSAStartup(0x202, data), 0);
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
-  if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); } else {
+  if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); RUN(echoes); } else if (*w == 'r') { RUN(changes); } else {
   RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(tables); RUN(version6); RUN(options); RUN(speed);
 #ifdef _WIN64
   RUN(filters);

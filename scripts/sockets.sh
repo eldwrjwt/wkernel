@@ -69,7 +69,12 @@ address(b"lo", 127, 0, 0, 1); address(b"e0", 10, 0, 0, 2); address(b"e0:1", 169,
 os.write(up[1], b"1"); os.read(ready[0], 1)
 # The way to all others, and who knows their names.
 at = lambda *a: struct.pack("HH4s8x", 2, 0, bytes(a))
-fcntl.ioctl(socket.socket(), 0x890B, struct.pack("8x16s16s16sH62x", at(0, 0, 0, 0), at(10, 0, 0, 1), at(0, 0, 0, 0), 3))
+def way(code=0x890B):
+    try: fcntl.ioctl(socket.socket(), code, struct.pack("8x16s16s16sH62x", at(0, 0, 0, 0), at(10, 0, 0, 1), at(0, 0, 0, 0), 3))
+    except FileExistsError: pass  # it has outlived another address
+# In the last run there is none at first, and things change when the guest says so.
+steps = sys.argv[1:] and [way, lambda: (address(b"e0", 10, 0, 0, 3), way()), lambda: way(0x890C), way]
+if not steps: way()
 threading.Thread(target=serve, daemon=True).start()
 threading.Thread(target=serve, args=("127.0.0.11", 53), daemon=True).start()
 # What guests are to be refused is there.
@@ -79,6 +84,9 @@ for a in "10.0.0.1", "10.0.0.2", "169.254.169.254":
         except OSError: time.sleep(0.1)
     else: print(a, "does not answer")
 print("machines are up", flush=True)
+for n, do in enumerate(steps, 1):
+    while not os.path.exists(f"up/step{n}"): time.sleep(0.1)
+    do()
 time.sleep(100)
 E
 echo nameserver 127.0.0.11 > resolv.conf
@@ -113,4 +121,5 @@ set bad=1
 E
 sed -i 's/$/\r/' tls.cmd
 cp tls.cmd good.pem old.pem up/
-unshare -Urmn --kill-child bash -c 'mount --bind resolv.conf /etc/resolv.conf && { python3 -I machines.py & sleep 4; run --net --run "C:\\Windows\\System32\\cmd.exe /c C:\\sockets.exe net& C:\\tls.cmd"; kill %1; }' || true
+unshare -Urmn --kill-child bash -c 'mount --bind resolv.conf /etc/resolv.conf && echo 0 0 > /proc/sys/net/ipv4/ping_group_range && { python3 -I machines.py & sleep 4; run --net --run "C:\\Windows\\System32\\cmd.exe /c C:\\sockets.exe net& C:\\tls.cmd"; kill %1; }' || true
+unshare -Urmn --kill-child bash -c '{ python3 -I machines.py later & sleep 4; run --net --run "C:\\sockets.exe later"; kill %1; }' || true
