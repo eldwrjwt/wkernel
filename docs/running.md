@@ -125,12 +125,15 @@ does and `shutdown /r`, the code is 75, and `boot.sh` starts `wkernel` once more
 until Windows or the host ends it for good. `window.sh` then opens a new window.
 
 When the host kills a process of Windows, the log says which one. If Windows cannot go on without it, the exit code is
-79; which ones it needs, Windows says itself (`ProcessBreakOnTermination`). If one of these ends without that, where
-a PC shows a blue screen with `CRITICAL_PROCESS_DIED`, the log names it and the code is 80. A host does that when it is out of memory, and Android also when apps have more than 32 processes of their own,
-of which a desktop needs some 80. That can be switched off in Android's developer options (*Disable child process
-restrictions*), or before Android 14 by `adb shell settings put global settings_enable_monitor_phantom_procs false`.
+79; which ones it needs, Windows says itself (`ProcessBreakOnTermination`). A host kills processes when it is out of
+memory, and Android also when apps have more than 32 of their own, of which a desktop needs some 80. That can be
+switched off in Android's developer options (*Disable child process restrictions*), or before Android 14 by
+`adb shell settings put global settings_enable_monitor_phantom_procs false`.
 It is fewer processes, some 65, when services share them, as Windows has it on computers with little memory: with
 `--set 'SYSTEM\ControlSet001\Control\SvcHostSplitThresholdInKB=67108864'`, a limit above what the host has.
+
+If a process that Windows needs ends by itself, where a PC shows a blue screen with `CRITICAL_PROCESS_DIED`, the log
+names it and the exit code is 80.
 
 `boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`: it starts `wkernel --root DIR --changes
 STATE`, and paths in the options count from `STATE`. Several systems can have the same `DIR` at once, each
