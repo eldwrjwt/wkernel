@@ -25,7 +25,7 @@ all | while read -r t root; do
   opts=; [ $t$arch != restarm64 ] || opts=--slow
   OPTS="${OPTS:-} $opts" TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :
   # Each part says how it went; one that hangs says nothing.
-  case $t in sockets) parts=2;; narrow) parts=5;; *) parts=1;; esac
+  case $t in sockets) parts=2;; narrow) parts=7;; *) parts=1;; esac
   if grep -a 'FAILED' "$out/$t.txt" || [ "$(grep -ao 'all passed' "$out/$t.txt" | wc -l)" -lt $parts ]; then echo "$t: failed, see $out/$t.txt"; exit 1; fi
   echo "$t: passed"
 done

@@ -538,6 +538,7 @@ pub fn dispatch(cx: &mut Cx, n: u32) -> bool {
             return true;
         }
     }
+    ps::flush_batch();
     // Nobody knows how many arguments there are, and the stack may end before the last.
     let mut a = [0u64; 20];
     for (i, a) in a.iter_mut().enumerate() {

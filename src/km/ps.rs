@@ -215,6 +215,8 @@ const WINDOWS: u64 = 2;
 const THREAD: u32 = 1;
 /// Asks for the atoms of the calling thread's window station.
 pub const GLOBAL_ATOMS: u32 = 2;
+/// Draws what the calling thread's gdi32 has collected in its TEB.
+const BATCH: u32 = 7;
 
 /// Calls win32k's callout. The first two words of `what` are for the kernel's own use.
 pub fn callout(kind: u32, what: &mut [u64]) -> Status {
@@ -226,6 +228,16 @@ pub fn callout(kind: u32, what: &mut [u64]) -> Status {
 }
 fn tell(kind: u32, of: u64, how: u64) -> Status {
     callout(kind, &mut [0, 0, of, how, 0, 0, 0, 0])
+}
+
+/// Has win32k do what gdi32 only noted in the TEB, so that the order of drawing holds: text and
+/// rectangles do not become a system call each. Every call to win32k begins with this, and every
+/// callback ends with it. Also empties the batch; a full one is never used again.
+pub fn flush_batch() {
+    const GDI_BATCH_COUNT: u64 = 0x1740;
+    if unsafe { vm::read::<u32>(thread().teb + GDI_BATCH_COUNT) } != 0 {
+        callout(BATCH, &mut [0; 2]);
+    }
 }
 
 /// Whether the signature of this process's program is one of Windows.
@@ -306,6 +318,7 @@ pub fn callback(number: u32, input: &[u8], output: *mut u64, out_len: *mut u32) 
         output.put(at);
         out_len.put(len);
     }
+    flush_batch();
     status
 }
 /// NtCallbackReturn. Comes back only if no callback is in progress.
