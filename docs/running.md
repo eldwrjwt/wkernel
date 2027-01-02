@@ -152,6 +152,7 @@ error, is in the guest's own event log, `Windows/System32/winevt/Logs/System.evt
     scripts/test.sh NANO OUT [CORE]
 
 runs the unit tests and then programs inside a guest. `NANO` and `CORE` are directories with Nano
-Server and Server Core for x64.
+Server and Server Core for x64. Devices, sessions and 32-bit programs are tested only with the latter,
+and 32-bit programs only if it has `Windows/SysWOW64`; `test.sh` says so when it leaves them out.
 
 `tests/arm64` runs them on an emulated ARM64 machine, see the README there.

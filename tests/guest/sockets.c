@@ -1,13 +1,13 @@
-// Sockets, through the system's own ws2_32.
+// Sockets, through the system's own ws2_32, for programs of 64 and of 32 bits.
 typedef void *H;
 typedef unsigned int U32;
 typedef unsigned long long U64;
 typedef unsigned short W;
-typedef U64 S;
+typedef __UINTPTR_TYPE__ S;
 typedef struct { W family, port; unsigned char ip[4]; char zero[8]; } IN4;
 typedef struct { W family, port; U32 flow; unsigned char ip[16]; U32 scope; } IN6;
 typedef struct { U32 len; char *buf; } BUF;
-typedef struct { U64 status, info; U64 offset; H event; } OV;
+typedef struct { S status, info; U64 offset; H event; } OV;
 typedef struct { U32 count; S list[4]; } SET;
 typedef struct { int sec, usec; } TV;
 typedef struct { U32 events; int codes[10]; } EVENTS;
@@ -41,11 +41,11 @@ API H GetStdHandle(U32);
 API int WriteFile(H, const void *, U32, U32 *, void *);
 API H CreateEventW(void *, int, int, const W *);
 API U32 WaitForSingleObject(H, U32);
-API H CreateThread(void *, U64, void *, void *, U32, U32 *);
+API H CreateThread(void *, S, void *, void *, U32, U32 *);
 API int QueryPerformanceCounter(U64 *);
 API void ExitProcess(U32);
-API H CreateIoCompletionPort(H, H, U64, U32);
-API int GetQueuedCompletionStatus(H, U32 *, U64 *, OV **, U32);
+API H CreateIoCompletionPort(H, H, S, U32);
+API int GetQueuedCompletionStatus(H, U32 *, S *, OV **, U32);
 API int CloseHandle(H);
 API const W *GetCommandLineW(void);
 
@@ -63,7 +63,7 @@ static void check(int line, long long got, long long want) {
   text(", error "); number(WSAGetLastError()); text("\n");
 }
 #define IS(a, b) check(__LINE__, (long long)(a), (long long)(b))
-#define FAILS(a, e) (check(__LINE__, (long long)(a), -1), check(__LINE__, WSAGetLastError(), e))
+#define FAILS(a, e) (check(__LINE__, (int)(a), -1), check(__LINE__, WSAGetLastError(), e))
 static W swap(W v) { return v << 8 | v >> 8; }
 static IN4 at(int a, int port) { IN4 n = {2, swap(port), {a, 0, 0, a == 127}}; return n; }
 static S tcp(void) { return WSASocketW(2, 1, 6, 0, 0, 1); }
@@ -137,7 +137,7 @@ static void events(void) {
 }
 
 static void overlapped(void) {
-  S c, s; char b[8], d[8]; BUF v[2] = {{2, b}, {8, d}}; U32 n, flags = 0; U64 key; OV o = {0}, *p;
+  S c, s; char b[8], d[8]; BUF v[2] = {{2, b}, {8, d}}; U32 n, flags = 0; S key; OV o = {0}, *p;
   pair(&c, &s); o.event = CreateEventW(0, 1, 0, 0);
   FAILS(WSARecv(s, v, 2, 0, &flags, &o, 0), 997); IS(WaitForSingleObject(o.event, 0), 258);
   IS(send(c, "12345", 5, 0), 5);
@@ -159,15 +159,15 @@ typedef void ADDRESSES(void *, U32, U32, U32, void **, int *, void **, int *);
 static void accept_ex(void) {
   static const U32 ids[2][4] = {{0xb5367df1, 0x11cfcbac, 0x8000ca95, 0x92a1485f}, {0xb5367df2, 0x11cfcbac, 0x8000ca95, 0x92a1485f}};
   ACCEPTEX *accept_to; ADDRESSES *addresses; U32 n; S l, c, s = tcp(), x; IN4 a = server(&l, 0), b, *p, *q; int m, k; char d[80], e[8];
-  IS(WSAIoctl(l, 0xC8000006, (void *)ids[0], 16, &accept_to, 8, &n, 0, 0), 0); IS(WSAIoctl(l, 0xC8000006, (void *)ids[1], 16, &addresses, 8, &n, 0, 0), 0);
-  U64 key; OV o = {0}, *r; H port = CreateIoCompletionPort((H)l, 0, 7, 0);
+  IS(WSAIoctl(l, 0xC8000006, (void *)ids[0], 16, &accept_to, sizeof accept_to, &n, 0, 0), 0); IS(WSAIoctl(l, 0xC8000006, (void *)ids[1], 16, &addresses, sizeof addresses, &n, 0, 0), 0);
+  S key; OV o = {0}, *r; H port = CreateIoCompletionPort((H)l, 0, 7, 0);
   // First with nobody there and no data wanted, as RPC does.
   IS(accept_to(l, s, d, 0, 32, 32, &n, &o), 0); IS(WSAGetLastError(), 997); FAILS(connect(s, &a, sizeof a), 10022);
   c = tcp(); IS(connect(c, &a, sizeof a), 0);
   IS(GetQueuedCompletionStatus(port, &n, &key, &r, 1000), 1); IS(n, 0); IS(r, &o);
   addresses(d, 0, 32, 32, (void **)&p, &m, (void **)&q, &k); IS(m, 16); IS(k, 16); IS(p->port, a.port);
   m = sizeof b; IS(getsockname(c, &b, &m), 0); IS(q->port, b.port);
-  IS(setsockopt(s, 0xFFFF, 0x700B, (char *)&l, 8), 0); IS(getpeername(s, &b, &m), 0); IS(b.port, q->port);
+  IS(setsockopt(s, 0xFFFF, 0x700B, (char *)&l, sizeof l), 0); IS(getpeername(s, &b, &m), 0); IS(b.port, q->port);
   IS(send(c, "ab", 2, 0), 2); IS(recv(s, e, 8, 0), 2); closesocket(c); closesocket(s);
   // Then with data, which comes later than the connection.
   s = tcp(); o = (OV){0}; IS(accept_to(l, s, d, 8, 32, 32, &n, &o), 0);
@@ -189,6 +189,7 @@ static void datagrams(void) {
   closesocket(x); closesocket(y);
 }
 
+#ifdef _WIN64
 // As the filtering engine, with a token for its service, gives the kernel filters.
 typedef struct { void *sid; U64 attributes; } WHO;
 typedef struct { W len, max; const W *s; } NAME;
@@ -313,6 +314,7 @@ static void filters(void) {
   // All of it goes with the engine.
   IS(NtClose(h), 0); IS(listen(x, 5), 0); closesocket(x);
 }
+#endif
 
 static void version6(void) {
   S l = WSASocketW(23, 1, 6, 0, 0, 1), c = WSASocketW(23, 1, 6, 0, 0, 1), s; IN6 a = {23}, b; int n = sizeof a; U32 v = 0;
@@ -388,7 +390,11 @@ void start(void) {
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
   if (*w == 't') { RUN(outside); } else {
-  RUN(streams); RUN(errors); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(filters); RUN(speed); }
+  RUN(streams); RUN(errors); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(datagrams); RUN(version6); RUN(options); RUN(speed);
+#ifdef _WIN64
+  RUN(filters);
+#endif
+  }
   if (bad) number(bad), text(" FAILED\n"); else text("all passed\n");
   ExitProcess(bad);
 }

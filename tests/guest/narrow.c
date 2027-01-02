@@ -32,6 +32,7 @@ NT NtCreateKey(H *, U32, OA *, U32, void *, U32, U32 *);
 NT NtSetValueKey(H, USTR *, U32, U32, const void *, U32);
 NT NtDeleteKey(H);
 NT NtNotifyChangeKey(H, H, void *, void *, IOSB *, U32, B, void *, U32, B);
+NT NtNotifyChangeMultipleKeys(H, U32, OA *, H, void *, void *, IOSB *, U32, B, void *, U32, B);
 NT NtClose(H);
 NT NtReadVirtualMemory(H, void *, void *, U32, U32 *);
 NT NtQueryInformationProcess(H, U32, void *, U32, U32 *);
@@ -248,12 +249,17 @@ static void key(void) {
   W path[] = L"\\Registry\\Machine\\narrow";
   USTR n = {sizeof path - 2, sizeof path, path}, value = {0, 0, path};
   OA oa = {sizeof oa, 0, &n, 0x40};
+  // The other key has to be in another hive.
+  W users[] = L"\\Registry\\User";
+  USTR u = {sizeof users - 2, sizeof users, users};
+  OA other = {sizeof other, 0, &u, 0x40};
   U32 size = 4096;
   long long now = 0;
   equal("a key", NtCreateKey(&key, 0xF003F, &oa, 0, 0, 1, 0), 0);
   NtCreateEvent(&event, 0x1F0003, 0, 1, 0);
-  for (U32 i = 0; i < 2; i++) {
-    equal("it is watched", NtNotifyChangeKey(key, event, 0, 0, io, 4, 0, 0, 0, 1), 0x103);
+  for (U32 i = 0; i < 4; i++) {
+    if (i < 2) equal("it is watched", NtNotifyChangeKey(key, event, 0, 0, io, 4, 0, 0, 0, 1), 0x103);
+    else equal("two are watched", NtNotifyChangeMultipleKeys(key, 1, &other, event, 0, 0, io, 4, 0, 0, 0, 1), 0x103);
     equal("nothing has happened", NtWaitForSingleObject(event, 0, &now), 0x102);
     equal("a change", NtSetValueKey(key, &value, 0, 4, &i, 4), 0);
     equal("is told of", NtWaitForSingleObject(event, 0, &now), 0);
@@ -337,5 +343,6 @@ void __stdcall start(void) {
   events();
   child();
   say("32-bit code: %u checks, %u failed\n", done, bad, 0);
+  if (!bad) say("all passed\n", 0, 0, 0);
   NtTerminateProcess(ME, bad);
 }

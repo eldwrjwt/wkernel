@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds everything and runs the tests: $1 is a directory with Nano Server (x64) as drive C:, $2 a new
-# directory for what is built, and $3, if given, one with Server Core, for devices and sessions.
+# directory for what is built, and $3, if given, one with Server Core, for devices, sessions and
+# 32-bit programs.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); nano=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); core=${3:+$(realpath "$3")}
 cd "$here"; exe=target/debug/wkernel
@@ -13,13 +14,16 @@ scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/termi
 all() {
   for t in jobs devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes handles locks sockets; do echo "$t $nano"; done
   [ -z "$core" ] || for t in devices sessions; do echo "$t $core"; done
+  # Nano Server has no 32-bit part, and Server Core may be without.
+  if [ -e "$core/Windows/SysWOW64/ntdll.dll" ]; then echo "narrow $core"
+  else echo "narrow: skipped, no Server Core with SysWOW64 was given" >&2; fi
 }
 all | while read -r t root; do
   # They start a whole system and tell on its console how it went.
   case $t in devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|handles|locks) script=jobs;; sessions) script=devices;; *) script=$t;; esac
   TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :
   # Each part says how it went; one that hangs says nothing.
-  parts=1; [ $t != sockets ] || parts=2
+  case $t in sockets) parts=2;; narrow) parts=4;; *) parts=1;; esac
   if grep -a 'FAILED' "$out/$t.txt" || [ "$(grep -ao 'all passed' "$out/$t.txt" | wc -l)" -lt $parts ]; then echo "$t: failed, see $out/$t.txt"; exit 1; fi
   echo "$t: passed"
 done
