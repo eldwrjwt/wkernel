@@ -104,6 +104,8 @@ pub struct Kernel {
     pub gpu: crate::gpu::owned::State,
     pub gpu_shares: crate::gpu::share::State,
     pub gpu_time: crate::gpu::time::State,
+    /// Windows has asked for the end of the system.
+    halting: AtomicBool,
 }
 
 static KERNEL: AtomicPtr<Kernel> = AtomicPtr::new(null_mut());
@@ -144,6 +146,8 @@ pub struct Process {
     /// The innermost job it is in, which it holds.
     pub job: Mutex<Option<ObjId>>,
     pub vm: Mutex<Vm>,
+    /// ProcessBreakOnTermination: Windows cannot be without it.
+    pub critical: AtomicBool,
     /// How many of its jobs are frozen. Changed with the tables locked.
     pub frozen: AtomicU32,
     /// It has asked for memory whose writes are watched, which few do.
@@ -273,6 +277,8 @@ pub struct Thread {
     pub outside: AtomicU32,
     /// Its stack is in use by a thread of another process.
     pub away: AtomicU32,
+    /// ThreadBreakOnTermination: Windows cannot be without it.
+    pub critical: AtomicBool,
 }
 
 static ME: AtomicPtr<Arc<Process>> = AtomicPtr::new(null_mut());
@@ -605,6 +611,7 @@ pub fn spawn(mut plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         id: OnceLock::new(),
         job: Mutex::default(),
         vm: Mutex::default(),
+        critical: AtomicBool::new(plan.system),
         frozen: AtomicU32::new(0),
         watches: AtomicBool::new(false),
         exe: plan.exe.clone(),
@@ -859,12 +866,13 @@ fn killed(wait_status: i32) -> bool {
     libc::WIFSIGNALED(wait_status) && libc::WTERMSIG(wait_status) == libc::SIGKILL
 }
 
-/// Frees what a process that is gone from the host had.
-fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
+/// Frees what a process that is gone from the host had. The result is the exit code of the system if that
+/// cannot go on.
+fn bury(host: u32, wait_status: i32, used: &libc::rusage) -> Option<i32> {
     crate::stack::reclaim(host);
     crate::nt::section::process_gone(host);
     let mut t = tables();
-    let Some(p) = t.processes.values().find(|p| p.host.load(Acquire) == host).cloned() else { return };
+    let Some(p) = t.processes.values().find(|p| p.host.load(Acquire) == host).cloned() else { return None };
     if killed(wait_status) {
         say!(
             "wkernel: process {:x} {} got SIGKILL, and not from wkernel: the host may be out of memory, or let an app have only so many processes, as Android does",
@@ -929,8 +937,24 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     t.unref(id);
     drop(t);
     crate::nt::apphive::settle();
+    let critical = p.critical.load(Acquire) || gone.iter().any(|g| g.1.critical.load(Acquire));
+    if !critical || kernel().halting.load(Acquire) {
+        return None;
+    }
+    say!("wkernel: Windows cannot go on without process {:x} {}, which ended with {code:#x}", p.pid, p.path);
+    Some(if killed(wait_status) { KILLED } else { DIED })
 }
 
+/// A thread ends by itself, and Windows may not be able to go on without it.
+pub fn missed(th: &Thread, code: u32) {
+    if th.critical.load(Acquire) && !kernel().halting.load(Acquire) {
+        let (tid, pid) = (th.tid, th.pid);
+        kernel().later(move || {
+            say!("wkernel: Windows cannot go on without thread {tid:x} of process {pid:x}, which ended with {code:#x}");
+            leave(DIED)
+        });
+    }
+}
 pub fn end_thread(t: &mut Tables, th: &Thread, code: u32) {
     if t.threads.remove(&th.tid).is_none() {
         return;
@@ -956,12 +980,15 @@ impl Kernel {
 const AGAIN: i32 = 75;
 /// And when the host has killed a process that Windows cannot be without.
 const KILLED: i32 = 79;
+/// And when such a process, or a thread, has ended by itself: where Windows stops with CRITICAL_PROCESS_DIED.
+const DIED: i32 = 80;
 
 /// Whether the host wants the system to end, which is then not to come again. Of the first process.
 static UNWANTED: AtomicBool = AtomicBool::new(false);
 
 /// Ends the system, which wants to be started again or not.
 pub fn halt(again: bool) {
+    kernel().halting.store(true, Release);
     kernel().later(move || leave(if again && !UNWANTED.load(SeqCst) { AGAIN } else { 0 }));
 }
 
@@ -970,7 +997,7 @@ pub fn halt(again: bool) {
 fn told(code: u32) -> i32 {
     match code & 0xFF {
         0 if code != 0 => 255,
-        low if code > 0xFF && [AGAIN, KILLED].contains(&(low as i32)) => 255,
+        low if code > 0xFF && [AGAIN, KILLED, DIED].contains(&(low as i32)) => 255,
         low => low as i32,
     }
 }
@@ -1129,6 +1156,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         gpu: Default::default(),
         gpu_shares: Default::default(),
         gpu_time: Default::default(),
+        halting: Default::default(),
     };
     BEGAN.store(host_time(), Relaxed);
     KERNEL.store(Box::into_raw(Box::new(k)), Release);
@@ -1157,14 +1185,11 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
                 continue;
             }
             lost |= killed(status);
-            let system = tables().processes.get(&4).map_or(0, |p| p.host.load(Acquire));
             crate::gpu::owned::buried(host as u32);
-            if let Err(s) = guarded(|| bury(host as u32, status, &used)) {
-                say!("wkernel: cannot clean up after host process {host}: {s:#x}");
-            }
-            // Without the system process the drivers have no threads.
-            if system == host as u32 && lost {
-                leave(KILLED);
+            match guarded(|| bury(host as u32, status, &used)) {
+                Ok(None) => {}
+                Ok(Some(code)) => leave(code),
+                Err(s) => say!("wkernel: cannot clean up after host process {host}: {s:#x}"),
             }
             if !followed.alive() {
                 // Everything else goes with this process.
@@ -1180,6 +1205,6 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
 mod tests {
     #[test]
     fn only_the_system_asks_for_another_start() {
-        assert_eq!([0, 1, 75, 255, 256, 0xC000_0005, 0xC000_004B, 0xC000_004F].map(super::told), [0, 1, 75, 255, 255, 5, 255, 255]);
+        assert_eq!([0, 1, 75, 255, 256, 0xC000_0005, 0xC000_004B, 0xC000_004F, 0xC000_0050].map(super::told), [0, 1, 75, 255, 255, 5, 255, 255, 255]);
     }
 }

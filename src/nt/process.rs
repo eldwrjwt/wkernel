@@ -234,6 +234,10 @@ pub const TABLE: &[(&str, Handler)] = &[
                 crate::km::session_changed(&p);
             }
             0x53 if cx.a(0) as i64 == -1 && super::hybrid::translates() => super::hybrid::code_writes(cx.a(2), cx.d(3), false)?,
+            29 => {
+                super::token::demand(super::token::SE_DEBUG)?;
+                p.critical.store(cx.at::<u32>(2)? != 0, Release);
+            }
             52 => {
                 let [policy, flags]: [u32; 2] = cx.at(2)?;
                 if !p.is_me() && policy != super::policy::NO_NEW_CODE {
@@ -320,7 +324,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // Sequence number: identifiers are never used twice.
         92 => b.q(p.pid.into()),
         30 => return Err(0xC000_0353),
-        12 | 29 => b.d(0),
+        12 => b.d(0),
+        29 => b.d(p.critical.load(Acquire).into()),
         31 => b.d(1),
         18 => b.b(0).b(2),
         20 => b.d(tables().count(p.pid)),

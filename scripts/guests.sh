@@ -9,7 +9,7 @@ mkdir -p "$out"
 llvm-dlltool -m $m -d "$out/ntdll.def" -l "$out/ntdll.lib"
 cflags="--target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -fasynchronous-unwind-tables -mno-stack-arg-probe"
 "$here/scripts/bare.sh" "$out" $arch
-names="hello bench pipes load faults entry system tokens unwind access names sandbox files ends"; if [ $arch = x64 ]; then names="$names pku"; fi
+names="hello bench pipes load faults entry system tokens unwind access names sandbox files ends critical"; if [ $arch = x64 ]; then names="$names pku"; fi
 names="$names contend"
 for n in $names; do
   clang $cflags -c "$here/tests/guest/$n.c" -o "$out/$n.obj"

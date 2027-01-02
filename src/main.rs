@@ -121,7 +121,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
   PROGRAM     a Windows path (C:\\...) or a host path; the whole system, which is
               C:\\Windows\\System32\\smss.exe, if there is none
 The exit code is 0 when Windows was shut down, 75 when it wants to be started again, 79 when it could
-not go on because somebody else killed processes of it, and otherwise that of PROGRAM";
+not go on because somebody else killed processes of it, 80 when one that it needs ended by itself, and
+otherwise that of PROGRAM";
 
 pub struct Options {
     pub root: PathBuf,

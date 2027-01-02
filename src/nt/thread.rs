@@ -132,6 +132,11 @@ pub const TABLE: &[(&str, Handler)] = &[
                     *t.context.lock() = Some((c, true));
                 }
             }
+            18 => {
+                let t = target(cx.a(0), right::SET_INFORMATION)?;
+                super::token::demand(super::token::SE_DEBUG)?;
+                t.critical.store(cx.at::<u32>(2)? != 0, Release);
+            }
             48 if cx.a(0) as i64 == -2 && hybrid::translates() => hybrid::code_writes(cx.a(2), cx.d(3), true)?,
             42 if cx.a(0) as i64 != -2 => return Err(INVALID_PARAMETER),
             42 if cx.d(3) != 4 => return Err(INFO_LENGTH_MISMATCH),
@@ -192,8 +197,9 @@ pub const TABLE: &[(&str, Handler)] = &[
             12 => b.d(u32::from(me().live.load(Acquire) == 1)),
             20 => b.d(u32::from(exit != RUNNING)),
             35 => b.d(suspensions(&t)),
-            // Priority boost, I/O pending, break on termination, priorities, hidden, name.
-            14 | 16 | 18 | 17 | 22 | 24 | 25 => b.d(0),
+            // Priority boost, I/O pending, priorities, hidden, name.
+            18 => b.d(t.critical.load(Acquire).into()),
+            14 | 16 | 17 | 22 | 24 | 25 => b.d(0),
             // Cycles: in all, and since it runs.
             23 => {
                 let n = if exit == RUNNING { usage::cycles(t.host.load(Acquire), true) } else { 0 };
@@ -638,6 +644,7 @@ fn end_step(step: u32, last: bool, code: u32) {
             let mut used: libc::rusage = unsafe { std::mem::zeroed() };
             unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut used) };
             *t.used.lock() = usage::at_end(&used);
+            kernel::missed(t, code);
             kernel::end_thread(&mut tables(), t, code);
             // A process that has ended its other threads still takes locks they waited for, and
             // the lists of those who wait lie on their stacks.
