@@ -154,9 +154,27 @@ fn settings(r: &mut Registry) {
 
 /// How the network adapter is set up, if there is one. It is found anew at every start.
 fn network(r: &mut Registry) {
-    use super::adapter::{Setting::*, settings};
+    if let Some(a) = super::adapter::adapter() {
+        set_up(r, &super::adapter::settings(a));
+    }
+}
+/// The same, after the host's network has changed. What is as before is left as others may have
+/// changed it.
+pub fn network_changed(how: [&super::adapter::Adapter; 2]) {
+    // If it is not there yet, it will have how it is now.
+    if kernel().registry.read().is_none() {
+        return;
+    }
+    let [old, mut new] = how.map(super::adapter::settings);
+    for ((_, now), (_, before)) in new.iter_mut().zip(old) {
+        now.retain(|v| !before.contains(v));
+    }
+    set_up(&mut registry(), &new);
+}
+fn set_up(r: &mut Registry, all: &[(String, Vec<(&'static str, super::adapter::Setting)>)]) {
+    use super::adapter::Setting::*;
     let text = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-    for (key, values) in settings() {
+    for (key, values) in all {
         let key = format!(r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\{key}");
         let made = r.create_key(None, &utf16(&key), &CreateOptions { volatile: true, ..Default::default() });
         let Ok((k, _)) = made else {
@@ -166,8 +184,8 @@ fn network(r: &mut Registry) {
         for (name, v) in values {
             let (kind, data) = match v {
                 Number(n) => (4, n.to_le_bytes().to_vec()),
-                Text(s) => (1, text(&s)),
-                List(s) => (7, text(&(s + "\0"))),
+                Text(s) => (1, text(s)),
+                List(s) => (7, text(&format!("{s}\0"))),
             };
             let _ = r.set_value(k, &utf16(name), kind, &data);
         }

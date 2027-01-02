@@ -5,7 +5,10 @@
 //! process calls it, so that nobody else ever waits for it: whoever changes something leaves a note
 //! here and goes on. Without wishes there are neither notes nor the thread.
 use super::{
-    alpc, echo, nsi,
+    alpc,
+    echo,
+    io::{self, Device, Request},
+    nsi,
     rpc::{Binding, Interface, Parameters},
     token::sid,
 };
@@ -16,7 +19,10 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
+    },
     time::{Duration, Instant},
 };
 
@@ -79,6 +85,8 @@ impl Wish {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Changed = 0,
+    Added = 1,
+    Deleted = 2,
 }
 
 /// Something to tell. What the row says now is looked up when it is told.
@@ -90,6 +98,13 @@ struct Note {
     kind: Kind,
     /// What is said instead of a row that is kept. It is only said once.
     says: Option<Vec<u8>>,
+}
+
+impl Note {
+    /// Whether they are about the same row.
+    fn like(&self, o: &Note) -> bool {
+        (self.module, self.table, &self.key) == (o.module, o.table, &o.key) && self.says.is_none() && o.says.is_none()
+    }
 }
 
 /// What is known of the service that registers.
@@ -110,10 +125,25 @@ impl State {
         self.wishes.clear();
         self.notes.clear();
     }
+    /// Keeps a note, and as few of a row as say the same: the last one is always how it is now.
+    fn note(&mut self, n: Note) {
+        let alike = |o: &Note| o.like(&n);
+        match n.kind {
+            // Who is told that it is there looks at it then.
+            Kind::Changed if self.notes.iter().any(|o| alike(o) && o.kind != Kind::Deleted) => return,
+            Kind::Changed => {}
+            Kind::Added => self.notes.retain(|o| !alike(o) || o.kind == Kind::Deleted),
+            Kind::Deleted => self.notes.retain(|o| !alike(o)),
+        }
+        self.notes.push_back(n);
+    }
 }
+
 #[derive(Default)]
 pub struct News {
     state: Mutex<State>,
+    /// Programs that wait for the next change of a table themselves.
+    waits: Mutex<Vec<(u32, u32, Arc<Request>)>>,
     /// How many wishes there are, for those who have something to tell.
     count: AtomicU64,
     bell: Bell,
@@ -150,16 +180,18 @@ impl News {
     /// Notes that a row has changed, for who wants to hear of it. Not to be called with a lock that
     /// reading the row takes.
     pub fn changed(&self, module: u32, table: u32, key: &[u8], kind: Kind) {
+        let waited = self.waits.lock().extract_if(.., |w| (w.0, w.1) == (module, table)).map(|w| w.2).collect::<Vec<_>>();
+        waited.iter().for_each(|r| _ = r.settle(SUCCESS, 0, &[]));
+        io::finish(waited);
         if self.count.load(Acquire) == 0 {
             return;
         }
         let n = Note { module, table, key: key.into(), kind, says: None };
         let mut s = self.state.lock();
-        // One that is not told yet will tell this as well.
-        if !s.wants(&n) || s.notes.contains(&n) {
+        if !s.wants(&n) {
             return;
         }
-        s.notes.push_back(n);
+        s.note(n);
         drop(s);
         self.bell.ring();
     }
@@ -197,9 +229,15 @@ impl News {
     /// Takes back a note that may not have arrived, unless the service is another one by now.
     fn again(&self, service: u32, n: Note) {
         let mut s = self.state.lock();
-        if s.service == service && !s.notes.contains(&n) {
+        let over = |o: &Note| o.like(&n) && (o.kind == n.kind || o.kind == Kind::Deleted);
+        if s.service == service && !s.notes.iter().any(over) {
             s.notes.push_front(n);
         }
+    }
+
+    /// Keeps a call until a row of the table changes in any way.
+    pub fn wait(&self, module: u32, table: u32, r: Arc<Request>) {
+        self.waits.lock().push((module, table, r));
     }
 
     /// A process has ended. Whether it was the service.
@@ -216,6 +254,27 @@ impl News {
         }
         false
     }
+}
+
+/// Keeps the calls that wait for the next change.
+pub struct Waits;
+impl Device for Waits {
+    fn withdraw(&self, r: &Arc<Request>, status: Status) -> Vec<Arc<Request>> {
+        let mut all = kernel().news.waits.lock();
+        let found: Vec<_> = all.extract_if(.., |w| Arc::ptr_eq(&w.2, r)).map(|w| w.2).collect();
+        found.iter().for_each(|r| _ = r.settle(status, 0, &[]));
+        found
+    }
+}
+/// Ends the calls of this process that were to put their result at `block`. Whether there was one.
+pub fn give_up(block: u64) -> bool {
+    let mut all = kernel().news.waits.lock();
+    let found: Vec<_> = all.extract_if(.., |w| w.2.mine() && w.2.block() == block).map(|w| w.2).collect();
+    found.iter().for_each(|r| _ = r.settle(CANCELLED, 0, &[]));
+    drop(all);
+    let any = !found.is_empty();
+    io::finish(found);
+    any
 }
 
 /// Sees to it that there is a thread that tells.
@@ -410,6 +469,27 @@ mod tests {
         let last = n.state.lock().wishes[0].0;
         n.remove(8, 0xEB00_4A00, 7, last).unwrap();
         assert_eq!(n.next(), None);
+    }
+    #[test]
+    fn rows_that_come_and_go() {
+        use Kind::*;
+        let n = News::default();
+        n.add(8, wish(7, 100)).unwrap();
+        let after = |kinds: &[Kind]| {
+            kinds.iter().for_each(|k| n.changed(0xEB00_4A00, 7, &[1], *k));
+            std::iter::from_fn(|| n.next()).map(|n| n.1.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(after(&[Added, Changed]), [Added]);
+        assert_eq!(after(&[Changed, Deleted]), [Deleted]);
+        assert_eq!(after(&[Deleted, Added, Changed]), [Deleted, Added]);
+        assert_eq!(after(&[Deleted, Added, Deleted]), [Deleted]);
+        assert_eq!(after(&[Changed, Deleted, Added, Deleted, Added]), [Deleted, Added]);
+        // It is gone before it could be said that it is there.
+        n.changed(0xEB00_4A00, 7, &[1], Added);
+        let (_, first) = n.next().unwrap();
+        n.changed(0xEB00_4A00, 7, &[1], Deleted);
+        n.again(8, first);
+        assert_eq!(after(&[]), [Deleted]);
     }
     #[test]
     fn what_the_service_is_sent() {

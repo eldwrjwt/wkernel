@@ -7,7 +7,7 @@
 //! What is for this machine itself is answered here, as all that the guests have of the network is.
 use super::{
     Blob,
-    adapter::{Limits, adapter},
+    adapter::{Limits, adapter, connected},
     afd::{self, NETWORK_UNREACHABLE},
     filters::{FROM_APP, FROM_NO_APP, LOOPBACK, Place},
     wfp::{End, Owner, Question},
@@ -137,7 +137,7 @@ fn module(v6: bool) -> u32 {
 /// The address of this system in its network.
 fn own(v6: bool) -> [u8; 16] {
     let mut a = [0; 16];
-    if let Some(o) = adapter() {
+    if let Some(o) = connected() {
         if v6 { a = o.v6.first().map_or(a, |o| o.0) } else { a[..4].copy_from_slice(&o.v4.0) }
     }
     a
@@ -173,7 +173,7 @@ pub fn send(v6: bool, key: &[u8], row: &[u8]) -> Result<()> {
         answer(me(), key, &r, o, &data);
         return Ok(());
     }
-    let Some(a) = adapter() else { return Err(NETWORK_UNREACHABLE) };
+    let Some(a) = connected() else { return Err(NETWORK_UNREACHABLE) };
     if afd::barred(&name) {
         return Err(NETWORK_UNREACHABLE);
     }

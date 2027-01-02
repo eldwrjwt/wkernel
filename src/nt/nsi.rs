@@ -9,6 +9,7 @@ use super::{
     adapter::{self, Adapter, Limits, adapter},
     afd::{self, LISTENS, Seen},
     echo,
+    io,
     narrow,
     news::{self, Kind, Wish},
     sddl,
@@ -21,7 +22,7 @@ use crate::{
     status::*,
     vm::{self, read},
 };
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 const PARAMETER: u32 = 0x12_0007;
 const SET_PARAMETER: u32 = 0x12_000B;
@@ -31,8 +32,9 @@ const ROWS: u32 = 0x12_001B;
 /// The service that tells of changes registers for news of a table. See [`news`].
 const REGISTER: u32 = 0x12_001F;
 const DEREGISTER: u32 = 0x12_0023;
-/// Waits for news without the service. Nobody was seen to ask that, and none ever come.
+/// Waits for the next change of a table, without the service, and gives up such a call.
 const WAIT: u32 = 0x12_003F;
+const GIVE_UP: u32 = 0x12_0040;
 /// The store of what is the case, and not of what is kept.
 const ACTIVE: u32 = 1;
 
@@ -181,6 +183,62 @@ pub fn changeable(module: u32, table: u32, key: &[u8]) -> Option<Vec<u8>> {
     all.into_iter().find(|r| r.0 == key).map(|r| r.1[0].clone())
 }
 
+/// What has happened to the rows of a table between two ways in which the adapter was.
+fn differences(module: u32, table: u32, [old, new]: [&Adapter; 2], kept: &[Kept; 2]) -> Vec<(Vec<u8>, Kind)> {
+    let [old, new] = [old, new].map(|a| rows(module, table, Some(a), kept));
+    let gone = old.iter().filter(|o| !new.iter().any(|n| n.0 == o.0)).map(|o| (o.0.clone(), Kind::Deleted));
+    let now = new.iter().filter_map(|n| match old.iter().find(|o| o.0 == n.0) {
+        None => Some((n.0.clone(), Kind::Added)),
+        Some(o) => (o.1 != n.1).then(|| (n.0.clone(), Kind::Changed)),
+    });
+    gone.chain(now).collect()
+}
+/// Tells who wants to know that the adapter is another than it was.
+pub fn changed(how: [&Adapter; 2]) {
+    let kept = *kernel().network.lock();
+    let of = |v| [PROTOCOL_INTERFACES, ADDRESSES, ROUTES].map(|t| (v, t));
+    let all = [(INTERFACES, ALL), (INTERFACES, SHORT)].into_iter().chain(of(VERSION_4)).chain(of(VERSION_6));
+    for (module, table) in all {
+        for (key, kind) in differences(module, table, how, &kept) {
+            kernel().news.changed(module, table, &key, kind);
+        }
+    }
+}
+
+/// Whether a request is for [`wait`]: the others never have to.
+pub fn waits(code: u32) -> bool {
+    matches!(code, WAIT | GIVE_UP)
+}
+/// Waits for the next change of a table, or gives up such a call.
+pub fn wait(cx: &mut Cx) -> Result<Status> {
+    let c = io::begin(cx)?;
+    let wide = narrow::pointer() == 8;
+    let given = bytes(cx.a(6), (cx.d(7) as usize).min(0x40));
+    let word = |at: usize| {
+        if wide {
+            given.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        } else {
+            given.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()).into())
+        }
+    };
+    let size = narrow::pointer() as usize;
+    if cx.d(5) == GIVE_UP {
+        // By the place of its result.
+        let found = word(0).is_some_and(news::give_up);
+        return c.end(cx, if found { Ok((SUCCESS, 0)) } else { Err(NOT_FOUND) });
+    }
+    let what = word(size).filter(|id| *id != 0).zip(word(2 * size));
+    let Some((id, table)) = what else { return c.end(cx, Err(INVALID_PARAMETER)) };
+    let (module, table) = (unsafe { read::<u32>(id + 8) }, table as u32);
+    note!("network store: waits for a change in module {module:x} table {table}");
+    c.run(cx, Arc::new(news::Waits), (0, 0), (None, false), |r| {
+        if let Some(r) = r {
+            kernel().news.wait(module, table, r.clone());
+        }
+        Err(PENDING)
+    })
+}
+
 /// The services of the network do, and who may set up the network.
 fn may_write() -> Result<()> {
     let d = sddl::parse("O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LS)(A;;FA;;;NS)(A;;FA;;;NO)")?;
@@ -205,6 +263,8 @@ fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &[Kept; 2]) ->
         (INTERFACES, BY_INDEX) => vec![(adapter::INDEX.to_le_bytes().to_vec(), [vec![], vec![], luid])],
         (VERSION_4, PROTOCOL_INTERFACES) => vec![(luid, protocol(a, &kept[0]))],
         (VERSION_6, PROTOCOL_INTERFACES) if !a.v6.is_empty() => vec![(luid, protocol(a, &kept[1]))],
+        // Without a connection neither leads anywhere.
+        (VERSION_4 | VERSION_6, ADDRESSES | ROUTES) if !a.on => vec![],
         (VERSION_4, ADDRESSES) => vec![([&luid[..], &a.v4.0].concat(), address(a.v4.1))],
         (VERSION_6, ADDRESSES) => a.v6.iter().map(|v| ([&luid[..], &v.0].concat(), address(v.1))).collect(),
         (VERSION_4, ROUTES) => routes(&[a.v4], Some(a.gate4)).iter().map(|r| r.row()).collect(),
@@ -269,8 +329,12 @@ fn and(b: Blob, more: &[u8]) -> Blob {
 }
 
 const ETHERNET: u16 = 6;
+/// Whether it is wanted, and whether it works, where 2 is for no.
 const UP: u32 = 1;
 const CONNECTED: u32 = 1;
+fn state(a: &Adapter) -> u32 {
+    if a.on { UP } else { 2 }
+}
 /// What the speed is when nobody knows it.
 const UNKNOWN: u64 = u64::MAX;
 
@@ -289,15 +353,15 @@ fn interface(a: &Adapter) -> Row {
     let speed = a.speed.unwrap_or(UNKNOWN);
     let b = text(Blob::default().at(0x10).d(UP), adapter::NAME, 0x204);
     let changeable = hardware(b).at(0x444).0;
-    let counted = Blob::default().d(UP).d(0).d(CONNECTED).d(0).d(a.mtu).d(0).q(speed).q(speed);
+    let counted = Blob::default().d(state(a)).d(0).d(state(a)).d(0).d(a.mtu).d(0).q(speed).q(speed);
     [changeable, counted.at(0xD0).d(DEFAULT).d(0).0, fixed(true)]
 }
 fn short(a: &Adapter) -> Row {
     let speed = a.speed.unwrap_or(UNKNOWN);
     let b = text(Blob::default().d(DEFAULT).at(0x14), adapter::NAME, 0x204);
-    let b = hardware(b.d(UP).d(0).d(a.mtu)).at(0x248);
+    let b = hardware(b.d(state(a)).d(0).d(a.mtu)).at(0x248);
     let b = and(b, &adapter::HARDWARE).at(0x268).d(UP).at(0x270).q(speed).q(speed);
-    [vec![], b.at(0x284).d(CONNECTED).at(0x290).0, fixed(false)]
+    [vec![], b.at(0x284).d(state(a)).at(0x290).0, fixed(false)]
 }
 
 /// How a version of the protocol is set up on the interface.
@@ -309,8 +373,8 @@ fn protocol(a: &Adapter, kept: &Kept) -> Row {
     let b = b.d(30_000).d(1000).d(600_000);
     let mut changeable = b.at(0x78).d(a.mtu).at(0xF0).0;
     kept.put(&mut changeable);
-    let counted = Blob::default().d(adapter::INDEX).d(DEFAULT).d(0).d(30_000).d(CONNECTED).at(0x58).0;
-    [changeable, counted, Blob::default().b(1).b(1).at(4).d(adapter::EPOCH).at(0x20).0]
+    let counted = Blob::default().d(adapter::INDEX).d(DEFAULT).d(0).d(30_000).d(if a.on { CONNECTED } else { 0 }).at(0x58).0;
+    [changeable, counted, Blob::default().b(1).b(1).at(4).d(a.epoch).at(0x20).0]
 }
 const METRIC: u32 = 25;
 
@@ -447,7 +511,6 @@ fn register(code: u32, b: &[u8]) -> Result<()> {
 pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     let (code, input) = (cx.d(5), cx.a(6));
     match code {
-        WAIT => return Err(PENDING),
         PARAMETER | ROW | ROWS => {}
         SET_PARAMETER | SET_ROW if narrow::pointer() == 8 => {}
         REGISTER | DEREGISTER if narrow::pointer() == 8 => return register(code, &bytes(input, cx.d(7) as usize)).map(|()| (SUCCESS, 0)),
@@ -522,8 +585,8 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     let given_key = bytes(word(5)?, word(6)? as u32 as usize);
     let found = match (module, table, adapter()) {
         (VERSION_4 | VERSION_6, SETUP | PROTOCOL, _) => setup(module, table, adapter().filter(|_| now)),
-        (VERSION_4, BEST, Some(a)) => best(&[a.v4], Some(a.gate4), &given_key),
-        (VERSION_6, BEST, Some(a)) => best(&a.v6, a.gate6, &given_key),
+        (VERSION_4, BEST, Some(a)) if a.on => best(&[a.v4], Some(a.gate4), &given_key),
+        (VERSION_6, BEST, Some(a)) if a.on => best(&a.v6, a.gate6, &given_key),
         _ => all.into_iter().find(|r| r.0.is_empty() || r.0 == given_key).map(|r| r.1),
     };
     let Some(parts) = found else {
@@ -548,7 +611,7 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::adapter::tests::one, *};
 
     #[test]
     fn compartments() {
@@ -560,10 +623,22 @@ mod tests {
         assert!(compartment(INTERFACES, 1).is_none() && compartment(VERSION_4, COMPARTMENTS).is_none());
     }
 
-    fn one() -> Adapter {
-        let v6 = vec![([0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7], 64)];
-        let gate6 = Some([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        Adapter { v4: ([10, 1, 130, 7], 17), gate4: [10, 1, 128, 1], v6, gate6, mtu: 1400, speed: None, limits: Limits { life: 100, parts: 20 } }
+    #[test]
+    fn what_changes_with_the_adapter() {
+        let (a, kept) = (one(), Default::default());
+        let of = |m, t, how| differences(m, t, how, &kept).into_iter().map(|d| d.1).collect::<Vec<_>>();
+        assert_eq!(of(VERSION_4, ADDRESSES, [&a, &a]), []);
+        let moved = Adapter { v4: ([10, 1, 130, 8], 17), ..one() };
+        assert_eq!(of(VERSION_4, ADDRESSES, [&a, &moved]), [Kind::Deleted, Kind::Added]);
+        // The ways out and to the network are the same, that to itself is not.
+        assert_eq!(of(VERSION_4, ROUTES, [&a, &moved]), [Kind::Deleted, Kind::Added]);
+        assert_eq!(of(INTERFACES, SHORT, [&a, &moved]), []);
+        let off = Adapter { on: false, ..one() };
+        assert_eq!(of(VERSION_6, ROUTES, [&a, &off]), [Kind::Deleted; 3]);
+        assert_eq!(of(VERSION_6, ADDRESSES, [&off, &a]), [Kind::Added]);
+        for (m, t) in [(INTERFACES, SHORT), (INTERFACES, ALL), (VERSION_4, PROTOCOL_INTERFACES)] {
+            assert_eq!(of(m, t, [&a, &off]), [Kind::Changed]);
+        }
     }
 
     #[test]

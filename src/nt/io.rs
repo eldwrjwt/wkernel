@@ -248,6 +248,10 @@ impl Request {
         ok
     }
 
+    /// Where the program finds how it has ended.
+    pub fn block(&self) -> u64 {
+        self.to.later.at
+    }
     pub fn pid(&self) -> u32 {
         self.process.pid
     }

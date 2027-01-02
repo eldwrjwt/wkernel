@@ -3,7 +3,14 @@
 //!
 //! What is not the host's: the hardware address, and the server for names, [`RESOLVER`]. That one
 //! is no machine. What is sent to its port 53 goes to the server that the host itself asks.
-use std::{net::Ipv4Addr, sync::OnceLock};
+use std::{
+    net::Ipv4Addr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    sync::{
+        OnceLock,
+        atomic::{AtomicPtr, Ordering::*},
+    },
+};
 
 /// From a range that is kept for documentation, so nobody has it.
 pub const RESOLVER: [u8; 4] = [192, 0, 2, 53];
@@ -13,8 +20,6 @@ pub const INDEX: u32 = 2;
 pub const LUID: u64 = 6 << 48 | 0x8000 << 24;
 /// The type of Ethernet.
 pub const KIND: u32 = (LUID >> 48) as u32;
-/// The number that is another one after each change of its medium: there are none.
-pub const EPOCH: u32 = 0;
 pub const GUID: [u8; 16] = [0x3A, 0x0E, 0x5D, 0x77, 0x2C, 0xB1, 0x52, 0x4E, 0x8F, 0x46, 0x19, 0xC4, 0xA2, 0x7B, 0x60, 0xD8];
 pub const NAME: &str = "Ethernet";
 pub const DESCRIPTION: &str = "Network of the host";
@@ -26,6 +31,12 @@ pub type Address<const N: usize> = ([u8; N], u8);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adapter {
+    /// What the host calls it.
+    pub name: String,
+    /// Whether it leads to others now. If not, the rest is how it was.
+    pub on: bool,
+    /// The number that is another one each time it leads to others again.
+    pub epoch: u32,
     pub v4: Address<4>,
     pub gate4: [u8; 4],
     /// Of version 6 only if the host has a way to others with that.
@@ -57,35 +68,87 @@ impl Limits {
     }
 }
 
-static ADAPTER: OnceLock<Adapter> = OnceLock::new();
+/// Where it is, which is the same for all processes of guests. One that is no longer the case stays
+/// in memory, as somebody may be reading it: the host's network seldom changes.
+static ADAPTER: OnceLock<&AtomicPtr<Adapter>> = OnceLock::new();
 
-/// None without `--net`, or if the host itself reaches nobody.
+/// None without `--net`, or if the host itself reached nobody when the system started.
 pub fn adapter() -> Option<&'static Adapter> {
-    ADAPTER.get()
+    ADAPTER.get().map(|a| unsafe { &*a.load(Acquire) })
+}
+/// The same, if it leads to others now.
+pub fn connected() -> Option<&'static Adapter> {
+    adapter().filter(|a| a.on)
 }
 
-/// Looks at the host. To be called in its namespace, before the registry is read.
+/// Looks for it. To be called in the host's namespace, before there are other processes and before
+/// the registry is read.
 pub fn find() {
+    match look() {
+        Some(a) => _ = ADAPTER.set(Box::leak(Box::new(AtomicPtr::new(Box::leak(Box::new(a)))))),
+        None => gap!("the host has no default route of version 4 with an address, so guests find no network adapter"),
+    }
+}
+/// Looks at the host again, in its namespace. Gives how the adapter was, and how it is, if that is
+/// not the same. Not for two threads at once.
+pub fn again() -> Option<[&'static Adapter; 2]> {
+    let old = adapter()?;
+    let new = old.then(look());
+    if new == *old {
+        return None;
+    }
+    let new: &Adapter = Box::leak(Box::new(new));
+    ADAPTER.get()?.store((&raw const *new).cast_mut(), Release);
+    Some([old, new])
+}
+impl Adapter {
+    /// What it has become, if the host now has `found`.
+    fn then(&self, found: Option<Adapter>) -> Adapter {
+        let Some(mut new) = found else { return Adapter { on: false, ..self.clone() } };
+        new.epoch = self.epoch + u32::from(!self.on || self.name != new.name);
+        new
+    }
+}
+
+/// The adapter as the host has it now.
+fn look() -> Option<Adapter> {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
-    let Some((name, gate4)) = way(&read("/proc/net/route")) else {
-        return gap!("the host has no default route of version 4, so guests find no network adapter");
-    };
+    // The first thread, which the host would show to all, is in another namespace later.
+    let (name, gate4) = way(&read("/proc/thread-self/net/route"))?;
     let (v4, mut v6) = addresses(&name);
-    let Some(v4) = v4 else { return gap!("the host's interface {name} has no address") };
-    let gate6 = way6(&read("/proc/net/ipv6_route"), &name);
+    let v4 = v4?;
+    let gate6 = way6(&read("/proc/thread-self/net/ipv6_route"), &name);
     if gate6.is_none() {
         v6.clear();
     }
     let number = |what: &str| read(&format!("/sys/class/net/{name}/{what}")).trim().parse::<u32>().ok();
-    let _ = ADAPTER.set(Adapter {
+    Some(Adapter {
+        on: true,
+        epoch: 0,
         v4,
         gate4,
         v6,
         gate6,
-        mtu: number("mtu").unwrap_or(1500),
+        mtu: mtu(&name).unwrap_or(1500),
         speed: number("speed").filter(|s| *s != 0).map(|s| u64::from(s) * 1_000_000),
         limits: Limits::read(),
-    });
+        name,
+    })
+}
+
+/// The longest packet of an interface. Asked for so, as /sys may be that of another namespace.
+fn mtu(name: &str) -> Option<u32> {
+    let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if s < 0 {
+        return None;
+    }
+    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (to, from) in r.ifr_name[..libc::IFNAMSIZ - 1].iter_mut().zip(name.bytes()) {
+        *to = from as _;
+    }
+    let ok = unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCGIFMTU as _, &mut r) } == 0;
+    ok.then(|| unsafe { r.ifr_ifru.ifru_mtu } as u32)
 }
 
 /// The interface and the gateway of the best default route in the host's table.
@@ -168,8 +231,7 @@ pub fn guid() -> String {
 
 /// What the registry says of the adapter, below `Services` of the control set: how each version
 /// of the protocol is set up on it. The host's search list for names is left out.
-pub fn settings() -> Vec<(String, Vec<(&'static str, Setting)>)> {
-    let Some(a) = adapter() else { return vec![] };
+pub fn settings(a: &Adapter) -> Vec<(String, Vec<(&'static str, Setting)>)> {
     let ip = |a: [u8; 4]| Ipv4Addr::from(a).to_string();
     let mask = u32::MAX.checked_shl(32 - u32::from(a.v4.1)).unwrap_or(0);
     vec![
@@ -191,6 +253,7 @@ pub fn settings() -> Vec<(String, Vec<(&'static str, Setting)>)> {
         ),
     ]
 }
+#[derive(PartialEq)]
 pub enum Setting {
     Number(u32),
     Text(String),
@@ -199,8 +262,29 @@ pub enum Setting {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    pub fn one() -> Adapter {
+        let v6 = vec![([0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7], 64)];
+        let gate6 = Some([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let limits = Limits { life: 100, parts: 20 };
+        let (v4, gate4) = (([10, 1, 130, 7], 17), [10, 1, 128, 1]);
+        Adapter { name: "e0".into(), on: true, epoch: 0, v4, gate4, v6, gate6, mtu: 1400, speed: None, limits }
+    }
+
+    #[test]
+    fn changes() {
+        let a = one();
+        assert_eq!(a.then(Some(one())), a);
+        let off = a.then(None);
+        assert_eq!(off, Adapter { on: false, ..one() });
+        assert_eq!(off.then(None), off);
+        assert_eq!(off.then(Some(one())), Adapter { epoch: 1, ..one() });
+        let other = Adapter { name: "e1".into(), v4: ([10, 2, 0, 1], 24), ..one() };
+        assert_eq!(a.then(Some(other.clone())), Adapter { epoch: 1, ..other });
+        assert_eq!(a.then(Some(Adapter { mtu: 1300, ..one() })).epoch, 0);
+    }
 
     #[test]
     fn ways() {

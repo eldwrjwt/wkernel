@@ -119,6 +119,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             Object::Query(q) => devquery::control(cx, &q),
             Object::Software(m) => super::swdevice::control(cx, &m),
             Object::Filters(h) => super::wfp::control(cx, &h),
+            Object::File(f) if super::nsi::waits(cx.d(5)) && f.path.to_ascii_lowercase().ends_with(r"\nsi") => super::nsi::wait(cx),
             _ => io::at_once(cx, control),
         }
     }),

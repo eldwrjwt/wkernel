@@ -23,7 +23,7 @@
 //! Lock order: the object tables, a socket, the list of sockets or the filters.
 use super::{
     Attributes, Cx,
-    adapter::{self, RESOLVER, adapter},
+    adapter::{self, Adapter, RESOLVER, adapter, connected},
     ancillary,
     echo,
     filters::{FROM_APP, FROM_NO_APP, LOOPBACK, Place, RAW, WILDCARD},
@@ -43,7 +43,7 @@ use crate::{
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*},
@@ -72,6 +72,7 @@ const LOCAL_CLOSE: u32 = 0x20;
 const CONNECT: u32 = 0x40;
 const ACCEPT: u32 = 0x80;
 const CONNECT_FAIL: u32 = 0x100;
+const ADDRESSES: u32 = 0x1000;
 /// How many kinds of events there are.
 const KINDS: usize = 13;
 
@@ -98,6 +99,11 @@ pub struct Net {
     outside: AtomicBool,
     asks: Mutex<Vec<Arc<Ask>>>,
     bell: Bell,
+    /// Where the host tells of changes in its network, and whether it has since that thread looked.
+    host: AtomicI32,
+    moved: AtomicBool,
+    /// Sockets of both versions in the guests' namespace, to change its addresses with.
+    inside: [AtomicI32; 2],
 }
 impl Default for Net {
     fn default() -> Net {
@@ -111,6 +117,9 @@ impl Default for Net {
             outside: AtomicBool::new(false),
             asks: Mutex::default(),
             bell: Bell::default(),
+            host: AtomicI32::new(-1),
+            moved: AtomicBool::new(false),
+            inside: [const { AtomicI32::new(-1) }; 2],
         }
     }
 }
@@ -206,7 +215,7 @@ pub fn near(name: &[u8]) -> bool {
     here(address(name))
 }
 fn here(address: &[u8]) -> bool {
-    let own = adapter();
+    let own = connected();
     match address {
         a @ [_, _, _, _] => a[0] == 127 || a[0] == 0 || own.is_some_and(|o| o.v4.0 == *a),
         a if a.len() < 16 => false,
@@ -480,8 +489,10 @@ struct State {
     takers: VecDeque<(Arc<Request>, Take)>,
     givers: VecDeque<(Arc<Request>, Give)>,
     connector: Option<Arc<Request>>,
-    /// Those who wait for a change of the machine's addresses, which never comes.
+    /// Those who wait for a change of the machine's addresses, and whether the event is to tell of
+    /// the next one.
     patient: Vec<Arc<Request>>,
+    curious: bool,
     callers: VecDeque<Caller>,
     number: u32,
     polls: Vec<Arc<Poll>>,
@@ -639,6 +650,7 @@ impl Socket {
                 givers: VecDeque::new(),
                 connector: None,
                 patient: vec![],
+                curious: false,
                 callers: VecDeque::new(),
                 number: 1,
                 polls: vec![],
@@ -1009,6 +1021,23 @@ impl Socket {
         s.told &= !kinds;
         let ring = self.tell(&mut s);
         drop(s);
+        if ring {
+            self.ring();
+        }
+    }
+
+    /// The machine has other addresses now.
+    fn addresses_changed(&self) {
+        let mut s = self.state.lock();
+        let done = std::mem::take(&mut s.patient);
+        done.iter().for_each(|r| _ = r.settle(SUCCESS, 0, &[]));
+        // Once for each time that somebody asks.
+        let ring = std::mem::take(&mut s.curious) && s.event.is_some() && s.interest & ADDRESSES != 0;
+        if ring {
+            s.news |= ADDRESSES;
+        }
+        drop(s);
+        io::finish(done);
         if ring {
             self.ring();
         }
@@ -1454,28 +1483,91 @@ pub fn watch(fd: i32, number: u64, events: i32) -> Result<()> {
 }
 
 /// Gives the loopback interface the addresses of the adapter, each without its network: what is
-/// sent there stays among the guests.
-fn own(socket: i32, a: &adapter::Adapter) -> Result<()> {
+/// sent there stays among the guests. Those that it had before go.
+fn own(net: &Net, old: Option<&Adapter>, new: Option<&Adapter>) -> Result<()> {
+    let [s4, s6] = [0, 1].map(|i| net.inside[i].load(Acquire));
     let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
     for (to, from) in r.ifr_name.iter_mut().zip(b"lo:1") {
         *to = *from as _;
     }
-    for (code, ip) in [(libc::SIOCSIFADDR, a.v4.0), (libc::SIOCSIFNETMASK, [255; 4])] {
+    let v4 = |a: Option<&Adapter>| a.map(|a| a.v4.0);
+    let set = match v4(new) {
+        Some(ip) if v4(old) != v4(new) => &[(libc::SIOCSIFADDR, ip), (libc::SIOCSIFNETMASK, [255; 4])][..],
+        None if old.is_some() => {
+            // The name goes with the address.
+            r.ifr_ifru.ifru_flags = 0;
+            checked(unsafe { libc::ioctl(s4, libc::SIOCSIFFLAGS as _, &r) })?;
+            &[]
+        }
+        _ => &[],
+    };
+    for &(code, ip) in set {
         let name = [&(libc::AF_INET as u16).to_ne_bytes()[..], &[0; 2], &ip, &[0; 8]].concat();
         unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut r.ifr_ifru).cast(), name.len()) };
-        checked(unsafe { libc::ioctl(socket, code as _, &r) })?;
+        checked(unsafe { libc::ioctl(s4, code as _, &r) })?;
     }
-    if a.v6.is_empty() {
-        return Ok(());
-    }
-    let s = checked(unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
-    let s = unsafe { OwnedFd::from_raw_fd(s) };
-    for (ip, _) in &a.v6 {
+    let v6 = |a: Option<&Adapter>| a.map_or(vec![], |a| a.v6.iter().map(|a| a.0).collect());
+    let (old, new): (Vec<_>, Vec<_>) = (v6(old), v6(new));
+    let gone = old.iter().filter(|a| !new.contains(a)).map(|a| (SIOCDIFADDR, a));
+    let more = new.iter().filter(|a| !old.contains(a)).map(|a| (libc::SIOCSIFADDR, a));
+    for (code, ip) in gone.chain(more) {
         // The address, the length of its network's part, and the interface, which is the first.
         let r = [&ip[..], &128u32.to_ne_bytes(), &1i32.to_ne_bytes()].concat();
-        checked(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFADDR as _, r.as_ptr()) })?;
+        checked(unsafe { libc::ioctl(s6, code as _, r.as_ptr()) })?;
     }
     Ok(())
+}
+const SIOCDIFADDR: libc::c_ulong = 0x8936;
+
+/// Has the host tell of changes of its interfaces, addresses and routes. In its namespace.
+fn listen() -> Result<i32> {
+    let kind = libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    let s = checked(unsafe { libc::socket(libc::AF_NETLINK, kind, libc::NETLINK_ROUTE) })?;
+    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    let mut a: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    a.nl_family = libc::AF_NETLINK as _;
+    let addresses = libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR;
+    a.nl_groups = (libc::RTMGRP_LINK | addresses | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE) as u32;
+    checked(unsafe { libc::bind(s.as_raw_fd(), (&raw const a).cast(), size_of_val(&a) as u32) })?;
+    Ok(s.into_raw_fd())
+}
+/// The number of that one for the thread that watches sockets. What it says does not matter: the
+/// whole is looked at again, also if there was more than it could keep.
+const HOST: u64 = u64::MAX;
+fn host_has_changed(net: &Net) {
+    let mut b = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::recv(net.host.load(Acquire), b.as_mut_ptr().cast(), b.len(), libc::MSG_TRUNC) };
+        if n <= 0 && !matches!(errno(), libc::ENOBUFS | libc::EINTR) {
+            break;
+        }
+    }
+    net.moved.store(true, Release);
+    net.bell.ring();
+}
+/// How long the host is left alone after the first of several changes, which often come together.
+const SETTLES: Duration = Duration::from_millis(100);
+
+/// Has the guests' network follow the host's. By the thread that is in its namespace.
+fn follow(net: &Net) {
+    let Some(how) = adapter::again() else { return };
+    let [old, new] = how.map(|a| Some(a).filter(|a| a.on));
+    note!("the network adapter changes from {:?} to {:?}", how[0], how[1]);
+    if let Err(e) = own(net, old, new) {
+        gap!("guests cannot have the host's new addresses as their own: {e:#x}");
+    }
+    super::registry::network_changed(how);
+    super::nsi::changed(how);
+    let all: Vec<_> = net.all.lock().values().filter_map(Weak::upgrade).collect();
+    for s in all {
+        let other = match s.kind[0] {
+            libc::AF_INET => old.map(|a| a.v4) != new.map(|a| a.v4),
+            _ => old.map(|a| &a.v6) != new.map(|a| &a.v6),
+        };
+        if other {
+            s.addresses_changed();
+        }
+    }
 }
 
 /// To be called by the first thread before there are others, whose namespace it decides.
@@ -1484,10 +1576,25 @@ pub fn prepare(reach: bool) {
     let net = &kernel().net;
     if reach {
         // This thread stays where it is.
-        let made = host_thread(256 << 10, || {
+        if adapter().is_some() {
+            match listen() {
+                Ok(s) => net.host.store(s, Release),
+                Err(e) => gap!("what changes in the host's network is not seen: {e:#x}"),
+            }
+            // What has happened since it was found. Nobody has seen it yet.
+            adapter::again();
+        }
+        let made = host_thread(1 << 20, || {
             let net = &kernel().net;
+            let mut due = None;
             loop {
                 let n = net.bell.count();
+                if net.moved.swap(false, AcqRel) {
+                    due = due.or(Some(Instant::now() + SETTLES));
+                }
+                if due.take_if(|d| *d <= Instant::now()).is_some() {
+                    follow(net);
+                }
                 for a in std::mem::take(&mut *net.asks.lock()) {
                     let fd = match (if resolver(&a.to) { Ok(()) } else { other_machine(&a.to) }, a.kind) {
                         (Err(e), _) => -e,
@@ -1500,7 +1607,7 @@ pub fn prepare(reach: bool) {
                     a.answer.store(fd, Release);
                     a.bell.ring();
                 }
-                net.bell.sleep(n, None);
+                net.bell.sleep(n, due);
             }
         });
         net.outside.store(made, Release);
@@ -1514,14 +1621,25 @@ pub fn prepare(reach: bool) {
         r.ifr_name[1] = b'o' as _;
         r.ifr_ifru.ifru_flags = libc::IFF_UP as _;
         checked(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &r) })?;
-        if let Some(a) = adapter() {
-            own(s.as_raw_fd(), a)?;
+        if adapter().is_some() {
+            let s6 = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+            net.inside[1].store(s6, Release);
+            net.inside[0].store(s.into_raw_fd(), Release);
+            own(net, None, connected())?;
         }
         net.nothing.store(nothing()?, Release);
         checked(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })
     };
     match up() {
-        Ok(fd) => net.epoll.store(fd, Release),
+        Ok(fd) => {
+            net.epoll.store(fd, Release);
+            let host = net.host.load(Acquire);
+            if host >= 0
+                && let Err(e) = watch(host, HOST, libc::EPOLLIN)
+            {
+                gap!("what changes in the host's network is not seen: {e:#x}");
+            }
+        }
         Err(e) => {
             gap!("no sockets: the host gives no network namespace ({e:#x})");
             return;
@@ -1534,6 +1652,10 @@ pub fn prepare(reach: bool) {
             let n = unsafe { libc::epoll_wait(net.epoll.load(Acquire), all.as_mut_ptr(), 64, -1) };
             for e in &all[..n.max(0) as usize] {
                 let id = e.u64;
+                if id == HOST {
+                    host_has_changed(net);
+                    continue;
+                }
                 if id & echo::MARK != 0 {
                     echo::ready(id);
                     continue;
@@ -1957,14 +2079,17 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
             }
             return pass(cx, c, s, Pass::new(to, out.0, first, names, form)?, out);
         }
-        // Tells when the addresses of the machine change, which they do not. A socket that does not
+        // Tells when the addresses of the machine change. A socket that does not
         // wait is told so at once, unless the call is one for later.
         0x120B4 => {
             need(2 * w + 12)?;
             let later = unsafe { read::<u32>(input.0 + 2 * w + 8) } & 2 != 0;
-            if !later && !s.state.lock().blocks {
+            let mut state = s.state.lock();
+            if !later && !state.blocks {
+                state.curious = true;
                 return Err(DEVICE_NOT_READY);
             }
+            drop(state);
             return c.run(cx, s.clone(), (0, 0), (None, false), |r| {
                 s.state.lock().patient.extend(r.cloned());
                 Err(PENDING)

@@ -115,7 +115,9 @@ Guests reach no other machine unless `--net` is given: they have the loopback in
   addresses. Nothing listens for others, and the host's own services and its link-local addresses
   stay refused;
 - there is a network adapter with the addresses, the gateway and the MTU of the host's default
-  interface, so guests can read these. Its hardware address is made up;
+  interface, so guests can read these. Its hardware address is made up. When the host's addresses or
+  routes change, so does the adapter, and it is disconnected while the host has no default route of
+  IPv4. If the host had none when the system started, there is no adapter until the next start;
 - names are resolved by the first IPv4 name server in the host's `/etc/resolv.conf`. Guests see it as
   192.0.2.53, of which only port 53 answers. **Names that only the host's network knows can be
   resolved too**, and the machines behind them reached. The host's search domains are not passed on.
