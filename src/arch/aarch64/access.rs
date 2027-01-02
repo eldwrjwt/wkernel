@@ -8,8 +8,8 @@ use std::arch::global_asm;
 global_asm!(
     r#"
     .text
-    .globl wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_touch, wk_copy, wk_fill, wk_flush
-    .hidden wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_touch, wk_copy, wk_fill, wk_flush
+    .globl wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_cas8, wk_touch, wk_copy, wk_fill, wk_flush
+    .hidden wk_get1, wk_get2, wk_get4, wk_get8, wk_put1, wk_put2, wk_put4, wk_put8, wk_swap8, wk_cas8, wk_touch, wk_copy, wk_fill, wk_flush
     .globl wk_access, wk_access_end, wk_refused
     .hidden wk_access, wk_access_end, wk_refused
     .balign 64
@@ -44,6 +44,14 @@ wk_swap8:
     stlxr w3, x1, [x0]
     cbnz w3, wk_swap8
     mov x0, x2
+    ret
+wk_cas8:                                // At, old, new. Returns what was there.
+    ldaxr x3, [x0]
+    cmp x3, x1
+    b.ne 1f
+    stlxr w4, x2, [x0]
+    cbnz w4, wk_cas8
+1:  mov x0, x3
     ret
 wk_touch:                               // Writes what is there, whoever else writes.
     ldaxrb w2, [x0]
@@ -112,6 +120,7 @@ wk_refused:
 );
 
 unsafe extern "C" {
+    pub(super) fn wk_cas8(at: u64, old: u64, new: u64) -> u64;
     fn wk_access();
     fn wk_access_end();
     fn wk_refused();

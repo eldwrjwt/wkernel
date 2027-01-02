@@ -83,6 +83,14 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
                 (info, at) = (vec![0], Some(pc));
                 0x8000_0003
             }
+            #[cfg(target_arch = "aarch64")]
+            arch::Trap::Change(size) => match f.change_across(size) {
+                Ok(()) => return,
+                Err((status, addr)) => {
+                    info = vec![1, addr];
+                    status
+                }
+            },
             arch::Trap::Raise(status) => status,
         },
         libc::SIGSEGV if let Some(privileged) = f.is_privileged() => {

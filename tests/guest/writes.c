@@ -59,13 +59,25 @@ static U32 writer(void *x) {
 // translates the code has to notice.
 static volatile unsigned char *code;
 static void put(int f, U32 v) { *(volatile U32 *)(code + 16 * f + 1) = v; }
+static void across(void) {
+  U32 wrong = 0;
+  for (int at = 1; at < 64; at++) {
+    volatile U64 *v = (volatile U64 *)(code + 512 + at); U64 was = 5, other = 0x100000000; *v = 0xFFFFFFFF;
+    __asm__ volatile("lock xaddq %1, %0" : "+m"(*v), "+r"(was) :: "cc"); wrong += was != 0xFFFFFFFF || *v != 0x100000004;
+    __asm__ volatile("lock cmpxchgq %2, %0" : "+m"(*v), "+a"(other) : "r"((U64)7) : "cc"); wrong += other != 0x100000004 || *v != 0x100000004;
+    __asm__ volatile("lock cmpxchgq %2, %0" : "+m"(*v), "+a"(other) : "r"((U64)7) : "cc"); wrong += *v != 7;
+    __asm__ volatile("lock orq $0x70, %0\nlock andl $0x71, %0\nlock xorq $3, %0\nlock notq %0\nlock negq %0" : "+m"(*v) :: "cc"); wrong += *v != 0x73;
+    __asm__ volatile("lock btsq $63, %0\nlock decw %0\nxchgq %1, %0" : "+m"(*v), "+r"(was) :: "cc"); wrong += was != 0x8000000000000072 || *v != 0xFFFFFFFF;
+  }
+  IS(wrong, 0);
+}
 static U32 runs(int f) { return ((U32 (*)(void))(code + 16 * f))(); }
 static U32 runner(void *x) { U32 wrong = 0; while (!over) wrong += runs(7) != 7; return wrong; }
 static void changes(void) {
   U32 wrong = 0, old; code = VirtualAlloc(0, 8192, 0x3000, 0x40);
   for (int f = 0; f < 8; f++) code[16 * f] = 0xB8, code[16 * f + 5] = 0xC3, put(f, f);
   for (U32 i = 0; i < 3000; i++) { put(0, i); wrong += runs(0) != i; put(i & 3, i + 1); wrong += runs(i & 3) != i + 1; }
-  IS(wrong, 0);
+  IS(wrong, 0); across();
   // Somebody runs other code of that page meanwhile.
   over = 0; H t = CreateThread(0, 0, runner, 0, 0, 0);
   for (U32 i = 0; i < 3000; i++) { put(1, i); wrong += runs(1) != i; }

@@ -9,6 +9,8 @@ pub use kmode::*;
 mod entry;
 pub use entry::*;
 
+mod across;
+
 mod access;
 pub use access::*;
 
@@ -229,6 +231,7 @@ impl Frame {
             0xF000 => return None,
             // The compiler's check before a division.
             0xF004 => super::Trap::Raise(0xC000_0094),
+            0xF801..=0xF803 => super::Trap::Change(1 << (i >> 5 & 3)),
             // The others mean nothing to the system. The translator puts one where code was that
             // it has thrown away, and knows it by this.
             _ => super::Trap::Raise(crate::status::ILLEGAL_INSTRUCTION),

@@ -44,6 +44,9 @@ pub enum Trap {
     Debug,
     /// A breakpoint, reported at this address.
     Break(u64),
+    /// An atomic change of so many bytes that the processor has no instruction for.
+    #[cfg(target_arch = "aarch64")]
+    Change(u32),
     /// Any other exception.
     Raise(u32),
 }
