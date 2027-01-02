@@ -69,6 +69,18 @@ struct ApiWay {
     D3D12_QUERY_HEAP_DESC desc = {type, count, 0};
     return made<ID3D12QueryHeap>("heap of queries", IID_ID3D12QueryHeap, [&](auto... o) { return d->CreateQueryHeap(&desc, o...); });
   }
+  ID3D12CommandSignature *signature(uint32_t stride, const D3D12_INDIRECT_ARGUMENT_DESC &argument) {
+    D3D12_COMMAND_SIGNATURE_DESC desc = {stride, 1, &argument, 0};
+    return made<ID3D12CommandSignature>("indirect arguments", IID_ID3D12CommandSignature, [&](auto... o) { return d->CreateCommandSignature(&desc, nullptr, o...); });
+  }
+  // Null if they are refused: they may need what this GPU has not.
+  ID3D12CommandSignature *changing(uint32_t stride, uint32_t count, const D3D12_INDIRECT_ARGUMENT_DESC *arguments, ID3D12RootSignature *root) {
+    D3D12_COMMAND_SIGNATURE_DESC desc = {stride, count, arguments, 0};
+    ID3D12CommandSignature *s = nullptr;
+    if (d->CreateCommandSignature(&desc, root, IID_ID3D12CommandSignature, reinterpret_cast<void **>(&s)) < 0) return nullptr;
+    all.push_back(s);
+    return s;
+  }
   D3D12_CPU_DESCRIPTOR_HANDLE cpu(ID3D12DescriptorHeap *h, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t i) {
     D3D12_CPU_DESCRIPTOR_HANDLE c;
     h->GetCPUDescriptorHandleForHeapStart(&c);
@@ -707,6 +719,109 @@ template <class W> Picture queries(W &w, bool apart) {
   if (memcmp(&p[0], COUNTS, sizeof COUNTS) || memcmp(&p[SIDE], VERTICES, sizeof VERTICES))
     printf("FAILED: %u and %u drawn, %u and %u, %u vertices, %u triangles\n", p[0], p[2], p[4], p[6], p[SIDE], p[SIDE + 2]), fflush(stdout), exit(1);
   return p;
+}
+
+// Triangles whose numbers are in a buffer. The GPU writes how many of them there are, and how often it computes.
+template <class W> Picture indirect(W &w) {
+  Stage s(w);
+  constexpr auto WRITTEN = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ARGUMENT = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+  constexpr auto TO = D3D12_RESOURCE_STATE_COPY_DEST, FROM = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  constexpr uint32_t APART = 32; // from the arguments of one draw to the next
+  D3D12_INDIRECT_ARGUMENT_DESC draw = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, {}}, draw_indexed = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, {}}, dispatch = {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, {}};
+  auto *draws = w.signature(APART, draw), *indexed_draws = w.signature(APART, draw_indexed), *dispatches = w.signature(sizeof(D3D12_DISPATCH_ARGUMENTS), dispatch);
+  D3D12_ROOT_PARAMETER parameters[2] = {};
+  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, parameters[0].Constants = {0, 0, 5};
+  parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  auto *root = w.root({2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  auto *drawing = w.pipeline(s.pipeline(root, BYTES(slopes_shader), BYTES(colored_shader)));
+  D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+  desc.pRootSignature = root, desc.CS = BYTES(compute_shader);
+  auto *computing = w.pipeline(desc);
+  auto *numbers = w.resource(D3D12_HEAP_TYPE_DEFAULT, buffer_desc(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), WRITTEN);
+  auto *results = w.resource(D3D12_HEAP_TYPE_DEFAULT, buffer_desc(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), WRITTEN);
+
+  // 0, 1, 2, 3: two draws, or 1 by 2 by 3 groups.
+  w.l->SetComputeRootSignature(root);
+  w.l->SetPipelineState(computing);
+  w.l->SetComputeRoot32BitConstant(0, 1, 4);
+  w.l->SetComputeRootUnorderedAccessView(1, w.address(numbers));
+  w.l->Dispatch(1, 1, 1);
+  s.barrier({change(numbers, WRITTEN, ARGUMENT)});
+  constexpr D3D12_DISPATCH_ARGUMENTS groups[] = {{5, 1, 1}, {9, 9, 9}};
+  w.l->SetComputeRoot32BitConstant(0, 0x80123, 4);
+  w.l->SetComputeRootUnorderedAccessView(1, w.address(results));
+  w.l->ExecuteIndirect(dispatches, 1, s.up, s.put(groups, sizeof groups), nullptr, 0);
+  w.l->SetComputeRootUnorderedAccessView(1, w.address(results) + 1024);
+  w.l->SetComputeRoot32BitConstant(0, 0x1030507, 4);
+  w.l->ExecuteIndirect(dispatches, 1, numbers, 4, nullptr, 0);
+
+  struct Arguments {
+    uint32_t number[APART / 4];
+  };
+  constexpr Arguments plain[] = {{3, 2, 0, 0}, {6, 3, 1, 4}, {3, 1, 5, 9}, {0, 9, 0, 0}};
+  // With an index of the wrong kind or from the wrong place these would be somewhere else.
+  constexpr uint16_t indices[] = {77, 99, 0, 1, 2, 11, 10, 12};
+  constexpr Arguments with_indices[] = {{3, 7, 2, 0, 3}, {6, 1, 2, uint32_t(-1), 6}, {3, 16, 2, 0, 0}, {3, 16, 2, 0, 0}};
+  D3D12_INDEX_BUFFER_VIEW view = {w.address(s.up) + s.put(indices, sizeof indices), sizeof indices, DXGI_FORMAT_R16_UINT};
+  uint32_t plain_at = s.put(plain, sizeof plain), indexed_at = s.put(with_indices, sizeof with_indices);
+  s.begin_drawing();
+  w.l->SetGraphicsRootSignature(root);
+  w.l->SetPipelineState(drawing);
+  w.l->IASetIndexBuffer(&view);
+  auto place = [&](float left) {
+    D3D12_VIEWPORT v = {left, 2, SIDE / 2, SIDE - 4, 0, 1};
+    w.l->RSSetViewports(1, &v);
+  };
+  place(0);
+  w.l->ExecuteIndirect(draws, 4, s.up, plain_at, nullptr, 0);
+  place(SIDE / 2);
+  w.l->ExecuteIndirect(indexed_draws, 4, s.up, indexed_at, numbers, 8); // two of them
+  w.l->ExecuteIndirect(draws, 4, s.up, plain_at, numbers, 0);           // none
+
+  s.barrier({change(results, WRITTEN, FROM), change(s.target, D3D12_RESOURCE_STATE_RENDER_TARGET, TO)});
+  D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
+  to.pResource = s.target, from.pResource = results, from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  from.PlacedFootprint = {0, {FORMAT, 20, 1, 1, PITCH}};
+  w.l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  from.PlacedFootprint = {1024, {FORMAT, 4, 1, 1, PITCH}};
+  w.l->CopyTextureRegion(&to, 0, 1, 0, &from, nullptr);
+  Picture p = s.finish(s.target, TO);
+  bool right = true;
+  for (uint32_t i = 0; i < 20; i++) right &= p[i] == i * 0x80123;
+  for (uint32_t i = 0; i < 4; i++) right &= p[SIDE + i] == i * 0x1030507;
+  if (!right) printf("FAILED: indirect: %x %x %x, %x %x\n", p[1], p[18], p[19], p[SIDE + 1], p[SIDE + 3]), fflush(stdout), exit(1);
+  return p;
+}
+
+// Arguments that change a constant before each dispatch. Says whether they can be had, and then they have to do it.
+template <class W> bool changes(W &w) {
+  Stage s(w);
+  D3D12_INDIRECT_ARGUMENT_DESC arguments[2] = {};
+  arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, arguments[0].Constant = {0, 4, 1};
+  arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+  D3D12_ROOT_PARAMETER parameters[2] = {};
+  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, parameters[0].Constants = {0, 0, 5};
+  parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  auto *root = w.root({2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  auto *signature = w.changing(16, 2, arguments, root);
+  D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+  desc.pRootSignature = root, desc.CS = BYTES(compute_shader);
+  auto *computing = w.pipeline(desc);
+  auto *results = w.resource(D3D12_HEAP_TYPE_DEFAULT, buffer_desc(65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  constexpr uint32_t data[] = {7, 2, 1, 1};
+  w.l->SetComputeRootSignature(root);
+  w.l->SetPipelineState(computing);
+  w.l->SetComputeRoot32BitConstant(0, 5, 4);
+  w.l->SetComputeRootUnorderedAccessView(1, w.address(results));
+  if (signature) w.l->ExecuteIndirect(signature, 1, s.up, s.put(data, sizeof data), nullptr, 0);
+  else w.l->Dispatch(1, 1, 1);
+  s.barrier({change(results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)});
+  w.l->CopyBufferRegion(s.back, 0, results, 0, 32);
+  w.run();
+  uint32_t last = static_cast<const uint32_t *>(w.map(s.back))[signature ? 7 : 3];
+  w.unmap(s.back), w.unmap(s.up);
+  if (last != (signature ? 49 : 15)) printf("FAILED: indirect arguments leave a constant as it was: %u\n", last), fflush(stdout), exit(1);
+  return signature != nullptr;
 }
 
 // As a file that common programs show, for who wants to see it.

@@ -27,6 +27,7 @@ struct Heap;
 struct Resource;
 struct DescriptorHeap;
 struct QueryHeap;
+struct CommandSignature;
 struct CommandQueue;
 struct CommandPool;
 struct CommandRecorder;
@@ -256,6 +257,15 @@ struct CreateDescriptorHeap { // Observed
 constexpr uint32_t SHADER_VISIBLE = 2; // Observed. All heaps have 1
 struct CreateQueryHeap { // Observed. The types of a heap and of a query are those of the API.
   uint32_t type, count, node_mask;
+};
+struct IndirectArgument { // D3D12DDI_INDIRECT_ARGUMENT_DESC
+  uint32_t type, values[3];
+};
+struct CreateCommandSignature { // Observed
+  uint32_t stride, count;
+  const IndirectArgument *arguments;
+  RootSignature *root; // null if the arguments are none of its
+  uint32_t node_mask;
 };
 // What a view is of. The numbers of D3D12_RESOURCE_DIMENSION, and one more. Observed for all views below.
 // A view without a resource is allowed.
@@ -521,7 +531,9 @@ struct DeviceTable {
   size_t (*query_heap_size)(Device *, const CreateQueryHeap *);
   Result (*create_query_heap)(Device *, const CreateQueryHeap *, QueryHeap *);
   void (*destroy_query_heap)(Device *, QueryHeap *);
-  void *command_signature_size, *create_command_signature, *destroy_command_signature;
+  size_t (*command_signature_size)(Device *, const CreateCommandSignature *);
+  Result (*create_command_signature)(Device *, const CreateCommandSignature *, CommandSignature *);
+  void (*destroy_command_signature)(Device *, CommandSignature *);
   uint64_t (*resource_address)(Device *, Resource *);
   void (*resource_allocation_info)(Device *, const CreateResource *, uint32_t optimization, uint32_t alignment, uint32_t nodes, AllocationInfo *);
   void (*subresource_info)(Device *, Resource *, uint32_t index, SubresourceInfo *);
@@ -565,7 +577,10 @@ struct CommandListTable {
   void *copy_tiles;
   void (*copy_buffer_region)(CommandList *, const Placement *to, const Placement *from, uint64_t size);
   void (*resolve)(CommandList *, Resource *to, uint32_t to_subresource, Resource *from, uint32_t from_subresource, uint32_t format);
-  void *execute_bundle, *execute_indirect, *old_barrier, *blt, *present;
+  void *execute_bundle;
+  // Observed: count has no resource if there is none.
+  void (*execute_indirect)(CommandList *, CommandSignature *, uint32_t most, const Placement *arguments, const Placement *count);
+  void *old_barrier, *blt, *present;
   void (*begin_query)(CommandList *, QueryHeap *, uint32_t type, uint32_t index);
   void (*end_query)(CommandList *, QueryHeap *, uint32_t type, uint32_t index);
   void (*resolve_query_data)(CommandList *, QueryHeap *, uint32_t type, uint32_t first, uint32_t count, Resource *to, uint64_t offset);

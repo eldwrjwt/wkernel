@@ -41,6 +41,9 @@ struct ddi::DescriptorHeap {
 struct ddi::QueryHeap {
   ID3D12QueryHeap *p;
 };
+struct ddi::CommandSignature {
+  ID3D12CommandSignature *p;
+};
 struct ddi::CommandQueue {
   ID3D12CommandQueue *p;
   Order *order; // null: nobody else is there
@@ -304,6 +307,12 @@ Result create_query_heap(Device *d, const CreateQueryHeap *c, QueryHeap *h) {
   D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE(c->type), c->count, 0};
   return say("heap of queries", d->p->CreateQueryHeap(&desc, IID_ID3D12QueryHeap, address(&h->p)));
 }
+Result create_command_signature(Device *d, const CreateCommandSignature *c, CommandSignature *s) {
+  static_assert(sizeof(IndirectArgument) == sizeof(D3D12_INDIRECT_ARGUMENT_DESC));
+  s->p = nullptr;
+  D3D12_COMMAND_SIGNATURE_DESC desc = {c->stride, c->count, reinterpret_cast<const D3D12_INDIRECT_ARGUMENT_DESC *>(c->arguments), 0};
+  return say("indirect arguments", d->p->CreateCommandSignature(&desc, c->root ? c->root->p : nullptr, IID_ID3D12CommandSignature, address(&s->p)));
+}
 // Creating a view cannot fail in the interface, and a program would use what is not there.
 void no_view(Device *d, const char *what) { d->fail(refuse(what, "of a kind that is not written yet", NOT_IMPLEMENTED)); }
 bool can_view(const Resource *r) { return !r || !r->surface; }
@@ -546,6 +555,10 @@ void set_depth_bounds(CommandList *l, float min, float max) { l->p->OMSetDepthBo
 void set_shading_rate(CommandList *l, uint32_t rate, const uint32_t *) {
   if (rate) fail(l, "shading rate", "is not written yet", NOT_IMPLEMENTED);
 }
+void execute_indirect(CommandList *l, CommandSignature *s, uint32_t most, const Placement *arguments, const Placement *count) {
+  bool counted = count && count->resource;
+  l->p->ExecuteIndirect(s->p, most, arguments->resource->p, arguments->offset, counted ? count->resource->p : nullptr, counted ? count->offset : 0);
+}
 void begin_query(CommandList *l, QueryHeap *h, uint32_t type, uint32_t index) { l->p->BeginQuery(h->p, D3D12_QUERY_TYPE(type), index); }
 void end_query(CommandList *l, QueryHeap *h, uint32_t type, uint32_t index) { l->p->EndQuery(h->p, D3D12_QUERY_TYPE(type), index); }
 void resolve_query_data(CommandList *l, QueryHeap *h, uint32_t type, uint32_t first, uint32_t count, Resource *to, uint64_t offset) {
@@ -743,6 +756,9 @@ DeviceTable make_device_table() {
   t.query_heap_size = size_of<QueryHeap>;
   t.create_query_heap = Answered<create_query_heap>::call;
   t.destroy_query_heap = release;
+  t.command_signature_size = size_of<CommandSignature>;
+  t.create_command_signature = Answered<create_command_signature>::call;
+  t.destroy_command_signature = release;
   return fill_missing(t);
 }
 
@@ -794,6 +810,7 @@ CommandListTable make_command_list_table() {
   t.set_two_stencil_refs = set_two_stencil_refs;
   t.set_depth_bounds = set_depth_bounds;
   t.set_shading_rate = set_shading_rate;
+  t.execute_indirect = execute_indirect;
   t.begin_query = begin_query;
   t.end_query = end_query;
   t.resolve_query_data = resolve_query_data;

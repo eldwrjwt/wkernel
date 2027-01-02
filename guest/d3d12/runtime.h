@@ -127,6 +127,10 @@ template <class X> struct DriverWay {
     void ResolveSubresourceRegion(ID3D12Resource *to, UINT i, UINT tx, UINT ty, ID3D12Resource *from, UINT k, const D3D12_RECT *r, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) {
       x.c.resolve_region(l, resource_of(to), i, tx, ty, resource_of(from), k, reinterpret_cast<const ddi::Rect *>(r), format, mode);
     }
+    void ExecuteIndirect(ID3D12CommandSignature *s, UINT most, ID3D12Resource *arguments, uint64_t at, ID3D12Resource *count, uint64_t count_at) {
+      ddi::Placement a = {resource_of(arguments), {at}}, n = {resource_of(count), {count_at}};
+      x.c.execute_indirect(l, reinterpret_cast<ddi::CommandSignature *>(s), most, &a, &n);
+    }
     void BeginQuery(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT i) { x.c.begin_query(l, reinterpret_cast<ddi::QueryHeap *>(h), type, i); }
     void EndQuery(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT i) { x.c.end_query(l, reinterpret_cast<ddi::QueryHeap *>(h), type, i); }
     void ResolveQueryData(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT first, UINT count, ID3D12Resource *to, uint64_t offset) {
@@ -264,6 +268,18 @@ template <class X> struct DriverWay {
   }
   ID3D12QueryHeap *queries(D3D12_QUERY_HEAP_TYPE type, uint32_t count) {
     return reinterpret_cast<ID3D12QueryHeap *>(x.make(ddi::CreateQueryHeap{uint32_t(type), count, 1}, x.t.query_heap_size, x.t.create_query_heap, x.t.destroy_query_heap));
+  }
+  ID3D12CommandSignature *signature(uint32_t stride, const D3D12_INDIRECT_ARGUMENT_DESC &argument) {
+    ddi::CreateCommandSignature c = {stride, 1, reinterpret_cast<const ddi::IndirectArgument *>(&argument), nullptr, 1};
+    return reinterpret_cast<ID3D12CommandSignature *>(x.make(c, x.t.command_signature_size, x.t.create_command_signature, x.t.destroy_command_signature));
+  }
+  ID3D12CommandSignature *changing(uint32_t stride, uint32_t count, const D3D12_INDIRECT_ARGUMENT_DESC *arguments, ID3D12RootSignature *root) {
+    ddi::CreateCommandSignature c = {stride, count, reinterpret_cast<const ddi::IndirectArgument *>(arguments), reinterpret_cast<ddi::RootSignature *>(root), 1};
+    auto *s = x.template memory<ddi::CommandSignature>(x.t.command_signature_size(x.d, &c));
+    ddi::Result r = x.t.create_command_signature(x.d, &c, s);
+    if (r >= 0) return x.destroy(s, x.t.destroy_command_signature), reinterpret_cast<ID3D12CommandSignature *>(s);
+    if (r != ddi::OUT_OF_MEMORY) printf("FAILED: indirect arguments: %08x\n", unsigned(r)), exit(1);
+    return x.t.destroy_command_signature(x.d, s), free(s), nullptr;
   }
   D3D12_CPU_DESCRIPTOR_HANDLE cpu(ID3D12DescriptorHeap *h, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t i) { return {x.t.cpu_descriptor_start(x.d, of(h)) + i * x.t.descriptor_size(x.d, type)}; }
   D3D12_GPU_DESCRIPTOR_HANDLE gpu(ID3D12DescriptorHeap *h, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t i) { return {x.t.gpu_descriptor_start(x.d, of(h)) + i * x.t.descriptor_size(x.d, type)}; }

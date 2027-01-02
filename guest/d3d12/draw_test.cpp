@@ -700,6 +700,7 @@ static int pictures() {
   compare("indexed", [](auto &w) { return scenes::indexed(w); });
   compare("copies", [](auto &w) { return scenes::copies(w, true); });
   compare("queries", [](auto &w) { return scenes::queries(w, std::is_same_v<decltype(w), scenes::ApiWay &>); });
+  compare("indirect", [](auto &w) { return scenes::indirect(w); });
   compare("compute", [](auto &w) { return scenes::compute(w); });
   d->Release();
   return failed;
@@ -795,6 +796,10 @@ static int refusals() {
   }
   expect("stream output", ddi::OUT_OF_MEMORY, [&](auto &p) { p.geometry = with_streams; });
   expect("good again", ddi::OK, [](auto &) {});
+  {
+    DriverWay<Driver> way(x);
+    printf("indirect arguments that change a constant: %s\n", scenes::changes(way) ? "ok" : "refused");
+  }
   // One for compute has two parts only. It reads constants and writes to a descriptor of a table.
   ddi::Range range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0, 0};
   ddi::RootParameter both[2] = {};

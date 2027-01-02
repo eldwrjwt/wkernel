@@ -5,7 +5,7 @@
 nothing of Windows, and its tests run on Linux.
 
 It is not complete: it draws, with buffers, images and samplers for the shaders, counts what it draws, and shows
-pictures in windows. Indirect drawing, bundles, heaps alone, tiled resources and ray tracing are not written yet, and
+pictures in windows. Bundles, heaps alone, tiled resources and ray tracing are not written yet, and
 how fast the clock of the GPU runs is not told. A function that is not written says so once in the log, and fails
 where it can.
 
@@ -46,6 +46,9 @@ made, and the device stays good.
 
 Whatever goes wrong, the program hears that memory is short: with any other error of a driver the runtime gives up the device. The log has
 the real reason.
+
+Indirect arguments that change more than the numbers of a draw or a dispatch, like a constant or a vertex buffer, need
+`VK_EXT_device_generated_commands`. Without it vkd3d-proton would draw and leave the changes out, so the driver has it refuse them.
 
 `guest_test12.exe` also loses the device on purpose if `lose.dll` stands in for the Vulkan library: in `System32`, rename
 `vulkan-1.dll` to `vulkan-2.dll` and copy `lose.dll` to `vulkan-1.dll`.
