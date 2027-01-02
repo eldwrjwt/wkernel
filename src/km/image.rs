@@ -151,19 +151,17 @@ extern "C" fn missing(c: &mut arch::Context) -> u64 {
 }
 
 /// Where a file is. Directories of driver packages have more in their names than we know.
-fn locate(file: &str) -> Result<std::path::PathBuf> {
+fn locate(file: &str) -> Result<fs::Host> {
     let whole = |f: &str| fs::resolve(&format!(r"\??\C:\Windows\System32\{f}"));
     let Some((package, name)) = file.rsplit_once('\\').filter(|p| p.0.ends_with(".inf")) else { return whole(file) };
     let (parent, package) = package.rsplit_once('\\').unwrap_or_default();
-    let dirs = std::fs::read_dir(whole(parent)?).map_err(|_| OBJECT_PATH_NOT_FOUND)?;
-    let mut found = dirs.flatten().map(|d| d.file_name().to_string_lossy().into_owned());
+    let mut found = whole(parent)?.names().map_err(|_| OBJECT_PATH_NOT_FOUND)?;
     let dir = found.find(|n| n.to_lowercase().starts_with(&format!("{package}_"))).ok_or(OBJECT_NAME_NOT_FOUND)?;
     whole(&format!(r"{parent}\{dir}\{name}"))
 }
 
 fn load(file: &str, base: u64) -> Result<Driver> {
-    let host = locate(file)?;
-    let data = std::fs::read(host).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
+    let data = locate(file)?.read().map_err(|_| OBJECT_NAME_NOT_FOUND)?;
     let pe = Pe::parse(&data)?;
     if pe.machine != arch::MACHINE {
         return Err(INVALID_IMAGE_FORMAT);

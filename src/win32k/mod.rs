@@ -14,7 +14,7 @@ static NAMES: OnceLock<Vec<Option<String>>> = OnceLock::new();
 
 pub fn init() -> Result<()> {
     let Ok(path) = fs::resolve(r"\??\C:\Windows\System32\win32u.dll") else { return Ok(()) };
-    let Ok(file) = std::fs::read(&path) else { return Ok(()) };
+    let Ok(file) = path.read() else { return Ok(()) };
     let pe = &section::image(&path)?.pe;
     let image = pe.layout(&file, pe.base)?;
     let mut names: Vec<Option<String>> = vec![];

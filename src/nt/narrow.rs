@@ -52,7 +52,7 @@ pub fn prepare() {
         if image.pe.machine != machine {
             return Err(INVALID_IMAGE_FORMAT);
         }
-        let file = std::fs::read(&host).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
+        let file = host.read().map_err(|_| OBJECT_NAME_NOT_FOUND)?;
         let all = image.pe.exports(&image.pe.layout(&file, image.pe.base)?)?;
         let find = |n: &str| all.iter().find(|e| e.0 == n).map(|e| e.1);
         let list = |names: &[&str]| names.iter().map(|n| find(n).ok_or(PROCEDURE_NOT_FOUND)).collect::<Result<Vec<_>>>();

@@ -8,13 +8,12 @@ use super::{
     security::{self, Descriptor},
     token::{Token, effective},
 };
-use crate::{catalog, fs, kernel::kernel, lock::Mutex, ob::File, status::*};
+use crate::{catalog, fs::{self, Host}, kernel::kernel, lock::Mutex, ob::File, status::*};
 use std::{
     collections::HashMap,
     fs::Metadata,
     io,
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::*},
@@ -89,16 +88,16 @@ impl Seen {
     }
 }
 
-fn directory(host: &Path) -> Option<&Path> {
-    host.parent().filter(|_| host != fs::root() && host.starts_with(fs::root()))
+fn directory(host: &Host) -> Option<Host> {
+    host.parent().filter(|_| host.on_drive().is_some())
 }
 
-fn bytes(host: &Path, m: &Metadata) -> Bytes {
-    kernel().descriptors.find(m, || look(host, || host.into(), m.is_dir()))
+fn bytes(host: &Host, m: &Metadata) -> Bytes {
+    kernel().descriptors.find(m, || look(host, || host.clone(), m.is_dir()))
 }
 
 /// A file can be reached by `at`; `host` tells its name.
-fn look(at: &Path, host: impl Fn() -> PathBuf, dir: bool) -> Bytes {
+fn look(at: &Host, host: impl Fn() -> Host, dir: bool) -> Bytes {
     if let Some(own) = catalog::own_security(at) {
         return Bytes::Own(own.into());
     }
@@ -107,7 +106,7 @@ fn look(at: &Path, host: impl Fn() -> PathBuf, dir: bool) -> Bytes {
         return Bytes::Image(b);
     }
     // It came by another way than through a program of the guest's.
-    let above = directory(&host).and_then(|d| Some(bytes(d, &d.metadata().ok()?)));
+    let above = directory(&host).and_then(|d| Some(bytes(&d, &d.metadata().ok()?)));
     let parent = above.as_ref().and_then(Bytes::get).and_then(Descriptor::parse);
     parent.map_or(Bytes::None, |p| {
         let given = Descriptor { owner: p.owner.clone(), group: p.group.clone(), ..Default::default() };
@@ -116,7 +115,7 @@ fn look(at: &Path, host: impl Fn() -> PathBuf, dir: bool) -> Bytes {
     })
 }
 
-fn of(at: &Path, host: impl Fn() -> PathBuf, dir: bool) -> Option<Descriptor> {
+fn of(at: &Host, host: impl Fn() -> Host, dir: bool) -> Option<Descriptor> {
     look(at, host, dir).get().and_then(Descriptor::parse)
 }
 
@@ -126,9 +125,10 @@ fn copier(token: &Token) -> u32 {
 }
 
 /// What the directory of a file lets its caller do with that.
-fn by_directory(host: &Path, token: &Token) -> u32 {
-    let Some((d, m)) = directory(host).and_then(|d| Some((d, d.metadata().ok()?))) else { return 0 };
-    let bytes = bytes(d, &m);
+fn by_directory(host: &Host, token: &Token) -> u32 {
+    let Some(d) = directory(host) else { return 0 };
+    let Ok(m) = d.metadata() else { return 0 };
+    let bytes = bytes(&d, &m);
     let has = bytes.get().map_or(!0, |b| security::ask("File", b, token, MAXIMUM_ALLOWED).unwrap_or(0));
     let gives = |of: u32, what: u32| if has & of != 0 { what } else { 0 };
     gives(right::READ_DATA, right::READ_ATTRIBUTES) | gives(right::DELETE_CHILD, rights::DELETE)
@@ -144,16 +144,16 @@ pub struct Way {
 }
 
 /// The rights of a handle to a file that the caller opens as `want`.
-pub fn admit(host: &Path, m: &Metadata, want: u32, way: Way) -> Result<u32> {
+pub fn admit(host: &Host, m: &Metadata, want: u32, way: Way) -> Result<u32> {
     if crate::km::is_caller() {
         return Ok(security::spelled("File", want));
     }
     let token = effective();
     let r = judge(host, m, want, way, &token);
-    security::settle_rights(security::FILES, r, || format!("file {} for {want:#x}", host.display()), want)
+    security::settle_rights(security::FILES, r, || format!("file {host:?} for {want:#x}"), want)
 }
 
-fn judge(host: &Path, m: &Metadata, want: u32, way: Way, token: &Token) -> Result<u32> {
+fn judge(host: &Host, m: &Metadata, want: u32, way: Way, token: &Token) -> Result<u32> {
     security::may_act(token)?;
     let bytes = bytes(host, m);
     let Some(b) = bytes.get() else { return Ok(security::spelled("File", want)) };
@@ -176,21 +176,21 @@ fn judge(host: &Path, m: &Metadata, want: u32, way: Way, token: &Token) -> Resul
 }
 
 /// The rights of a handle to a file that the caller makes as `host`.
-pub fn admit_new(host: &Path, dir: bool, want: u32, backup: bool) -> Result<u32> {
+pub fn admit_new(host: &Host, dir: bool, want: u32, backup: bool) -> Result<u32> {
     let has = security::spelled("File", want);
     if crate::km::is_caller() {
         return Ok(has);
     }
     let add = if dir { right::APPEND_DATA } else { right::WRITE_DATA } | want & rights::SYSTEM_SECURITY;
     let token = effective();
-    let r = match directory(host).map(|d| (d, d.metadata())) {
-        Some((d, Ok(m))) => security::may_act(&token).and_then(|()| match bytes(d, &m).get() {
+    let r = match directory(host).map(|d| (d.metadata(), d)) {
+        Some((Ok(m), d)) => security::may_act(&token).and_then(|()| match bytes(&d, &m).get() {
             Some(b) if !backup || copier(&token) & add != add => security::ask("File", b, &token, add).map(|_| has),
             _ => Ok(has),
         }),
         _ => Ok(has),
     };
-    security::settle_rights(security::FILES, r, || format!("the directory, to make {} in it", host.display()), want)
+    security::settle_rights(security::FILES, r, || format!("the directory, to make {host:?} in it"), want)
 }
 
 /// Whether the caller may pass through the directories to the file `path`, from `base` on. Nearly
@@ -211,27 +211,27 @@ pub fn pass(path: &str, base: &str) -> Result<()> {
             Some(b) => security::ask("File", b, &token, right::EXECUTE),
             None => Ok(0),
         });
-        security::settle_rights(security::FILES, r, || format!("the directory {}, to pass through it", host.display()), 0)?;
+        security::settle_rights(security::FILES, r, || format!("the directory {host:?}, to pass through it"), 0)?;
     }
     Ok(())
 }
 
 /// The descriptor of a file that is to be made as `host`: `given` is the one in the guest's memory
 /// that its maker wants, or zero. None if nothing says more than the defaults.
-pub fn of_new(given: u64, host: &Path, dir: bool) -> Option<Descriptor> {
+pub fn of_new(given: u64, host: &Host, dir: bool) -> Option<Descriptor> {
     let given = (given != 0).then(|| unsafe { Descriptor::read(given) });
-    let above = host.parent().and_then(|p| Some(bytes(p, &p.metadata().ok()?)));
+    let above = host.parent().and_then(|p| Some(bytes(&p, &p.metadata().ok()?)));
     let parent = above.as_ref().and_then(Bytes::get).and_then(Descriptor::parse);
     security::of_file(given, parent.as_ref(), dir, &effective())
 }
 
 /// What the caller may do with a file, by what its descriptor says.
-pub fn effective_access(host: &Path, m: &Metadata) -> u32 {
+pub fn effective_access(host: &Host, m: &Metadata) -> u32 {
     bytes(host, m).get().map_or(0x1F_01FF, |b| security::ask("File", b, &effective(), MAXIMUM_ALLOWED).unwrap_or(0))
 }
 
 /// Gives a file that was just made its descriptor.
-pub fn made(host: &Path, d: &Descriptor) -> io::Result<()> {
+pub fn made(host: &Host, d: &Descriptor) -> io::Result<()> {
     catalog::set_security(host, &host.metadata()?, &d.write(ALL))?;
     kernel().descriptors.sets.fetch_add(1, AcqRel);
     Ok(())
@@ -239,7 +239,7 @@ pub fn made(host: &Path, d: &Descriptor) -> io::Result<()> {
 
 /// What can have one: a file or directory of the guest, but no device of the host and nothing that
 /// wkernel was started with.
-fn place(f: &File) -> Option<(PathBuf, Metadata)> {
+fn place(f: &File) -> Option<(Host, Metadata)> {
     let m = file::stat(f).ok().filter(|m| !f.shared && !file::is_device(f) && (m.is_file() || m.is_dir()))?;
     Some((file::place_of(f), m))
 }
@@ -261,30 +261,29 @@ pub fn set(f: &File, d: &Descriptor) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::nt::token::sid;
-    use std::{fs::Permissions, os::unix::fs::{MetadataExt, PermissionsExt}};
 
     #[test]
     fn a_descriptor_stays_with_the_file() {
         // No directory above hands anything on.
-        fs::set_root(Path::new("/nowhere"));
-        let file = std::env::temp_dir().join(format!("wkernel-security-{}", std::process::id()));
+        fs::set_root("/nowhere".as_ref());
+        let file = Host::temporary(&format!("wkernel-security-{}", std::process::id()));
         let now = || of(&file, || file.clone(), false);
-        std::fs::write(&file, b"").unwrap();
+        file.store(b"").unwrap();
         assert!(now().is_none());
         let d = Descriptor { owner: sid(5, &[18]), group: sid(5, &[32, 544]), dacl: Some(vec![]), control: 0x1000, ..Default::default() };
         // Also with a file that may not be written to.
-        std::fs::set_permissions(&file, Permissions::from_mode(0o444)).unwrap();
+        file.set_mode(0o444).unwrap();
         catalog::set_security(&file, &file.metadata().unwrap(), &d.write(ALL)).unwrap();
         assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o444);
         let back = now().unwrap();
         assert_eq!((&back.owner, &back.group, &back.dacl, &back.sacl, back.control), (&d.owner, &d.group, &d.dacl, &None, 0x1000));
-        std::fs::remove_file(&file).unwrap();
+        file.remove().unwrap();
     }
 
     #[test]
     fn a_file_is_looked_at_once() {
-        let file = std::env::temp_dir().join(format!("wkernel-seen-{}", std::process::id()));
-        std::fs::write(&file, b"").unwrap();
+        let file = Host::temporary(&format!("wkernel-seen-{}", std::process::id()));
+        file.store(b"").unwrap();
         let seen = Seen::default();
         let looks = std::cell::Cell::new(0);
         let find = |m: &Metadata| {
@@ -301,9 +300,9 @@ mod tests {
         assert_eq!((find(&m), find(&m)), (2, 2));
         // With another attribute the host has another time of change for it.
         while file.metadata().unwrap().ctime_nsec() == m.ctime_nsec() {
-            std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+            file.set_mode(0o600).unwrap();
         }
         assert_eq!(find(&file.metadata().unwrap()), 3);
-        std::fs::remove_file(&file).unwrap();
+        file.remove().unwrap();
     }
 }

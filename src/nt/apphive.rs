@@ -5,13 +5,12 @@ use super::{
     registry::{self, registry},
 };
 use crate::{
-    fs,
+    fs::{self, Host},
     kernel::kernel,
     ob::{self, Object},
     status::*,
 };
 use std::{
-    path::{Path, PathBuf},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering::*},
@@ -26,7 +25,7 @@ const READ_ONLY: u32 = 0x2000;
 
 pub struct AppHive {
     root: KeyId,
-    file: PathBuf,
+    file: Host,
     alone: bool,
     writes: bool,
     used: Weak<Use>,
@@ -101,7 +100,7 @@ fn unmount(r: &mut Registry, h: &AppHive) -> Result<()> {
 fn leave(r: &mut Registry, all: &mut Vec<AppHive>) {
     for h in all.extract_if(.., |h| h.used.strong_count() == 0) {
         if let Err(e) = unmount(r, &h) {
-            gap!("cannot unmount {}: {e:#x}", h.file.display());
+            gap!("cannot unmount {:?}: {e:#x}", h.file);
         }
     }
 }
@@ -126,12 +125,12 @@ fn mount(
     all: &mut Vec<AppHive>,
     left: &Arc<AtomicBool>,
     name: &str,
-    file: &Path,
+    file: &Host,
     flags: u32,
 ) -> Result<(KeyId, Arc<Use>)> {
     leave(r, all);
     let alone = flags & ALONE != 0;
-    if let Some(h) = all.iter().find(|h| h.file == file)
+    if let Some(h) = all.iter().find(|h| h.file == *file)
         && let Some(used) = h.used.upgrade()
     {
         return if alone || h.alone { Err(SHARING_VIOLATION) } else { Ok((h.root, used)) };
@@ -143,7 +142,7 @@ fn mount(
     }
     let root = registry::mount_at(r, &utf16(name), file).map_err(registry::status)?;
     let used = Arc::new(Use(left.clone()));
-    all.push(AppHive { root, file: file.into(), alone, writes: flags & READ_ONLY == 0, used: Arc::downgrade(&used) });
+    all.push(AppHive { root, file: file.clone(), alone, writes: flags & READ_ONLY == 0, used: Arc::downgrade(&used) });
     Ok((root, used))
 }
 
@@ -185,7 +184,7 @@ mod tests {
     fn a_hive_stays_while_it_is_used() {
         let dir = std::env::temp_dir().join(format!("wkernel-app-hive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("HIVE");
+        let file = Host::named(dir.join("HIVE"));
         let (mut r, mut all, left) = (Registry::new(), vec![], Arc::default());
         let mut get = |r: &mut _, name, flags| mount(r, &mut all, &left, name, &file, flags);
         assert_eq!(get(&mut r, r"\REGISTRY\A\0", READ_ONLY).err(), Some(OBJECT_NAME_NOT_FOUND));
@@ -204,7 +203,7 @@ mod tests {
         assert_eq!(r.value(other, &utf16("n")).unwrap().data[..], [7, 0, 0, 0]);
         assert_eq!(get(&mut r, r"\REGISTRY\A\5", 0).err(), Some(SHARING_VIOLATION));
         // It is in the file itself, for whoever reads that.
-        let hive = wk_registry::Hive::new(std::fs::read(&file).unwrap()).unwrap();
+        let hive = wk_registry::Hive::new(file.read().unwrap()).unwrap();
         let mut r = Registry::new();
         let root = r.load_hive(&utf16(r"\REGISTRY\MACHINE\X"), Some(hive), None).unwrap();
         assert_eq!(r.value(root, &utf16("n")).unwrap().data[..], [7, 0, 0, 0]);
@@ -215,7 +214,7 @@ mod tests {
     fn one_that_is_unloaded_early_is_gone_for_good() {
         let dir = std::env::temp_dir().join(format!("wkernel-app-hive-early-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("HIVE");
+        let file = Host::named(dir.join("HIVE"));
         let (mut r, mut all, left) = (Registry::new(), vec![], Arc::default());
         let (root, used) = mount(&mut r, &mut all, &left, r"\REGISTRY\A\1", &file, 0).unwrap();
         r.set_value(root, &utf16("n"), 4, &[7, 0, 0, 0]).unwrap();
@@ -223,7 +222,7 @@ mod tests {
         assert_eq!(unload_from(&mut r, &mut all, root, true), Ok(true));
         assert!(all.is_empty() && r.key_info(root).is_err());
         // A new file in its place is not touched when the last key is closed.
-        std::fs::write(&file, wk_registry::empty_hive(7)).unwrap();
+        file.store(&wk_registry::empty_hive(7)).unwrap();
         drop(used);
         leave(&mut r, &mut all);
         let (root, _used) = mount(&mut r, &mut all, &left, r"\REGISTRY\A\2", &file, 0).unwrap();

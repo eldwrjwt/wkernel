@@ -10,7 +10,7 @@ use super::{
     ustr,
 };
 use crate::{
-    fs,
+    fs::{self, Host},
     kernel::kernel,
     lock::{Reading, Writing},
     ob::{self, Object},
@@ -175,10 +175,8 @@ fn network(r: &mut Registry) {
 }
 
 /// What the merged changes of an image's upper layers are called, next to the hive.
-fn changes(hive: &std::path::Path) -> std::path::PathBuf {
-    let mut p = hive.as_os_str().to_owned();
-    p.push(".merged");
-    p.into()
+fn changes(hive: &Host) -> Host {
+    hive.with(".merged")
 }
 
 /// Merges a differencing hive of a container image with the hive of the layer below, for when
@@ -190,16 +188,16 @@ pub fn merge(hive: &str, delta: &str) -> std::result::Result<(), String> {
     let root = r.load_hive(&utf16(r"\REGISTRY\MACHINE\MERGED"), Some(read(hive)?), None).map_err(|e| text(&e))?;
     r.apply_delta(root, &read(delta)?).map_err(|e| text(&e))?;
     let all = r.save_overlay(root).map_err(|e| text(&e))?;
-    std::fs::write(changes(hive.as_ref()), all).map_err(|e| text(&e))
+    changes(&Host::named(hive)).store(&all).map_err(|e| text(&e))
 }
 
 /// Mounts a hive with the changes that were kept of it. Those of another hive are of no use.
-pub(super) fn mount_at(r: &mut Registry, key: &[u16], path: &std::path::Path) -> wk_registry::Result<KeyId> {
-    let hive = || std::fs::read(path).ok().filter(|b| !b.is_empty()).map(Hive::new).transpose();
-    if let Ok(kept) = std::fs::read(changes(path)) {
+pub(super) fn mount_at(r: &mut Registry, key: &[u16], path: &Host) -> wk_registry::Result<KeyId> {
+    let hive = || path.read().ok().filter(|b| !b.is_empty()).map(Hive::new).transpose();
+    if let Ok(kept) = changes(path).read() {
         match r.load_hive(key, hive()?, Some(&kept)) {
             Err(Error::AlreadyExists) => return Err(Error::AlreadyExists),
-            Err(e) => gap!("the changes next to {} do not fit: {e:?}", path.display()),
+            Err(e) => gap!("the changes next to {path:?} do not fit: {e:?}"),
             k => return k,
         }
     }
@@ -214,28 +212,28 @@ pub(super) fn secure(r: &mut Registry, root: KeyId, new: impl FnOnce() -> Vec<u8
 }
 
 /// Writes the changes of the hive mounted at `root` next to its file, if there are new ones.
-pub(super) fn keep(r: &Registry, root: KeyId, path: &std::path::Path) {
+pub(super) fn keep(r: &Registry, root: KeyId, path: &Host) {
     if r.hive_change_count(root) == Ok(0) {
         return;
     }
     let all = r.save_overlay(root).map_err(|e| format!("{e:?}"));
-    let kept = all.and_then(|b| wk_registry::write_file_atomic(&changes(path), &b).map_err(|e| format!("{e:?}")));
+    let kept = all.and_then(|b| changes(path).store(&b).map_err(|e| format!("{e:?}")));
     if let Err(e) = kept {
-        gap!("cannot keep the changes of {}: {e}", path.display());
+        gap!("cannot keep the changes of {path:?}: {e}");
     }
 }
 
 /// Writes the hive mounted at `root` to its file, if it has changed, for others that read that.
-pub(super) fn write_back(r: &Registry, root: KeyId, path: &std::path::Path) {
+pub(super) fn write_back(r: &Registry, root: KeyId, path: &Host) {
     if r.hive_change_count(root) == Ok(0) {
         return;
     }
     let now = fs::nt_time(std::time::SystemTime::now());
     let all = r.save_hive(root, true, now).map_err(|e| format!("{e:?}"));
-    match all.and_then(|b| wk_registry::write_file_atomic(path, &b).map_err(|e| e.to_string())) {
+    match all.and_then(|b| path.store(&b).map_err(|e| e.to_string())) {
         // Changes that were kept are in it now.
-        Ok(()) => drop(std::fs::remove_file(changes(path))),
-        Err(e) => gap!("cannot write {}: {e}", path.display()),
+        Ok(()) => drop(changes(path).remove()),
+        Err(e) => gap!("cannot write {path:?}: {e}"),
     }
 }
 
@@ -635,14 +633,14 @@ fn key_constant(class: u32) -> Result<(usize, Blob)> {
 }
 
 /// A new hive is a file at once, which its owner may look for.
-pub(super) fn begin(file: &std::path::Path) -> Result<()> {
+pub(super) fn begin(file: &Host) -> Result<()> {
     if file.exists() {
         return Ok(());
     }
     // Changes of one that was deleted are not its.
-    let _ = std::fs::remove_file(changes(file));
+    let _ = changes(file).remove();
     let now = fs::nt_time(std::time::SystemTime::now());
-    wk_registry::write_file_atomic(file, &wk_registry::empty_hive(now)).map_err(|_| OBJECT_PATH_NOT_FOUND)
+    file.store(&wk_registry::empty_hive(now)).map_err(|_| OBJECT_PATH_NOT_FOUND)
 }
 
 /// NtSaveKeyEx(key, file, format): writes a key with all below it as a hive to an open file.
@@ -664,7 +662,7 @@ fn save(cx: &mut Cx, format: u32) -> Result<Status> {
     let to = f.fd.try_clone().map(std::fs::File::from);
     let wrote = to.and_then(|to| to.set_len(0).and_then(|_| to.write_all_at(&hive, 0)));
     wrote.map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
-    let _ = std::fs::remove_file(changes(&f.host));
+    let _ = changes(&f.host).remove();
     Ok(SUCCESS)
 }
 
@@ -704,7 +702,7 @@ fn load_and_open(cx: &mut Cx) -> Result<Status> {
     Ok(SUCCESS)
 }
 /// The file of the hive whose root is `k`.
-fn file_of(r: &mut Registry, k: KeyId) -> Option<std::path::PathBuf> {
+fn file_of(r: &mut Registry, k: KeyId) -> Option<Host> {
     let path = r.key_path(k).ok()?;
     let l = r.open_key(None, &utf16(HIVE_LIST), false).ok()?;
     fs::resolve(&units_of(&r.value(l, &path).ok()?.data)).ok()
@@ -938,7 +936,7 @@ mod tests {
     fn changes_are_there_when_the_hive_is_mounted_again() {
         let dir = std::env::temp_dir().join(format!("wkernel-hive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (file, at) = (dir.join("HIVE"), utf16(r"\REGISTRY\MACHINE\KEPT"));
+        let (file, at) = (Host::named(dir.join("HIVE")), utf16(r"\REGISTRY\MACHINE\KEPT"));
         let mut r = Registry::new();
         let root = mount_at(&mut r, &at, &file).unwrap();
         r.set_value(root, &utf16("n"), 4, &[7, 0, 0, 0]).unwrap();
@@ -947,7 +945,7 @@ mod tests {
         let root = mount_at(&mut r, &at, &file).unwrap();
         assert_eq!(r.value(root, &utf16("n")).unwrap().data[..], [7, 0, 0, 0]);
         // What does not fit is left out.
-        std::fs::write(changes(&file), b"?").unwrap();
+        changes(&file).store(b"?").unwrap();
         let mut r = Registry::new();
         let root = mount_at(&mut r, &at, &file).unwrap();
         assert!(r.value(root, &utf16("n")).is_err());

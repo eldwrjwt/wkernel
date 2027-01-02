@@ -56,7 +56,7 @@ fn languages() -> Option<()> {
     let get = arch::first_call(code(f, 0x20), f)?;
     let state = arch::first_variable(code(get, 0x60), get)?;
     let file = |n: &str| {
-        let data = std::fs::read(crate::fs::resolve(&format!(r"\??\C:\Windows\System32\{n}")).ok()?).ok()?;
+        let data = crate::fs::resolve(&format!(r"\??\C:\Windows\System32\{n}")).ok()?.read().ok()?;
         let at = super::ex::zeroed(data.len() as u64);
         unsafe { vm::store(at, &data) };
         Some(at)

@@ -133,7 +133,7 @@ pub struct File {
     pub fd: OwnedFd,
     /// Path in the NT namespace, `\??\C:\...`.
     pub path: String,
-    pub host: std::path::PathBuf,
+    pub host: crate::fs::Host,
     pub dir: bool,
     pub pos: crate::lock::Mutex<u64>,
     pub append: bool,

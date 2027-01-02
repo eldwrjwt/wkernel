@@ -4,6 +4,7 @@ use super::{
     rights::{self, section as right},
 };
 use crate::{
+    fs::Host,
     arch,
     kernel::{self, kernel},
     lock::{Guard, Mutex},
@@ -18,7 +19,6 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::MetadataExt,
     },
-    path::Path,
     sync::{
         Arc,
         atomic::{
@@ -250,7 +250,7 @@ pub struct Image {
     stubs: Option<Stubs>,
     /// All of it in one file, for the few that want that.
     whole: Mutex<Option<OwnedFd>>,
-    host: std::path::PathBuf,
+    host: Host,
     /// The signing level of its file, once somebody asked for it.
     level: AtomicU8,
     /// The same file as it is in the processes of translated programs, once there was one.
@@ -474,11 +474,11 @@ fn is_low(pe: &Pe) -> bool {
 }
 
 /// The shared copy of an image file, which is made if this is its first use.
-pub fn image(host: &Path) -> Result<Arc<Image>> {
+pub fn image(host: &Host) -> Result<Arc<Image>> {
     image_of(&kernel().images, host, false)
 }
-fn image_of(images: &'static Mutex<Images>, host: &Path, low: bool) -> Result<Arc<Image>> {
-    let file = std::fs::File::open(host).map_err(|e| match e.kind() {
+fn image_of(images: &'static Mutex<Images>, host: &Host, low: bool) -> Result<Arc<Image>> {
+    let file = host.open().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => OBJECT_NAME_NOT_FOUND,
         _ => ACCESS_DENIED,
     })?;
@@ -513,7 +513,7 @@ fn image_of(images: &'static Mutex<Images>, host: &Path, low: bool) -> Result<Ar
     };
     let base = movable.then(place).flatten().unwrap_or(pe.base);
     let (own, same, stubs) = share(&pe, (!written).then_some(&file), data, base)?;
-    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, stubs, whole: Mutex::new(None), host: host.into(), level: Image::NOT_ASKED.into(), other: Mutex::new(None) });
+    let i = Arc::new(Image { pe: pe.into(), base, file, same, copy: written, own, stubs, whole: Mutex::new(None), host: host.clone(), level: Image::NOT_ASKED.into(), other: Mutex::new(None) });
     let mut all = images.lock();
     // Another process may have been faster; then its copy is the one.
     if let Some(i) = all.find(&key, time) {
@@ -833,12 +833,12 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64
 }
 
 /// The file of a program, or of what should have been one, as process creation returns it.
-pub fn open_program(nt: &str, host: &Path) -> Result<(u64, Arc<ob::File>)> {
-    let f = std::fs::File::open(host).map_err(|_| ACCESS_DENIED)?;
+pub fn open_program(nt: &str, host: &Host) -> Result<(u64, Arc<ob::File>)> {
+    let f = host.open().map_err(|_| ACCESS_DENIED)?;
     let f = Arc::new(ob::File {
         fd: f.into(),
         path: nt.into(),
-        host: host.into(),
+        host: host.clone(),
         dir: false,
         pos: Default::default(),
         append: false,
@@ -952,7 +952,7 @@ mod tests {
         // Who writes already may go on, and the image stays as it was.
         let w = Writer::new(images, &m).unwrap();
         assert!(w.is_for(&m));
-        let i = image_of(images, &path, false).unwrap();
+        let i = image_of(images, &Host::named(&path), false).unwrap();
         assert!(i.same.is_empty() && images.lock().making.is_empty());
         assert_eq!(i.level(), wk_signature::level::UNSIGNED);
         file.write_all_at(b"changed", 0x1100).unwrap();
@@ -965,12 +965,12 @@ mod tests {
 
         // It is mapped from the file when nobody writes any more.
         file.write_all_at(&f, 0).unwrap();
-        let i = image_of(images, &path, false).unwrap();
+        let i = image_of(images, &Host::named(&path), false).unwrap();
         assert_eq!(i.same.len(), 2);
         // Nobody has signed it, which is found out when somebody asks.
         assert_eq!(i.level.load(Acquire), Image::NOT_ASKED);
         assert_eq!((i.level(), i.level.load(Acquire)), (wk_signature::level::UNSIGNED, wk_signature::level::UNSIGNED));
-        assert!(Arc::ptr_eq(&i, &image_of(images, &path, false).unwrap()));
+        assert!(Arc::ptr_eq(&i, &image_of(images, &Host::named(&path), false).unwrap()));
         assert_eq!(Writer::new(images, &m).err(), Some(SHARING_VIOLATION));
         drop(i);
         drop(Writer::new(images, &m).unwrap());

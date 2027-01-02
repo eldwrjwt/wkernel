@@ -1,7 +1,7 @@
 //! Makes the first process: what the NT kernel puts into a new address space before the
 //! first user-mode instruction runs.
 use crate::{
-    Options, arch, catalog, fs,
+    Options, arch, catalog, fs::{self, Host},
     kernel::{self, Plan, kernel, me, uptime},
     nt::{
         self,
@@ -20,7 +20,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::FileExt,
     },
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering::*},
@@ -44,7 +44,7 @@ pub fn ntdll_export(name: &str) -> Option<u64> {
 pub fn prepare() -> Result<()> {
     crate::gpu::look();
     let image = section::image(&fs::resolve(NTDLL)?)?;
-    let file = std::fs::read(fs::resolve(NTDLL)?).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
+    let file = fs::resolve(NTDLL)?.read().map_err(|_| OBJECT_NAME_NOT_FOUND)?;
     let mem = image.pe.layout(&file, image.pe.base)?;
     nt::init(&image.pe, &mem)?;
     crate::win32k::init()?;
@@ -110,7 +110,7 @@ pub fn callers(sp: u64) -> impl Iterator<Item = u64> {
 pub fn map_nls(name: &str) -> Result<(u64, u64)> {
     let path = format!(r"\??\C:\Windows\System32\{name}");
     map_table(&path, || {
-        let f = std::fs::File::open(fs::resolve(&path)?).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
+        let f = fs::resolve(&path)?.open().map_err(|_| OBJECT_NAME_NOT_FOUND)?;
         let size = f.metadata().map_err(|_| ACCESS_DENIED)?.len();
         Ok((f.into(), size))
     })
@@ -143,7 +143,7 @@ fn std_handles() -> Result<()> {
         let f = File {
             fd: unsafe { OwnedFd::from_raw_fd(dup) },
             path: format!(r"\Device\NamedPipe\Std{n}"),
-            host: PathBuf::from(format!("/proc/self/fd/{dup}")),
+            host: Host::open_as(dup),
             dir: false,
             pos: Default::default(),
             append: false,
@@ -161,14 +161,14 @@ fn std_handles() -> Result<()> {
 }
 
 /// The host path and NT path of the program.
-fn locate(program: &str) -> Result<(PathBuf, String)> {
+fn locate(program: &str) -> Result<(Host, String)> {
     if program.as_bytes().get(1) == Some(&b':') {
         let nt = format!(r"\??\{}", program.replace('/', "\\"));
         return Ok((fs::resolve(&nt)?, nt));
     }
     let host = Path::new(program);
     let name = host.file_name().and_then(|n| n.to_str()).ok_or(OBJECT_NAME_INVALID)?;
-    Ok((host.into(), format!(r"\??\C:\{name}")))
+    Ok((Host::named(host), format!(r"\??\C:\{name}")))
 }
 
 /// KUSER_SHARED_DATA: read-only for the guest, kept up to date through a second mapping.
@@ -404,7 +404,7 @@ fn parameters(exe: &str, args: &[String]) -> Result<u64> {
 /// The API set schema is a section of a DLL that is never loaded as such.
 pub fn api_sets() -> Result<Vec<u8>> {
     let host = fs::resolve(r"\??\C:\Windows\System32\apisetschema.dll")?;
-    let file = std::fs::read(host).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
+    let file = host.read().map_err(|_| OBJECT_NAME_NOT_FOUND)?;
     let pe = Pe::parse(&file)?;
     let s = pe.sections.iter().find(|s| s.name == ".apiset").ok_or(INVALID_IMAGE_FORMAT)?;
     Ok(file.get(s.raw as usize..(s.raw + s.raw_size) as usize).ok_or(INVALID_IMAGE_FORMAT)?.to_vec())

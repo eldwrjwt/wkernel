@@ -15,7 +15,6 @@ use crate::{
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, VecDeque},
-    path::PathBuf,
     ptr::null_mut,
     sync::{
         Arc, OnceLock,
@@ -570,7 +569,7 @@ impl Process {
 
 /// What a new guest process is made of.
 pub struct Plan {
-    pub host: PathBuf,
+    pub host: crate::fs::Host,
     pub path: String,
     pub exe: Arc<Pe>,
     pub file: Option<crate::nt::section::Key>,

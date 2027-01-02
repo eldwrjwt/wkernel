@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     catalog,
-    fs,
+    fs::{self, Host},
     kernel::kernel,
     lock::Mutex,
     ob::{self, File, Object},
@@ -22,15 +22,13 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    ffi::CString,
     fs::Metadata,
     hash::{Hash, Hasher},
     io::ErrorKind,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt},
+        fd::{AsRawFd, BorrowedFd, FromRawFd},
+        unix::fs::MetadataExt,
     },
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering::{Acquire, Relaxed, Release}},
@@ -202,7 +200,7 @@ pub fn is_device(f: &File) -> bool {
     device(&f.path).is_some() || super::disk::is_disk(&f.path) || is_volume(&f.path)
 }
 
-pub(super) fn metadata(host: &Path) -> Result<Metadata> {
+pub(super) fn metadata(host: &Host) -> Result<Metadata> {
     host.metadata().map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))
 }
 
@@ -234,7 +232,7 @@ fn path_of(oa: u64) -> Result<String> {
     file_security::pass(&path, &base)?;
     Ok(path)
 }
-fn at_path(path: &str) -> Result<(PathBuf, Metadata, u32)> {
+fn at_path(path: &str) -> Result<(Host, Metadata, u32)> {
     let (host, m) = fs::stat(path)?;
     kernel().shares.check(&host, m.as_ref().ok())?;
     let m = m.map_err(from_host)?;
@@ -266,7 +264,7 @@ fn stat_by_name(oa: u64, class: u32) -> Result<Blob> {
     if class == CASE { Err(ACCESS_DENIED) } else { Ok(all_of(&host, &m, attributes, class)) }
 }
 
-fn all_of(host: &Path, m: &Metadata, attributes: u32, class: u32) -> Blob {
+fn all_of(host: &Host, m: &Metadata, attributes: u32, class: u32) -> Blob {
     let (alloc, size) = sizes(m);
     let b = times(m).into_iter().fold(Blob::default().q(m.ino()), Blob::q).q(alloc).q(size);
     let b = b.d(attributes).d(reparse::tag(host, attributes)).d(m.nlink() as u32);
@@ -325,21 +323,21 @@ pub struct Shares {
     doomed: AtomicU32,
 }
 
-fn hash(name: &Path) -> u64 {
+fn hash(name: &Host) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
-    name.as_os_str().as_bytes().hash(&mut h);
+    name.hash(&mut h);
     h.finish()
 }
 
 impl Shares {
     /// Whether a file, or the directory it would be in, is marked to be deleted.
-    fn check(&self, name: &Path, m: Option<&Metadata>) -> Result<()> {
+    fn check(&self, name: &Host, m: Option<&Metadata>) -> Result<()> {
         if self.doomed.load(Acquire) == 0 {
             return Ok(());
         }
-        let up = || name.parent().and_then(|up| Some((up, up.metadata().ok()?)));
-        let Some((name, m)) = m.map(|m| (name, m.clone())).or_else(up) else { return Ok(()) };
-        let (files, name) = (self.files.lock(), hash(name));
+        let up = || name.parent().and_then(|up| Some((up.metadata().ok()?, up)));
+        let Some((m, name)) = m.map(|m| (m.clone(), name.clone())).or_else(up) else { return Ok(()) };
+        let (files, name) = (self.files.lock(), hash(&name));
         let marked = files.get(&(m.dev(), m.ino())).is_some_and(|e| e.names.iter().any(|n| n.doomed && n.hash == name));
         if marked { Err(DELETE_PENDING) } else { Ok(()) }
     }
@@ -389,7 +387,7 @@ impl Share {
         self.key == (m.dev(), m.ino())
     }
 
-    fn acquire(shares: &'static Shares, m: &Metadata, name: &Path, mask: Option<ShareMask>) -> Result<Share> {
+    fn acquire(shares: &'static Shares, m: &Metadata, name: &Host, mask: Option<ShareMask>) -> Result<Share> {
         let (key, hash) = ((m.dev(), m.ino()), hash(name));
         let mut all = shares.files.lock();
         if let Some(e) = all.get(&key) {
@@ -449,7 +447,7 @@ impl Share {
         self.with(|names| names.iter().any(|n| n.doomed))
     }
 
-    fn rename(&self, to: &Path) {
+    fn rename(&self, to: &Host) {
         let mut all = self.shares.files.lock();
         all.get_mut(&self.key).expect("open files are listed").names[self.name].hash = hash(to);
     }
@@ -550,7 +548,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         }
     }
     let (host, before) = match dev {
-        Some(d) => (d.into(), Path::new(d).metadata()),
+        Some(d) => (Host::named(d), Host::named(d).metadata()),
         None if disk => fs::stat(r"\??\C:\")?,
         None => fs::stat(path.strip_suffix(REPARSE_INDEX).unwrap_or(&path))?,
     };
@@ -606,7 +604,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     }
     maximum &= has & right::WRITE != 0;
     if dir && before.is_none() {
-        std::fs::create_dir(&host).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
+        host.make_dir().map_err(from_host)?;
     }
     let read = has & (right::READ_DATA | right::EXECUTE) != 0;
     let write = has & right::WRITE != 0 && !maximum;
@@ -634,7 +632,6 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
             _ => 0,
         };
     }
-    let name = CString::new(host.as_os_str().as_bytes()).map_err(|_| OBJECT_NAME_INVALID)?;
     let writes = |flags| !dir && file && flags & libc::O_PATH == 0 && flags & (libc::O_RDWR | libc::O_TRUNC) != 0;
     let mut writer = None;
     if let Some(m) = before.as_ref().filter(|_| writes(flags)) {
@@ -647,8 +644,8 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     let ours = started_with(&path);
     let sys = |f| match ours {
         // Opened by its name a file would have another position, and lose O_APPEND.
-        Some(fd) => unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) },
-        None => unsafe { libc::open(name.as_ptr(), f | libc::O_CLOEXEC, 0o644) },
+        Some(fd) => unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned(),
+        None => host.open_with(f),
     };
     let gets_empty = before.as_ref().filter(|_| flags & libc::O_TRUNC != 0);
     let still = gets_empty.map(super::section::emptying).transpose()?;
@@ -657,15 +654,12 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     }
     let mut fd = sys(flags);
     drop(still);
-    if fd < 0 && maximum && !write {
+    if fd.is_err() && maximum && !write {
         flags &= !libc::O_ACCMODE;
         writer = None;
         fd = sys(flags);
     }
-    if fd < 0 {
-        return Err(host_error());
-    }
-    let fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let fd = std::fs::File::from(fd.map_err(from_host)?);
     if file && (mask.is_some() || before.is_none()) {
         let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
         if share_guard.as_ref().is_none_or(|s| !s.is_for(&m)) {
@@ -1119,13 +1113,13 @@ fn doom(was: u8, flags: u8) -> Result<u8> {
 
 /// The name that a file has now; it may have got another since it was opened, and some other
 /// file its old one.
-pub(super) fn current(f: &File) -> std::io::Result<PathBuf> {
-    std::fs::read_link(format!("/proc/self/fd/{}", f.fd.as_raw_fd()))
+pub(super) fn current(f: &File) -> std::io::Result<Host> {
+    Host::of_open(f.fd.as_raw_fd())
 }
 
-fn remove(f: &File) -> std::io::Result<PathBuf> {
+fn remove(f: &File) -> std::io::Result<Host> {
     let now = current(f)?;
-    if f.dir { std::fs::remove_dir(&now)? } else { std::fs::remove_file(&now)? }
+    if f.dir { now.remove_dir()? } else { now.remove()? }
     Ok(now)
 }
 
@@ -1210,8 +1204,8 @@ fn network(m: &Metadata, attributes: u32) -> Blob {
 }
 
 /// A path by the descriptor, since the name may have gone.
-pub(super) fn place_of(f: &File) -> PathBuf {
-    format!("/proc/self/fd/{}", f.fd.as_raw_fd()).into()
+pub(super) fn place_of(f: &File) -> Host {
+    Host::open_as(f.fd.as_raw_fd())
 }
 
 pub(super) fn stat(f: &File) -> Result<Metadata> {
@@ -1330,7 +1324,6 @@ fn set(cx: &mut Cx) -> Result<Status> {
         19 | 20 | 39 => right::WRITE_DATA,
         _ => rights::NONE,
     })?;
-    let host_ok = |r: i32| if r == 0 { Ok(()) } else { Err(host_error()) };
     match class {
         19 | 20 | 39 if f.dir => return Err(INVALID_PARAMETER),
         4 => {
@@ -1357,9 +1350,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 catalog::change(&at, || current(&f).unwrap_or_default(), &m, to).map_err(from_host)?;
                 watch::report(watch::MODIFIED, f.dir, &f.host);
             }
-            let path = CString::new(at.as_os_str().as_bytes()).unwrap();
-            let ts = [spec(t[1]), spec(t[2])];
-            host_ok(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), ts.as_ptr(), 0) })?;
+            at.set_times([spec(t[1]), spec(t[2])]).map_err(from_host)?;
         }
         10 | 65 | 11 | 72 => {
             let link = matches!(class, 11 | 72);
@@ -1385,7 +1376,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             if f.share.lock().as_ref().is_some_and(Share::is_doomed) {
                 return Err(ACCESS_DENIED);
             }
-            kernel().shares.check(&to, to.symlink_metadata().ok().as_ref())?;
+            kernel().shares.check(&to, to.own_metadata().ok().as_ref())?;
             if link && f.dir {
                 return Err(FILE_IS_A_DIRECTORY);
             }
@@ -1393,7 +1384,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             if moves {
                 file_security::admit_new(&to, f.dir, rights::DELETE, false)?;
             }
-            if to != from && to.symlink_metadata().is_ok() {
+            if to != from && to.own_metadata().is_ok() {
                 if replace & 1 == 0 {
                     return Err(OBJECT_NAME_COLLISION);
                 }
@@ -1408,12 +1399,12 @@ fn set(cx: &mut Cx) -> Result<Status> {
                     return Err(ACCESS_DENIED);
                 }
                 if link {
-                    std::fs::remove_file(&to).map_err(host)?;
+                    to.remove().map_err(host)?;
                 }
             }
             if link {
                 if to != from {
-                    std::fs::hard_link(&from, &to).map_err(host)?;
+                    from.link(&to).map_err(host)?;
                     watch::report(watch::ADDED, false, &to);
                 }
             } else {
@@ -1422,7 +1413,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
                     catalog::change(&from, || from.clone(), &m, catalog::of(&from, &m) | catalog::ARCHIVE).map_err(host)?;
                 }
                 catalog::moves(&from, &to).map_err(host)?;
-                std::fs::rename(&from, &to).map_err(host)?;
+                from.rename(&to).map_err(host)?;
                 if let Some(s) = f.share.lock().as_ref() {
                     s.rename(&to);
                 }
@@ -1452,7 +1443,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 return Err(CANNOT_DELETE);
             }
             if marks && f.dir {
-                if current(&f).and_then(std::fs::read_dir).map_err(from_host)?.next().is_some() {
+                if !current(&f).and_then(|d| d.is_empty()).map_err(from_host)? {
                     return Err(DIRECTORY_NOT_EMPTY);
                 }
             }
@@ -1520,7 +1511,7 @@ fn volume(cx: &mut Cx) -> Result<Status> {
         4 => {
             let kind = match m.mode() & libc::S_IFMT {
                 libc::S_IFREG | libc::S_IFDIR => 7,
-                libc::S_IFCHR if f.host.as_os_str() == "/dev/null" => 0x15,
+                libc::S_IFCHR if f.host.is("/dev/null") => 0x15,
                 _ => 0x11,
             };
             b.d(kind).d(if kind == 7 { 0x2_0020 } else { 0 })
@@ -1588,8 +1579,7 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
         let pattern: Vec<char> = if pattern.is_empty() { vec!['*'] } else { pattern.chars().collect() };
         let ok = |n: &String| fits(&pattern, &n.chars().collect::<Vec<_>>());
         let names: Vec<String> = if pattern.iter().any(|c| "*?<>\"/".contains(*c)) {
-            let all = std::fs::read_dir(&f.host).map_err(|_| ACCESS_DENIED)?;
-            let mut names: Vec<_> = all.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(ok).collect();
+            let mut names: Vec<_> = f.host.names().map_err(|_| ACCESS_DENIED)?.filter(ok).collect();
             names.sort_by_key(|n| n.to_uppercase());
             names
         } else {
@@ -1611,10 +1601,10 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
         // A name that has gone meanwhile is left out.
         let host = match name.as_str() {
             "." => dir.clone(),
-            ".." => dir.parent().unwrap_or(&dir).into(),
+            ".." => dir.parent().unwrap_or_else(|| dir.clone()),
             n => dir.join(n),
         };
-        let Ok(m) = host.symlink_metadata() else {
+        let Ok(m) = host.own_metadata() else {
             *at += 1;
             continue;
         };
@@ -1678,7 +1668,7 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
 fn control(cx: &mut Cx) -> Result<Status> {
     let Object::File(f) = ob::get(cx.a(0))? else { return Err(INVALID_DEVICE_REQUEST) };
     let code = cx.d(5);
-    if f.host.as_os_str() == "/dev/urandom" {
+    if f.host.is("/dev/urandom") {
         let (status, n) = super::cng::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
@@ -1693,7 +1683,7 @@ fn control(cx: &mut Cx) -> Result<Status> {
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
     }
-    if f.path.to_ascii_lowercase().ends_with(r"\wmidatadevice") && f.host.starts_with("/dev") {
+    if f.path.to_ascii_lowercase().ends_with(r"\wmidatadevice") && f.host.is_device() {
         let (status, n) = super::wmi::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
@@ -1703,7 +1693,7 @@ fn control(cx: &mut Cx) -> Result<Status> {
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
     }
-    if f.path.to_ascii_lowercase().ends_with(r"\mountpointmanager") && f.host.starts_with("/dev") {
+    if f.path.to_ascii_lowercase().ends_with(r"\mountpointmanager") && f.host.is_device() {
         let (status, n) = super::mount::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
@@ -1735,6 +1725,7 @@ mod tests {
     };
     use crate::{
         catalog::{HIDDEN, READ_ONLY},
+        fs::Host,
         status::*,
     };
     #[test]
@@ -1814,7 +1805,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("wkernel-share-test-{}", std::process::id()));
         let f = std::fs::File::create(&path).unwrap();
         let m = f.metadata().unwrap();
-        let open = |mask| Share::acquire(shares, &m, &path, Some(mask));
+        let open = |mask| Share::acquire(shares, &m, &Host::named(&path), Some(mask));
         let rw_excl = ShareMask::from(0xC000_0000, 0).unwrap();
         let del_all = ShareMask::from(0x1_0000, 7).unwrap();
         let r_only = ShareMask::from(0x8000_0000, 1).unwrap();
@@ -1858,7 +1849,7 @@ mod tests {
     #[test]
     fn a_name_goes_with_the_last_who_has_it_open() {
         let shares: &'static Shares = Box::leak(Box::default());
-        let (one, two) = (std::env::temp_dir(), std::path::Path::new("/two"));
+        let (one, two) = (Host::named(std::env::temp_dir()), &Host::named("/two"));
         let m = one.metadata().unwrap();
         let open = |name| Share::acquire(shares, &m, name, None);
         let (a, b, other) = (open(&one).unwrap(), open(&one).unwrap(), open(two).unwrap());

@@ -1,5 +1,7 @@
 //! Drive C: is a host directory. Names are looked up exactly first, then without case.
 use crate::{catalog, ob, status::*};
+mod host;
+pub use host::Host;
 use std::{
     collections::HashMap,
     fs::Metadata,
@@ -24,58 +26,52 @@ const TICK: Duration = Duration::from_millis(20);
 /// What is known of the host's directories.
 #[derive(Default)]
 pub struct Names {
-    indexes: HashMap<PathBuf, Index>,
+    indexes: HashMap<Host, Index>,
     /// Where directories are, by the path on the drive as it was given. They may have moved.
-    places: HashMap<String, PathBuf>,
+    places: HashMap<String, Host>,
 }
 
 pub fn set_root(p: &Path) {
     let _ = ROOT.set(p.to_path_buf());
 }
 
-pub fn root() -> &'static Path {
+fn root() -> &'static Path {
     ROOT.get().expect("root is set")
 }
 
 /// The host's name for `name` in `dir`, which may be the short one, from an index that is rebuilt when `dir` changes.
 /// An error if there is no such directory.
-pub fn lookup(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
+pub fn lookup(dir: &Host, name: &str) -> std::io::Result<Option<String>> {
     look(dir, name).map(|found| found.0)
 }
 
 /// Gives what the host says of the file as well, if that took no further look.
-fn look(dir: &Path, name: &str) -> std::io::Result<(Option<String>, Option<Metadata>)> {
-    if let Ok(m) = dir.join(name).symlink_metadata() {
+fn look(dir: &Host, name: &str) -> std::io::Result<(Option<String>, Option<Metadata>)> {
+    if let Ok(m) = dir.join(name).own_metadata() {
         return Ok((Some(name.into()), Some(m).filter(|m| !m.is_symlink())));
     }
     Ok((in_index(&mut crate::kernel::kernel().names.lock().indexes, dir, name)?, None))
 }
 
-fn in_index(all: &mut HashMap<PathBuf, Index>, dir: &Path, name: &str) -> std::io::Result<Option<String>> {
+fn in_index(all: &mut HashMap<Host, Index>, dir: &Host, name: &str) -> std::io::Result<Option<String>> {
     let stamp = dir.metadata()?.modified()?;
     if all.get(dir).is_none_or(|i| i.stamp != stamp || !i.sure) {
         let sure = SystemTime::now().duration_since(stamp).is_ok_and(|d| d > TICK);
-        let names = dir
-            .read_dir()?
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .map(|n| (n.to_lowercase(), n))
-            .collect();
-        all.insert(dir.into(), Index { stamp, sure, names });
+        let names = dir.names()?.map(|n| (n.to_lowercase(), n)).collect();
+        all.insert(dir.clone(), Index { stamp, sure, names });
     }
     let names = &all[dir].names;
-    let is_short = |p: &Path| name.contains('~') && catalog::short(p).eq_ignore_ascii_case(name);
+    let is_short = |p: &Host| name.contains('~') && catalog::short(p).eq_ignore_ascii_case(name);
     Ok(names.get(&name.to_lowercase()).or_else(|| names.values().find(|n| is_short(&dir.join(n)))).cloned())
 }
 
 /// The directory at the end of a path on the drive.
-fn walk(parts: &[&str]) -> Result<PathBuf> {
-    let mut p = root().to_path_buf();
+fn walk(parts: &[&str]) -> Result<Host> {
+    let mut p = Host::drive();
     for c in parts {
-        p.push(lookup(&p, c).ok().flatten().ok_or(OBJECT_PATH_NOT_FOUND)?);
+        let next = p.join(&lookup(&p, c).ok().flatten().ok_or(OBJECT_PATH_NOT_FOUND)?);
         // What is known of files goes by their own path.
-        if p.is_symlink() {
-            p = p.canonicalize().map_err(|_| OBJECT_PATH_NOT_FOUND)?;
-        }
+        p = next.follow().map_err(|_| OBJECT_PATH_NOT_FOUND)?;
     }
     Ok(p)
 }
@@ -120,18 +116,18 @@ pub fn on_drive(nt: &str) -> Option<&str> {
 }
 
 /// The host path of an NT path. The last component may be missing; then it is as given.
-pub fn resolve(nt: &str) -> Result<PathBuf> {
+pub fn resolve(nt: &str) -> Result<Host> {
     find(nt).map(|found| found.0)
 }
 
 /// The host path of an NT path, and what the host says of the file if it is there.
-pub fn stat(nt: &str) -> Result<(PathBuf, std::io::Result<Metadata>)> {
+pub fn stat(nt: &str) -> Result<(Host, std::io::Result<Metadata>)> {
     let (host, known) = find(nt)?;
     let m = known.map_or_else(|| host.metadata(), Ok);
     Ok((host, m))
 }
 
-fn find(nt: &str) -> Result<(PathBuf, Option<Metadata>)> {
+fn find(nt: &str) -> Result<(Host, Option<Metadata>)> {
     // There is no way to other machines; see nt/redirector.rs.
     let of = |p: &str| nt.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
     if [r"\??\UNC\", r"\Device\Mup\", r"\Device\LanmanRedirector\"].into_iter().any(of) {
@@ -154,13 +150,12 @@ fn find(nt: &str) -> Result<(PathBuf, Option<Metadata>)> {
     let key = dir.join("\\");
     let names = || crate::kernel::kernel().names.lock();
     let known = names().places.get(&key).cloned();
-    if let Some(mut p) = known
+    if let Some(p) = known
         && let Ok((real, m)) = look(&p, name)
     {
-        p.push(real.as_deref().unwrap_or(name));
-        return Ok((p, m));
+        return Ok((p.join(real.as_deref().unwrap_or(name)), m));
     }
-    let mut p = walk(dir)?;
+    let p = walk(dir)?;
     let (real, m) = look(&p, name).unwrap_or_default();
     let places = &mut names().places;
     // Many programs make directories with names that come only once.
@@ -168,8 +163,7 @@ fn find(nt: &str) -> Result<(PathBuf, Option<Metadata>)> {
         places.clear();
     }
     places.insert(key, p.clone());
-    p.push(real.as_deref().unwrap_or(name));
-    Ok((p, m))
+    Ok((p.join(real.as_deref().unwrap_or(name)), m))
 }
 
 /// 100 ns units since 1601.
@@ -189,9 +183,9 @@ mod tests {
         let mut all = HashMap::new();
         for i in 0..200 {
             let (name, real) = (format!("a{i}"), format!("A{i}"));
-            assert_eq!(in_index(&mut all, &dir, &name).unwrap(), None);
+            assert_eq!(in_index(&mut all, &Host::named(&dir), &name).unwrap(), None);
             std::fs::write(dir.join(&real), "").unwrap();
-            assert_eq!(in_index(&mut all, &dir, &name).unwrap(), Some(real));
+            assert_eq!(in_index(&mut all, &Host::named(&dir), &name).unwrap(), Some(real));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

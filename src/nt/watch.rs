@@ -7,6 +7,7 @@ use super::{
     io::{self, Device, Request},
 };
 use crate::{
+    fs::Host,
     kernel::kernel,
     lock::Mutex,
     ob::{File, Object, Tables},
@@ -15,7 +16,7 @@ use crate::{
 };
 use std::{
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Weak,
         atomic::{AtomicU32, Ordering::*},
@@ -38,7 +39,7 @@ const KEPT: usize = 512;
 
 /// What one directory handle watches. The first call fixes what it is about.
 pub struct Watcher {
-    dir: PathBuf,
+    dir: Host,
     tree: bool,
     filter: u32,
     extended: bool,
@@ -87,7 +88,7 @@ impl Watcher {
             last = at;
             let mut b = Blob::default().d(0).d(*action);
             if self.extended {
-                let m = self.dir.join(name).metadata().ok();
+                let m = name.to_str().and_then(|n| self.dir.join(n).metadata().ok());
                 let t = m.as_ref().map_or(0, |m| m.modified().map_or(0, crate::fs::nt_time));
                 let (size, id) = m.as_ref().map_or((0, 0), |m| (m.len(), m.ino()));
                 let kind = if m.is_some_and(|m| m.is_dir()) { 0x10 } else { 0x20 };
@@ -101,8 +102,8 @@ impl Watcher {
         Ok((SUCCESS, out))
     }
 
-    fn tell(&self, action: u32, kind: u32, path: &Path, done: &mut Vec<Arc<Request>>) {
-        let Ok(name) = path.strip_prefix(&self.dir) else { return };
+    fn tell(&self, action: u32, kind: u32, path: &Host, done: &mut Vec<Arc<Request>>) {
+        let Some(name) = path.below(&self.dir) else { return };
         let depth = name.components().count();
         if self.filter & kind == 0 || depth == 0 || depth > 1 && !self.tree {
             return;
@@ -124,7 +125,7 @@ impl Watcher {
 
 /// Tells of a change to the file or directory at `path`. The requests it ends are returned,
 /// to be given to `finish`.
-pub fn changed(action: u32, dir: bool, path: &Path) -> Vec<Arc<Request>> {
+pub fn changed(action: u32, dir: bool, path: &Host) -> Vec<Arc<Request>> {
     let mut done = vec![];
     let w = &kernel().watchers;
     if w.count.load(Relaxed) != 0 {
@@ -138,7 +139,7 @@ pub fn changed(action: u32, dir: bool, path: &Path) -> Vec<Arc<Request>> {
     }
     done
 }
-pub fn report(action: u32, dir: bool, path: &Path) {
+pub fn report(action: u32, dir: bool, path: &Host) {
     io::finish(changed(action, dir, path));
 }
 

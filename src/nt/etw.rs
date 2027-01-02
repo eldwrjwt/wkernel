@@ -87,8 +87,8 @@ impl Log {
     /// `limit`: in MB.
     fn create(name: &str, number: u32, limit: u32, size: u32) -> Result<Log> {
         let path = crate::fs::resolve(&format!(r"\??\{}", name.replacen("%d", &number.to_string(), 1)))?;
-        let file = File::options().read(true).write(true).create(true).truncate(true).open(path);
-        let file = file.map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
+        let file = path.open_with(libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC);
+        let file = file.map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?.into();
         let limit = (u64::from(limit) << 20) / u64::from(size);
         Ok(Log { file, name: name.into(), number, limit: if limit == 0 { 0 } else { limit.max(2) }, at: 1 })
     }

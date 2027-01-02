@@ -301,7 +301,7 @@ impl Asked {
 /// is not about them.
 pub fn control(cx: &Cx, f: &File, code: u32) -> Option<Result<Answer>> {
     let disk = is_disk(&f.path);
-    if f.host.starts_with("/dev") {
+    if f.host.is_device() {
         return None;
     }
     let size = {

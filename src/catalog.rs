@@ -6,19 +6,13 @@
 //! That is the extended attribute of Samba, in the text form that its documentation has, so that
 //! a share of the same directory agrees. Short names go by the path only: a file that is made
 //! anew gets the same one, and a file that moves loses it.
-use crate::{fs, nt::reparse, status::*};
+use crate::{fs::Host, nt::reparse, status::*};
 use std::{
-    ffi::{CStr, CString},
-    fs::{Metadata, Permissions},
+    ffi::CStr,
+    fs::Metadata,
     io,
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt},
-        },
-    },
-    path::{Component, Path, PathBuf},
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Component, Path},
     sync::OnceLock,
 };
 
@@ -118,10 +112,10 @@ pub fn load(path: &Path) -> Result<()> {
 }
 
 /// What came with the image under a name of the host's.
-fn original(host: &Path) -> Option<Entry<'static>> {
+fn original(host: &Host) -> Option<Entry<'static>> {
     let table = TABLE.get()?;
     let mut path = String::new();
-    for c in host.strip_prefix(fs::root()).ok()?.components() {
+    for c in host.on_drive()?.components() {
         let Component::Normal(c) = c else { return None };
         path.push('/');
         path.push_str(&c.to_str()?.to_lowercase());
@@ -130,63 +124,46 @@ fn original(host: &Path) -> Option<Entry<'static>> {
 }
 
 /// The short name of a file, if it has one besides its own. All of them have a `~`.
-pub fn short(host: &Path) -> &'static str {
+pub fn short(host: &Host) -> &'static str {
     original(host).map_or("", |e| e.short)
 }
 
 /// The security descriptor that a file came with, in one piece.
-pub fn original_security(host: &Path) -> Option<&'static [u8]> {
+pub fn original_security(host: &Host) -> Option<&'static [u8]> {
     original(host).map(|e| e.descriptor).filter(|d| !d.is_empty())
 }
 
 /// The one that it was given since.
-pub fn own_security(at: &Path) -> Option<Vec<u8>> {
-    get(at, SECURITY, MOST).ok()
+pub fn own_security(at: &Host) -> Option<Vec<u8>> {
+    at.attribute(SECURITY, MOST).ok()
 }
 
-pub fn set_security(at: &Path, m: &Metadata, data: &[u8]) -> io::Result<()> {
-    let mode = |m| std::fs::set_permissions(at, Permissions::from_mode(m));
+pub fn set_security(at: &Host, m: &Metadata, data: &[u8]) -> io::Result<()> {
     // Linux wants write access even of the owner.
     let locked = m.mode() & 0o200 == 0;
     if locked {
-        mode(m.mode() & 0o7777 | 0o200)?;
+        at.set_mode(m.mode() & 0o7777 | 0o200)?;
     }
-    let done = set(at, SECURITY, data);
+    let done = at.set_attribute(SECURITY, data);
     if locked {
-        mode(m.mode() & 0o7777)?;
+        at.set_mode(m.mode() & 0o7777)?;
     }
     done
 }
 
-/// An extended attribute of at most `most` bytes.
-pub fn get(at: &Path, name: &CStr, most: usize) -> io::Result<Vec<u8>> {
-    let (path, mut b) = (CString::new(at.as_os_str().as_bytes())?, vec![0u8; most]);
-    let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), b.as_mut_ptr().cast(), most) };
-    b.truncate(usize::try_from(n).map_err(|_| io::Error::last_os_error())?);
-    Ok(b)
-}
-
-pub fn set(at: &Path, name: &CStr, data: &[u8]) -> io::Result<()> {
-    let path = CString::new(at.as_os_str().as_bytes())?;
-    match unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), data.as_ptr().cast(), data.len(), 0) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
-fn own(at: &Path) -> Option<u32> {
-    get(at, NAME, 16).ok().and_then(|b| parse(&b))
+fn own(at: &Host) -> Option<u32> {
+    at.attribute(NAME, 16).ok().and_then(|b| parse(&b))
 }
 
 /// The attributes of a file without any of its own.
-fn default(host: impl Fn() -> PathBuf, dir: bool) -> u32 {
+fn default(host: impl Fn() -> Host, dir: bool) -> u32 {
     let entry = TABLE.get().and_then(|_| original(&host()));
     entry.map_or(if dir { 0 } else { ARCHIVE }, |e| e.attributes)
 }
 
 /// The attributes of a file that can be reached by `at`, without what the host knows itself.
 /// `host` tells its name, which takes a look that is not always needed.
-pub fn of_open(at: &Path, host: impl Fn() -> PathBuf, m: &Metadata) -> u32 {
+pub fn of_open(at: &Host, host: impl Fn() -> Host, m: &Metadata) -> u32 {
     let own = own(at);
     let point = m.is_file() && reparse::is_one(at, m, own.unwrap_or(0) & REPARSE_POINT != 0);
     own.map_or_else(|| default(host, m.is_dir()), |a| a & SETTABLE)
@@ -194,35 +171,35 @@ pub fn of_open(at: &Path, host: impl Fn() -> PathBuf, m: &Metadata) -> u32 {
         | if point { REPARSE_POINT } else { 0 }
 }
 
-pub fn of(host: &Path, m: &Metadata) -> u32 {
-    of_open(host, || host.into(), m)
+pub fn of(host: &Host, m: &Metadata) -> u32 {
+    of_open(host, || host.clone(), m)
 }
 
 /// Gives a file these attributes.
-pub fn change(at: &Path, host: impl Fn() -> PathBuf, m: &Metadata, to: u32) -> io::Result<()> {
+pub fn change(at: &Host, host: impl Fn() -> Host, m: &Metadata, to: u32) -> io::Result<()> {
     if of_open(at, host, m) == to {
         return Ok(());
     }
     reparse::renew(at, m)?;
     if to & READ_ONLY == 0 && m.mode() & 0o222 == 0 {
-        std::fs::set_permissions(at, Permissions::from_mode(m.mode() & 0o6777 | 0o200))?;
+        at.set_mode(m.mode() & 0o6777 | 0o200)?;
     }
     write(at, to)
 }
 
 /// Gives a file that was just made these attributes.
-pub fn made(host: &Path, dir: bool, to: u32) -> io::Result<()> {
-    if default(|| host.into(), dir) == to { Ok(()) } else { write(host, to) }
+pub fn made(host: &Host, dir: bool, to: u32) -> io::Result<()> {
+    if default(|| host.clone(), dir) == to { Ok(()) } else { write(host, to) }
 }
 
-fn write(at: &Path, attributes: u32) -> io::Result<()> {
-    set(at, NAME, format!("{:#x}", if attributes == 0 { NORMAL } else { attributes }).as_bytes())
+fn write(at: &Host, attributes: u32) -> io::Result<()> {
+    at.set_attribute(NAME, format!("{:#x}", if attributes == 0 { NORMAL } else { attributes }).as_bytes())
 }
 
 /// Called before a file or directory gets another name. The table goes by names, so what it says
 /// of the old one is written down, and what it says of the new one must not count.
-pub fn moves(from: &Path, to: &Path) -> io::Result<()> {
-    let m = from.symlink_metadata()?;
+pub fn moves(from: &Host, to: &Host) -> io::Result<()> {
+    let m = from.own_metadata()?;
     if m.is_symlink() || original(from).is_none() && original(to).is_none() {
         return Ok(());
     }
@@ -231,12 +208,11 @@ pub fn moves(from: &Path, to: &Path) -> io::Result<()> {
         reparse::renew(from, &m)?;
         write(from, attributes)?;
     }
-    if let (Some(d), Err(_)) = (original_security(from), get(from, SECURITY, MOST)) {
+    if let (Some(d), Err(_)) = (original_security(from), from.attribute(SECURITY, MOST)) {
         set_security(from, &from.metadata()?, d)?;
     }
     if m.is_dir() {
-        for e in from.read_dir()? {
-            let name = e?.file_name();
+        for name in from.names()? {
             moves(&from.join(&name), &to.join(&name))?;
         }
     }
@@ -292,23 +268,23 @@ mod tests {
 
     #[test]
     fn what_was_changed_is_kept_with_the_file() {
-        let file = std::env::temp_dir().join(format!("wkernel-catalog-{}", std::process::id()));
-        std::fs::write(&file, b"").unwrap();
+        let file = Host::temporary(&format!("wkernel-catalog-{}", std::process::id()));
+        file.store(b"").unwrap();
         let m = || file.metadata().unwrap();
         assert_eq!(of(&file, &m()), ARCHIVE);
         for a in [HIDDEN | SYSTEM, 0, READ_ONLY] {
             change(&file, || file.clone(), &m(), a).unwrap();
             assert_eq!(of(&file, &m()), a);
         }
-        assert_eq!(get(&file, NAME, 16).unwrap(), b"0x1");
+        assert_eq!(file.attribute(NAME, 16).unwrap(), b"0x1");
         for bad in [&b"zz"[..], &[0x30; 300]] {
-            set(&file, NAME, bad).unwrap();
+            file.set_attribute(NAME, bad).unwrap();
             assert_eq!(of(&file, &m()), ARCHIVE);
         }
-        std::fs::set_permissions(&file, Permissions::from_mode(0o444)).unwrap();
+        file.set_mode(0o444).unwrap();
         assert_eq!(of(&file, &m()), ARCHIVE | READ_ONLY);
         change(&file, || file.clone(), &m(), HIDDEN).unwrap();
         assert_eq!(of(&file, &m()), HIDDEN);
-        std::fs::remove_file(&file).unwrap();
+        file.remove().unwrap();
     }
 }
