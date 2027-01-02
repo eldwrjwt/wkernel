@@ -101,6 +101,10 @@ Guests reach no other machine unless `--net` is given: they have the loopback in
   192.0.2.53, of which only port 53 answers. **Names that only the host's network knows can be
   resolved too**, and the machines behind them reached. The host's search domains are not passed on.
 
+Windows itself then uses the network as on any other machine. To learn whether it has Internet
+access, it asks for `www.msftconnecttest.com` and `dns.msftncsi.com`, which are Microsoft's, and what
+else the image has, such as the updater of Edge, may look for its makers too.
+
 `ping` does not work yet.
 
 ## Vulkan and Direct3D 11
