@@ -215,7 +215,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let e = [cx.a(3), cx.a(4), cx.a(5) & 0xFFFF_FFFF, cx.a(6)];
         let now = {
             let mut t = tables();
-            let (packet, target, port) = (t.find(cx.a(0), right::QUERY)?, t.find(cx.a(2), rights::SYNCHRONIZE)?, port_id(&mut t, cx.a(1))?);
+            let (packet, target, port) = (t.find(cx.a(0), right::QUERY)?, super::security::object_of(&mut t, cx.a(2), rights::SYNCHRONIZE)?, port_id(&mut t, cx.a(1))?);
             t.arm(packet, port, target, e)?
         };
         cx.put(7, u8::from(now));

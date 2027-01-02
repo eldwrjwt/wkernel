@@ -790,7 +790,7 @@ pub fn widen(t: &mut Tables, from: &Handle, want: u32, token: &Token) -> Result<
 }
 
 /// The object of a handle, or of a pseudo-handle of the calling process or thread.
-fn object_of(t: &mut Tables, h: u64, need: u32) -> Result<ObjId> {
+pub fn object_of(t: &mut Tables, h: u64, need: u32) -> Result<ObjId> {
     let own = match h as i64 {
         -1 => crate::kernel::me().id.get(),
         -2 => crate::kernel::thread().id.get(),

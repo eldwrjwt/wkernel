@@ -56,7 +56,7 @@ fn event(cx: &mut Cx, to: bool) -> Result<Status> {
         Object::Event { signaled, .. } => Ok(std::mem::replace(signaled, to)),
         _ => Err(OBJECT_TYPE_MISMATCH),
     })??;
-    if cx.name != "NtClearEvent" {
+    if cx.name != "NtClearEvent" && cx.name != "NtSetEventEx" {
         cx.put(1, u32::from(old));
     }
     Ok(SUCCESS)
@@ -108,6 +108,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtOpenEvent", |cx| open(cx, "Event")),
     ("NtSetEvent", |cx| event(cx, true)),
+    // Its second argument says what to do with a lock, for the scheduler; it is no place for the old state.
+    ("NtSetEventEx", |cx| event(cx, true)),
     ("NtPulseEvent", |cx| {
         let mut t = tables();
         let id = t.find(cx.a(0), right::MODIFY)?;
