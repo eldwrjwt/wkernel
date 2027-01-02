@@ -3,6 +3,8 @@
 //!
 //! What is not the host's: the hardware address, and the server for names, [`RESOLVER`]. That one
 //! is no machine. What is sent to its port 53 goes to the server that the host itself asks.
+use super::{Blob, Cx, registry};
+use crate::{status::*, vm};
 use std::{
     net::Ipv4Addr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -21,6 +23,8 @@ pub const LUID: u64 = 6 << 48 | 0x8000 << 24;
 /// The type of Ethernet.
 pub const KIND: u32 = (LUID >> 48) as u32;
 pub const GUID: [u8; 16] = [0x3A, 0x0E, 0x5D, 0x77, 0x2C, 0xB1, 0x52, 0x4E, 0x8F, 0x46, 0x19, 0xC4, 0xA2, 0x7B, 0x60, 0xD8];
+/// The physical medium: Ethernet again.
+pub const MEDIUM: u32 = 14;
 pub const NAME: &str = "Ethernet";
 pub const DESCRIPTION: &str = "Network of the host";
 /// Locally administered.
@@ -236,11 +240,89 @@ fn first(text: &str) -> Option<[u8; 4]> {
     })
 }
 
+/// Where the network setup service has the interfaces that it knows, by their identifiers.
+pub const SET_UP: &str = r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\NetworkSetup2\Interfaces";
+
+/// The name of the adapter, which its user may have changed.
+pub fn name() -> String {
+    let given = registry::text(&format!(r"{SET_UP}\{}\Kernel", guid()), "IfAlias");
+    given.filter(|n| !n.is_empty()).map_or_else(|| NAME.into(), |n| n.chars().take(128).collect())
+}
+
 /// The identifier as names of keys have it.
 pub fn guid() -> String {
     let [a, b, c, d, e, f, g, h, rest @ ..] = GUID;
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02X}")).collect::<String>();
     format!("{{{}-{}-{}-{}-{}}}", hex(&[d, c, b, a]), hex(&[f, e]), hex(&[h, g]), hex(&rest[..2]), hex(&rest[2..]))
+}
+
+/// Whether a path names the adapter's device, and there is an adapter.
+pub fn is_device(path: &str) -> bool {
+    let name = [r"\device\", r"\??\", r"\dosdevices\", r"\global??\"].iter().find_map(|d| {
+        let (start, name) = path.split_at_checked(d.len())?;
+        start.eq_ignore_ascii_case(d).then_some(name)
+    });
+    name.is_some_and(|n| n.eq_ignore_ascii_case(&guid())) && adapter().is_some()
+}
+/// IOCTL_NDIS_QUERY_GLOBAL_STATS: what the driver says of the adapter, by the number of an object.
+const QUERY: u32 = 0x17_0002;
+/// The same for a list of numbers.
+const QUERY_ALL: u32 = 0x17_003E;
+/// Passes a request to the driver. Its result is in the structure, at 0x24, and the number of what it
+/// is about at 4.
+const PASS: u32 = 0x17_009C;
+pub fn control(cx: &mut Cx) -> Result<u64> {
+    let (code, given) = (cx.d(5), cx.d(7).min(0x1000) as usize);
+    let what: Vec<_> = unsafe { vm::bytes(cx.a(6), given) }.as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+    let a = adapter().ok_or(NOT_FOUND)?;
+    let found = match (code, &what[..]) {
+        (QUERY, []) => return Err(INVALID_PARAMETER),
+        (QUERY, [n, ..]) => object(a, *n).ok_or_else(|| {
+            gap!("object {n:#x} of the network adapter");
+            NOT_SUPPORTED
+        })?,
+        (QUERY_ALL, all) => objects(a, all),
+        // These are about what hardware does by itself, and there is none.
+        (PASS, all) if all.len() >= 11 => {
+            note!("request {:x?} to the driver of the network adapter", &all[..11]);
+            let mut b = all.to_vec();
+            b[9] = NOT_SUPPORTED;
+            b[..11].iter().fold(Blob::default(), |b, w| b.d(*w))
+        }
+        _ => {
+            gap!("request {code:#x} to the network adapter");
+            return Err(INVALID_DEVICE_REQUEST);
+        }
+    };
+    if (cx.d(9) as usize) < found.0.len() {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    unsafe { vm::store(cx.a(8), &found.0) };
+    Ok(found.0.len() as u64)
+}
+/// Each behind its number and its size. Those that nobody knows are left out.
+fn objects(a: &Adapter, all: &[u32]) -> Blob {
+    let known = all.iter().filter_map(|n| Some((*n, object(a, *n)?)));
+    known.fold(Blob::default(), |b, (n, v)| b.d(n).d(v.0.len() as u32).bytes(&v.0))
+}
+fn object(a: &Adapter, what: u32) -> Option<Blob> {
+    const HEADER: u32 = 14;
+    let b = Blob::default();
+    Some(match what {
+        // The medium, as it can be and as it is: Ethernet.
+        0x1_0103 | 0x1_0104 => b.d(0),
+        // The longest packet, without what Ethernet puts before it and with that.
+        0x1_0106 => b.d(a.mtu),
+        0x1_0111 => b.d(a.mtu + HEADER),
+        // In steps of 100 bits per second.
+        0x1_0107 => b.d((a.speed? / 100).try_into().unwrap_or(u32::MAX)),
+        0x1_010D => b.bytes(DESCRIPTION.as_bytes()).b(0),
+        // Whether it is connected, where 1 is for no.
+        0x1_0114 => b.d(u32::from(!a.on)),
+        0x1_0202 => b.d(MEDIUM),
+        0x101_0101 | 0x101_0102 => b.bytes(&HARDWARE),
+        _ => return None,
+    })
 }
 
 /// What the registry says of the adapter, below `Services` of the control set: how each version
@@ -283,6 +365,18 @@ pub mod tests {
         let limits = Limits { life: 100, parts: 20 };
         let (v4, gate4) = (([10, 1, 130, 7], 17), [10, 1, 128, 1]);
         Adapter { name: "e0".into(), on: true, epoch: 0, v4, gate4, v6, gate6, mtu: 1400, speed: None, limits }
+    }
+
+    #[test]
+    fn a_driver_answers() {
+        let (on, off) = (one(), Adapter { on: false, speed: Some(1_000_000_000), ..one() });
+        let of = |a, what| object(a, what).map(|b| b.0);
+        assert_eq!([of(&on, 0x1_0114), of(&off, 0x1_0114)], [Some(vec![0; 4]), Some(vec![1, 0, 0, 0])]);
+        assert_eq!([of(&on, 0x1_0107), of(&off, 0x1_0107)], [None, Some(10_000_000u32.to_le_bytes().to_vec())]);
+        assert_eq!(of(&on, 0x101_0102), Some(HARDWARE.to_vec()));
+        // Without the speed, which nobody knows.
+        let all = [0x1_0114u32, 4, 0, 0x1_0202, 4, MEDIUM].iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>();
+        assert_eq!(objects(&on, &[0x1_0114, 0x1_0107, 0x1_0202]).0, all);
     }
 
     #[test]

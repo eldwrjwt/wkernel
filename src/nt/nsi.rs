@@ -8,9 +8,9 @@ use super::{
     Blob, Cx, access,
     adapter::{self, Adapter, LOOPBACK_6, Limits, adapter},
     afd::{self, LISTENS, Seen, Totals},
-    echo, io, narrow,
+    echo, etw, io, narrow,
     news::{self, Kind, Wish},
-    sddl,
+    registry, sddl,
     security::{self, mapping},
     token::effective,
 };
@@ -25,6 +25,8 @@ use std::sync::{Arc, OnceLock, atomic::Ordering::Relaxed};
 const PARAMETER: u32 = 0x12_0007;
 const SET_PARAMETER: u32 = 0x12_000B;
 const ROW: u32 = 0x12_000F;
+/// All that is kept of a row for the next start.
+const KEPT_ROW: u32 = 0x12_004B;
 const SET_ROW: u32 = 0x12_0013;
 const ROWS: u32 = 0x12_001B;
 /// The service that tells of changes registers for news of a table. See [`news`].
@@ -84,6 +86,8 @@ const BY_GUID: u32 = 11;
 /// The identifier that the default compartment has on every system.
 const GUID: [u8; 16] = [0x82, 0x29, 0x06, 0xB1, 0x18, 0x2B, 0x4F, 0x4B, 0xB3, 0xD5, 0xA7, 0x8D, 0xDB, 0x9C, 0xDD, 0x49];
 const DEFAULT: u32 = 1;
+/// The number of the first interface beside the adapter and the loopback one.
+const FIRST: u32 = 3;
 
 /// The parts of a row: what can be changed, what changes by itself, and what never does.
 type Row = [Vec<u8>; 3];
@@ -244,7 +248,11 @@ pub fn wait(cx: &mut Cx) -> Result<Status> {
 
 /// The services of the network do, and who may set up the network.
 fn may_write() -> Result<()> {
-    let d = sddl::parse("O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LS)(A;;FA;;;NS)(A;;FA;;;NO)")?;
+    may_act("O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LS)(A;;FA;;;NS)(A;;FA;;;NO)")
+}
+/// Whether the caller is one of those that the descriptor lets write.
+pub fn may_act(who: &str) -> Result<()> {
+    let d = sddl::parse(who)?;
     let token = effective();
     security::may_act(&token)?;
     access::granted(&d, &token, 2, &mapping("File")).map(|_| ())
@@ -252,13 +260,25 @@ fn may_write() -> Result<()> {
 
 /// The rows of a table with their keys.
 fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &All) -> Vec<(Vec<u8>, Row)> {
+    rows_with(module, table, adapter, kept, adapter::NAME.into(), &[])
+}
+/// The same with what the registry says of interfaces.
+fn rows_now(module: u32, table: u32, adapter: Option<&Adapter>, kept: &All) -> Vec<(Vec<u8>, Row)> {
+    if module != INTERFACES {
+        return rows(module, table, adapter, kept);
+    }
+    rows_with(module, table, adapter, kept, adapter::name(), &absent(adapter.is_some()))
+}
+/// The adapter has this name, and these interfaces are not there.
+fn rows_with(module: u32, table: u32, adapter: Option<&Adapter>, kept: &All, name: String, gone: &[Card]) -> Vec<(Vec<u8>, Row)> {
     if let Some(r) = standing(module, table) {
         return r;
     }
-    let (v6, both) = (module == VERSION_6, [Card::of(adapter), Some(Card::loopback())]);
-    let cards = || both.iter().flatten();
+    let v6 = module == VERSION_6;
+    let both: Vec<_> = Card::of(adapter).map(|c| Card { name, ..c }).into_iter().chain([Card::loopback()]).collect();
+    let cards = || both.iter().chain(gone);
     // Of the adapter, only if it has such an address.
-    let users = || cards().filter(|c| !v6 || if c.solid { adapter.is_some_and(|a| !a.v6.is_empty()) } else { LOOPBACK_6.load(Relaxed) });
+    let users = || both.iter().filter(|c| !v6 || if c.solid { adapter.is_some_and(|a| !a.v6.is_empty()) } else { LOOPBACK_6.load(Relaxed) });
     match (module, table) {
         (INTERFACES, ALL) => cards().map(|c| (c.key(), c.interface())).collect(),
         (INTERFACES, SHORT) => cards().map(|c| (c.key(), c.short())).collect(),
@@ -379,6 +399,9 @@ fn and(b: Blob, more: &[u8]) -> Blob {
 
 /// Whether it is wanted, and whether it works, where 2 is for no.
 const UP: u32 = 1;
+const DOWN: u32 = 2;
+/// How an interface works that is only set up.
+const NOT_PRESENT: u32 = 6;
 const CONNECTED: u32 = 1;
 /// What the speed is when nobody knows it.
 const UNKNOWN: u64 = u64::MAX;
@@ -387,13 +410,15 @@ const UNKNOWN: u64 = u64::MAX;
 struct Card {
     index: u32,
     luid: u64,
-    name: &'static str,
-    description: &'static str,
+    name: String,
+    description: String,
     guid: [u8; 16],
     hardware: &'static [u8],
     /// Whether it is the adapter, which is a piece of hardware with a connector.
     solid: bool,
-    /// How others are reached: 1 not at all, 2 also all at once.
+    /// Whether it is there, and not only set up.
+    present: bool,
+    /// How others are reached: 1 not at all, 2 also all at once, 3 only one is there.
     access: u32,
     /// The kinds of the medium, for programs and as it is.
     medium: [u32; 2],
@@ -408,14 +433,15 @@ impl Card {
         a.map(|a| Card {
             index: adapter::INDEX,
             luid: adapter::LUID,
-            name: adapter::NAME,
-            description: adapter::DESCRIPTION,
+            name: adapter::NAME.into(),
+            description: adapter::DESCRIPTION.into(),
             guid: adapter::GUID,
             hardware: &adapter::HARDWARE,
             solid: true,
+            present: true,
             access: 2,
             // 802.3, twice.
-            medium: [0, 14],
+            medium: [0, adapter::MEDIUM],
             on: a.on,
             epoch: a.epoch,
             mtu: a.mtu,
@@ -428,11 +454,12 @@ impl Card {
         Card {
             index: adapter::LOOPBACK,
             luid: adapter::LOOPBACK_LUID,
-            name: "Loopback Pseudo-Interface 1",
-            description: "Software Loopback Interface 1",
+            name: "Loopback Pseudo-Interface 1".into(),
+            description: "Software Loopback Interface 1".into(),
             guid: adapter::LOOPBACK_GUID,
             hardware: &[],
             solid: false,
+            present: true,
             access: 1,
             medium: [17, 0],
             on: true,
@@ -442,15 +469,60 @@ impl Card {
             metric: 75,
         }
     }
+    /// One that the network setup service has written down, by its identifier. `known` is which of
+    /// them have a number, by which it stays known until the next start.
+    fn set_up(name: &str, known: &mut Vec<u64>) -> Option<Card> {
+        const TUNNEL: u32 = 131;
+        let key = format!(r"{}\{name}\Kernel", adapter::SET_UP);
+        let number = |n| registry::number(&key, n);
+        let text = |n| registry::text(&key, n).map(|s| s.chars().take(128).collect::<String>()).unwrap_or_default();
+        let kind = number("IfType")?;
+        let luid = u64::from(kind & 0xFFFF) << 48 | u64::from(number("NetLuidIndex")? & 0xFF_FFFF) << 24;
+        let ours = luid == adapter::LUID;
+        let place = known.iter().position(|l| *l == luid).unwrap_or_else(|| {
+            known.push(luid);
+            known.len() - 1
+        });
+        Some(Card {
+            index: if ours { adapter::INDEX } else { place as u32 + FIRST },
+            luid,
+            name: text("IfAlias"),
+            description: text("IfDescr"),
+            guid: etw::guid(name)?,
+            hardware: &[],
+            solid: ours,
+            present: false,
+            access: if kind == TUNNEL { 3 } else { 2 },
+            medium: [number("MediaType")?, number("PhysicalMediaType")?],
+            on: false,
+            epoch: 0,
+            mtu: 0,
+            speed: 0,
+            metric: 0,
+        })
+    }
     fn key(&self) -> Vec<u8> {
         self.luid.to_le_bytes().to_vec()
     }
+    fn wanted(&self) -> u32 {
+        if self.present { UP } else { DOWN }
+    }
     fn state(&self) -> u32 {
-        if self.on { UP } else { 2 }
+        if !self.present {
+            NOT_PRESENT
+        } else if self.on {
+            UP
+        } else {
+            DOWN
+        }
     }
     /// Why it does not work: nothing is connected.
     fn lacks(&self) -> u32 {
-        if self.on { 0 } else { 2 }
+        if self.on || !self.present { 0 } else { 2 }
+    }
+    /// Whether the medium is connected, which nobody knows of what is not there.
+    fn line(&self) -> u32 {
+        if self.present { self.state() } else { 0 }
     }
     /// The hardware address behind its length.
     fn hardware(&self, b: Blob) -> Blob {
@@ -461,7 +533,7 @@ impl Card {
     /// What never changes of the interface: number, description, kind, identifier. `SHORT` has the
     /// hardware address among the rest, `ALL` has it here.
     fn fixed(&self, whole: bool) -> Vec<u8> {
-        let b = text(Blob::default().d(self.index), self.description, 0x204);
+        let b = text(Blob::default().d(self.index), &self.description, 0x204);
         // In both directions, always there.
         let b = and(b.w((self.luid >> 48) as u16).at(0x20C).d(self.access).d(0).d(1), &self.guid);
         // Whether it has a connector and is a piece of hardware.
@@ -470,16 +542,16 @@ impl Card {
         b.d(1).d(self.medium[0]).d(self.medium[1]).0
     }
     fn interface(&self) -> Row {
-        let b = text(Blob::default().at(0x10).d(UP), self.name, 0x204);
+        let b = text(Blob::default().at(0x10).d(self.wanted()), &self.name, 0x204);
         let changeable = self.hardware(b).at(0x444).0;
-        let counted = Blob::default().d(self.state()).d(self.lacks()).d(self.state()).d(0).d(self.mtu).d(0).q(self.speed).q(self.speed);
+        let counted = Blob::default().d(self.state()).d(self.lacks()).d(self.line()).d(0).d(self.mtu).d(0).q(self.speed).q(self.speed);
         [changeable, counted.at(0xD0).d(DEFAULT).d(0).0, self.fixed(true)]
     }
     fn short(&self) -> Row {
-        let b = text(Blob::default().d(DEFAULT).at(0x14), self.name, 0x204);
+        let b = text(Blob::default().d(DEFAULT).at(0x14), &self.name, 0x204);
         let b = self.hardware(b.d(self.state()).d(self.lacks()).d(self.mtu)).at(0x248);
-        let b = and(b, self.hardware).at(0x268).d(UP).at(0x270).q(self.speed).q(self.speed);
-        [vec![], b.at(0x284).d(self.state()).at(0x290).0, self.fixed(false)]
+        let b = and(b, self.hardware).at(0x268).d(self.wanted()).at(0x270).q(self.speed).q(self.speed);
+        [vec![], b.at(0x284).d(self.line()).at(0x290).0, self.fixed(false)]
     }
 
     /// How a version of the protocol is set up on the interface.
@@ -495,6 +567,13 @@ impl Card {
         let able = self.solid.into();
         [changeable, counted, Blob::default().b(able).b(able).at(4).d(self.epoch).at(0x20).0]
     }
+}
+
+/// The interfaces that are set up but not there, such as those of the tunnels for version 6.
+fn absent(adapter: bool) -> Vec<Card> {
+    let mut known = kernel().interfaces.lock();
+    let all = registry::names(adapter::SET_UP);
+    all.iter().filter_map(|n| Card::set_up(n, &mut known)).filter(|c| !adapter || c.luid != adapter::LUID).collect()
 }
 
 /// How a version of the protocol is set up. Nobody counts its packets: those between guests never
@@ -639,6 +718,8 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     match code {
         PARAMETER | ROW | ROWS | SET_PARAMETER | SET_ROW => {}
         REGISTER | DEREGISTER if narrow::pointer() == 8 => return register(code, &bytes(input, cx.d(7) as usize)).map(|()| (SUCCESS, 0)),
+        // What is kept for the next start is nothing: the adapter is found anew.
+        KEPT_ROW => return Err(NOT_FOUND),
         _ => {
             gap!("network store request {code:#x}");
             return Err(NOT_SUPPORTED);
@@ -687,7 +768,7 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     // What is kept for the next start is nothing: the adapter is found anew.
     let now = word(4)? as u32 == ACTIVE;
     let (a, kept) = (adapter(), *kernel().network.lock());
-    let mut all = if now { rows(module, table, a, &kept) } else { standing(module, table).unwrap_or_default() };
+    let mut all = if now { rows_now(module, table, a, &kept) } else { standing(module, table).unwrap_or_default() };
     if (module, table) == (INTERFACES, OF_THREAD) {
         all[0].1[0][4..].copy_from_slice(&thread().scope.load(Relaxed).to_le_bytes());
     }
@@ -801,6 +882,19 @@ mod tests {
         let [x, y, _] = setup(VERSION_4, SETUP, Some(&a), true).unwrap();
         assert_eq!((x[0], x[8], y.len(), y[0], y[4], y[0xC]), (1, 0xFF, 0x10, 2, 5, 2));
         assert_eq!(setup(VERSION_4, SETUP, Some(&a), false).unwrap()[1], [0; 0x10]);
+    }
+
+    #[test]
+    fn what_is_only_set_up_is_not_there() {
+        let a = adapter::tests::one();
+        let gone = Card { index: 3, luid: 131 << 48, name: "T".into(), present: false, on: false, ..Card::of(Some(&a)).unwrap() };
+        let all = |table| rows_with(INTERFACES, table, Some(&a), &Default::default(), "N".into(), std::slice::from_ref(&gone));
+        let [ours, _, last] = &all(ALL)[..] else { panic!() };
+        assert_eq!((ours.1[0][0x10], &ours.1[0][0x14..0x18]), (1, &[2, 0, b'N', 0][..]));
+        assert_eq!((&last.0, last.1[0][0x10], last.1[1][0], last.1[1][8]), (&gone.key(), 2, 6, 0));
+        assert_eq!(all(BY_INDEX)[0], (vec![3, 0, 0, 0], [vec![], vec![], gone.key()]));
+        // It takes no part in a protocol.
+        assert_eq!(rows_with(VERSION_4, PROTOCOL_INTERFACES, Some(&a), &Default::default(), "N".into(), &[gone]).len(), 2);
     }
 
     #[test]

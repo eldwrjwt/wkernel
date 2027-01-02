@@ -1409,7 +1409,22 @@ pub fn seen(streams: bool) -> Vec<Seen> {
     // None of them may go while the list is locked.
     let all: Vec<_> = kernel().net.all.lock().values().filter_map(Weak::upgrade).collect();
     let wanted = if streams { (libc::SOCK_STREAM, libc::IPPROTO_TCP) } else { (libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
-    all.iter().filter(|s| s.kind[1] == wanted.0 && [0, wanted.1].contains(&s.kind[2])).flat_map(|s| s.seen()).collect()
+    all.iter().filter(|s| s.kind[1] == wanted.0 && [0, wanted.1].contains(&s.kind[2])).flat_map(|s| s.seen()).map(Seen::plain).collect()
+}
+
+impl Seen {
+    /// A socket for version 6 that speaks version 4 is one of version 4 for who looks at it.
+    fn plain(self) -> Seen {
+        let old = |name: &[u8]| -> Option<Vec<u8>> {
+            const NEW: [u8; 2] = 23u16.to_le_bytes();
+            let ip = name.get(8..24)?.strip_prefix(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF])?;
+            (name[..2] == NEW).then(|| [&[2, 0], &name[2..4], ip, &[0; 8]].concat())
+        };
+        match old(&self.near) {
+            Some(near) => Seen { near, far: old(&self.far).unwrap_or_default(), both: false, ..self },
+            None => self,
+        }
+    }
 }
 
 impl Socket {
@@ -2518,6 +2533,19 @@ mod tests {
         assert_eq!(Form::Plain.field(&name, 8), [2, 0, 0, 80, 0, 0, 4, 0]);
         assert_eq!(Form::Listed(4).field(&name, 16), [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 2, 0, 0, 80, 0, 0]);
         assert_eq!((Form::Listed(0).field(&name, 10).len(), Form::Listed(0).more()), (10, 6));
+    }
+
+    #[test]
+    fn who_speaks_version_4_is_shown_so() {
+        let name = |ip: [u8; 16]| [&[23, 0, 0, 80, 0, 0, 0, 0], &ip[..], &[0; 4]].concat();
+        let of = |near, far| Seen { near, far, state: 0, both: true, pid: 1, born: 0, service: 0 };
+        let mapped = |d| std::net::Ipv4Addr::new(10, 0, 0, d).to_ipv6_mapped().octets();
+        let old = |d| vec![2, 0, 0, 80, 10, 0, 0, d, 0, 0, 0, 0, 0, 0, 0, 0];
+        let seen = of(name(mapped(1)), name(mapped(2))).plain();
+        assert_eq!((seen.near, seen.far, seen.both), (old(1), old(2), false));
+        assert_eq!(of(name(mapped(1)), vec![]).plain().far, []);
+        let new = of(name([0; 16]), vec![]);
+        assert_eq!(new.clone().plain(), new);
     }
 
     #[test]

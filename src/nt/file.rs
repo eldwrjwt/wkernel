@@ -198,6 +198,7 @@ fn device(path: &str) -> Option<&'static str> {
         r"\??\mountpointmanager" | r"\device\mountpointmanager" => Some("/dev/null"),
         // The plug and play manager.
         p if p.starts_with(r"\device\deviceapi\") => Some("/dev/null"),
+        p if super::adapter::is_device(p) => Some("/dev/null"),
         _ => None,
     }
 }
@@ -1712,6 +1713,11 @@ fn control(cx: &mut Cx) -> Result<Status> {
         let (status, n) = super::mount::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
+    }
+    if super::adapter::is_device(&f.path) {
+        let n = super::adapter::control(cx)?;
+        put(cx.a(4), [u64::from(SUCCESS), n]);
+        return Ok(SUCCESS);
     }
     if let Some(r) = super::disk::control(cx, &f, code) {
         // A file or directory does not pass these on; that tells a mount point from a folder.

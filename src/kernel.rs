@@ -84,6 +84,8 @@ pub struct Kernel {
     pub net: crate::nt::afd::Net,
     pub filters: crate::nt::wfp::Filters,
     pub network: crate::nt::nsi::State,
+    /// Network interfaces that were seen in the registry, in the order of their numbers.
+    pub interfaces: Mutex<Vec<u64>>,
     pub news: crate::nt::news::News,
     pub echoes: crate::nt::echo::Echoes,
     pub input: crate::nt::input::Input,
@@ -1101,6 +1103,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         net: Default::default(),
         filters: Default::default(),
         network: Default::default(),
+        interfaces: Default::default(),
         news: Default::default(),
         echoes: Default::default(),
         input: Default::default(),

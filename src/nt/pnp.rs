@@ -5,7 +5,7 @@ use super::{
     devquery::{self, DATE, GUID, Key, NUMBER, TEXT, TRUTH, Value},
     driverdb,
     etw::guid,
-    narrow, put,
+    narrow, nsi, put,
     registry::{self, registry},
     swdevice, wnf,
 };
@@ -26,6 +26,8 @@ const PROPERTY: u32 = 0x47_0813;
 const OLD_PROPERTY: u32 = 0x47_081B;
 /// The keys of all properties that something has.
 const PROPERTY_KEYS: u32 = 0x47_080F;
+/// Gives a device a property.
+const SET_PROPERTY: u32 = 0x47_0817;
 /// Whether a device works.
 const CONDITION: u32 = 0x47_0827;
 /// The objects of a kind in the driver store, and the registry key of one.
@@ -48,6 +50,8 @@ const RELATION: u32 = 0x47_0823;
 const GONE: Status = 0xC000_0056;
 /// The device that all others are below.
 pub const ROOT: &str = r"HTREE\ROOT\0";
+/// Its state.
+const ROOT_WORKS: u32 = 0x0180_000A;
 
 /// The least room that programs give an answer with a list.
 const LIST: usize = 0x14;
@@ -75,13 +79,18 @@ pub fn report_processors() {
     }
 }
 
+const NETWORK: &str = r"WKERNEL\NETWORK\0";
+/// In the settings of its driver, for the network setup service: there is no need to start the
+/// adapter again when it is installed, as its driver waits for that.
+const WAITS: &str = "NdisWaitingUsermodeToCompleteAddDevice";
+
 /// Has a device for the network adapter, if there is one, and writes down which one it is.
 pub fn report_adapter() {
     const CLASS: pnp::Class = ("Net", "{4d36e972-e325-11ce-bfc1-08002be10318}");
     if adapter::adapter().is_none() {
         return;
     }
-    let d = swdevice::Software::built_in(r"WKERNEL\NETWORK\0", "", CLASS, vec![]);
+    let d = swdevice::Software::built_in(NETWORK, "", CLASS, vec![]);
     if let Err(e) = about_adapter(&d, CLASS) {
         gap!("the network adapter is not in the registry: {e:#x}");
     }
@@ -90,9 +99,8 @@ pub fn report_adapter() {
 fn about_adapter(d: &swdevice::Software, class: pnp::Class) -> Result<()> {
     const CONTROL: &str = r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Control";
     const HARDWARE: &str = r"WKERNEL\Network";
-    // Ethernet, and the medium as the network store has it.
+    // A piece of hardware.
     const PHYSICAL: u32 = 4;
-    const MEDIUM: u32 = 14;
     let (text, number) = (|n, s: &str| (n, 1, swdevice::text(s)), |n, v: u32| (n, swdevice::NUMBER, v.to_le_bytes().to_vec()));
     d.write_down(HARDWARE, &[("DeviceDesc", adapter::DESCRIPTION), ("Mfg", "wkernel")])?;
     let place = match registry::text(&format!(r"{ENUM}\{}", d.name), "Driver") {
@@ -103,27 +111,53 @@ fn about_adapter(d: &swdevice::Software, class: pnp::Class) -> Result<()> {
         }
     };
     let index = (adapter::LUID >> 24) as u32 & 0xFF_FFFF;
-    let about = vec![
+    let mut about = vec![
         text("DriverDesc", adapter::DESCRIPTION),
         text("ProviderName", "wkernel"),
         text("ComponentId", HARDWARE),
-        text("NetCfgInstanceId", &adapter::guid()),
+        text("MatchingDeviceId", HARDWARE),
         number("Characteristics", PHYSICAL),
         number("NetLuidIndex", index),
         number("*IfType", adapter::KIND),
         number("*MediaType", 0),
-        number("*PhysicalMediaType", MEDIUM),
+        number("*PhysicalMediaType", adapter::MEDIUM),
     ];
-    swdevice::write(&format!(r"{CONTROL}\Class"), &place, about)?;
-    // It is bound to the protocol, and others find it by its identifier.
+    // To install it is the matter of the network setup service, which takes a device that has no
+    // identifier yet for a new one, gives it the one suggested here, and writes that down.
     let id = adapter::guid();
+    let installed = registry::spelling(&format!(r"{}\{id}", adapter::SET_UP)).is_some();
+    if !installed {
+        registry::forget(&format!(r"{CONTROL}\Class\{place}"), "NetCfgInstanceId");
+        about.push(("SuggestedInstanceId", swdevice::BYTES, adapter::GUID.to_vec()));
+        about.push(number(WAITS, 1));
+    } else {
+        registry::forget(&format!(r"{CONTROL}\Class\{place}"), WAITS);
+    }
+    swdevice::write(&format!(r"{CONTROL}\Class"), &place, about)?;
+    // What can be bound to it, and what it needs below.
+    let fits = vec![text("UpperRange", "ndis5"), text("LowerRange", "ethernet")];
+    swdevice::write(&format!(r"{CONTROL}\Class"), &format!(r"{place}\Ndi\Interfaces"), fits)?;
+    // Until it is installed: it is bound to the protocol, and others find it by its identifier.
     let bound = vec![text("RootDevice", &id), text("UpperBind", "Tcpip"), text("Export", &format!(r"\Device\{id}"))];
     let bound = bound.into_iter().map(|(n, _, s)| (n, swdevice::TEXTS, [s, vec![0; 2]].concat())).collect();
-    swdevice::write(&format!(r"{CONTROL}\Class"), &format!(r"{place}\Linkage"), bound)?;
+    if !installed {
+        swdevice::write(&format!(r"{CONTROL}\Class"), &format!(r"{place}\Linkage"), bound)?;
+    }
     swdevice::write(ENUM, &d.name, vec![text("Driver", &place)])?;
     let connection = format!(r"{}\{}\Connection", class.1.to_uppercase(), adapter::guid());
-    let all = vec![text("Name", adapter::NAME), text("PnpInstanceID", &d.name)];
+    let all = vec![text("Name", &adapter::name()), text("PnpInstanceID", &d.name)];
     swdevice::write(&format!(r"{CONTROL}\Network"), &connection, all)
+}
+
+/// The network adapter is installed. That gave it the settings that a new one has, but ours come
+/// from the host.
+fn adapter_installed() -> Result<()> {
+    let key = driver_key(&by_name(NETWORK)?)?;
+    if registry::number(&key, WAITS).is_some() {
+        registry::forget(&key, WAITS);
+        registry::network_again();
+    }
+    Ok(())
 }
 
 fn answer(out: u64, data: &[u8]) -> Result<(Status, u64)> {
@@ -222,6 +256,8 @@ const NAME: Key = ([0x30, 0xF1, 0x25, 0xB7, 0xEF, 0x47, 0x1A, 0x10, 0xA5, 0xF1, 
 /// The name of a device.
 pub const INSTANCE: Key =
     ([0xC8, 0x4F, 0xC3, 0x78, 0x4A, 0x10, 0xCA, 0x4A, 0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57], 256);
+/// That what comes after the setup of a device is still going on.
+const IN_SETUP: Key = (PRESENT.0, 13);
 /// Whether it is there.
 const PRESENT: Key = ([0x7E, 0x94, 0x0B, 0x54, 0x40, 0x8B, 0xBC, 0x45, 0xA8, 0xA2, 0x6A, 0x0B, 0x89, 0x4C, 0xBD, 0xA2], 5);
 /// What it is a part of: the machine, which has a GUID of its own.
@@ -392,6 +428,31 @@ pub fn about(device: &(String, String), key: Key) -> Result<Value> {
         _ => Err(NOT_FOUND),
     }
 }
+/// Gives a device a property that is known until the next start. Others would have to be kept.
+fn set_property(kind: u32, name: &str, key: Key, value: Value) -> Result<()> {
+    if (kind, key) != (1, IN_SETUP) {
+        gap!("property {key:02x?} of {name}, of kind {kind:#x}, cannot be set");
+        return Err(NOT_SUPPORTED);
+    }
+    nsi::may_act("O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)")?;
+    let over = value.0 == 0;
+    swdevice::give(name, key, value)?;
+    if over && name.eq_ignore_ascii_case(NETWORK) {
+        adapter_installed()?;
+    }
+    Ok(())
+}
+/// The same of the device above all others, which has no parent and is in no list.
+fn about_root(key: Key) -> Result<Value> {
+    match key {
+        INSTANCE => Ok((TEXT, Blob::default().wide(ROOT).w(0).0)),
+        PRESENT | IN_MACHINE => Ok((TRUTH, vec![0xFF])),
+        CONTAINER => Ok((GUID, MACHINE.to_vec())),
+        STATUS => Ok((NUMBER, ROOT_WORKS.to_le_bytes().to_vec())),
+        PROBLEM => Ok((NUMBER, vec![0; 4])),
+        _ => Err(NOT_FOUND),
+    }
+}
 fn container(name: &str) -> [u8; 16] {
     swdevice::with(name, |d| d.container()).flatten().unwrap_or(MACHINE)
 }
@@ -537,16 +598,29 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
                 2 => of_class(&name, (group, number)),
                 _ => match swdevice::of_interface(&name, (group, number)) {
                     Some(v) => Ok(v),
+                    None if is_root(&name) => about_root((group, number)),
                     None => by_name(&name).and_then(|d| about(&d, (group, number))),
                 },
             };
             note!("property {group:02x?} {number} of {name}: {:x?}", found.as_ref().map(|f| f.0));
             answer(out, &property(found, room as usize))
         }
+        // The same up to the key; then the type of the value, where it is and its size.
+        ("cmapi", SET_PROPERTY) if given >= 0x48 && room >= 8 => {
+            let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
+            let key: Key = unsafe { (read(input + 0x1C), read(input + 0x2C)) };
+            let (ty, at, len): (u32, u64, u32) = unsafe { (read(input + 0x30), read(input + 0x38), read(input + 0x40)) };
+            let value = (ty, unsafe { vm::bytes(at, len.min(0x1000) as usize) });
+            note!("property {key:02x?} of {name} becomes {value:x?}");
+            let done = set_property(unsafe { read(input + 8) }, &name, key, value);
+            put(out, [8, done.err().unwrap_or(SUCCESS)]);
+            Ok((SUCCESS, 8))
+        }
         // Its size, a kind, and the name.
         ("cmapi", PROPERTY_KEYS) if given >= 0x28 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let found = match unsafe { read(input + 8) } {
+                1 if is_root(&name) => Ok(keys().filter(|k| about_root(*k).is_ok()).collect()),
                 1 => by_name(&name).map(|d| keys_of(&d)),
                 2 => Ok([NAME].into_iter().chain(OF_A_CLASS.map(|p| (ABOUT_CLASS, p.0))).filter(|k| of_class(&name, *k).is_ok()).collect()),
                 kind if !driverdb::is_kind(kind) && by_name(&name).is_ok() => Ok(swdevice::keys_of_interface(&name)),
@@ -571,7 +645,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             note!("condition of {name}");
             let (status, (flags, problem)) = match by_name(&name) {
                 Ok(d) => (SUCCESS, condition(&d.0)),
-                Err(_) if is_root(&name) => (SUCCESS, (0x0180_000A, 0)),
+                Err(_) if is_root(&name) => (SUCCESS, (ROOT_WORKS, 0)),
                 Err(e) => (e, (0, 0)),
             };
             answer(out, &Blob::default().d(0x14).d(status).d(flags).d(problem).d(0).0)
@@ -630,6 +704,13 @@ mod tests {
         assert_eq!((of(b, 1), of(ROOT, 1), of(below, 1)), (is(ROOT), None, is(a)));
         assert_eq!((of(ROOT, 2), of(a, 2), of(b, 2)), (is(a), is(below), None));
         assert_eq!((of(r"root\a\0000", 3), of(b, 3), of(below, 3)), (is(b), None, None));
+    }
+
+    #[test]
+    fn the_root_is_known_by_itself() {
+        assert_eq!(about_root(PROBLEM), Ok((NUMBER, vec![0; 4])));
+        assert_eq!(about_root(PARENT), Err(NOT_FOUND));
+        assert!(is_root("htree\\Root\\0") && !is_root("HTREE"));
     }
 
     #[test]

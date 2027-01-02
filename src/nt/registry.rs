@@ -158,6 +158,10 @@ fn network(r: &mut Registry) {
         set_up(r, &super::adapter::settings(a));
     }
 }
+/// The same, after others have written there.
+pub fn network_again() {
+    network(&mut registry());
+}
 /// The same, after the host's network has changed. What is as before is left as others may have
 /// changed it.
 pub fn network_changed(how: [&super::adapter::Adapter; 2]) {
@@ -766,6 +770,20 @@ pub fn number(key: &str, name: &str) -> Option<u32> {
 /// The same for text.
 pub fn text(key: &str, name: &str) -> Option<String> {
     bytes(key, name).map(|b| units_of(&b))
+}
+
+/// The names of the keys below a key.
+pub fn names(key: &str) -> Vec<String> {
+    let all = |r: &Registry, k| Ok((0..).map_while(|i| r.enum_subkey(k, i).ok()).map(|s| String::from_utf16_lossy(&s.name)).collect());
+    find(None, &utf16(key), false, all).unwrap_or_default()
+}
+
+/// Removes a value, if it is there.
+pub fn forget(key: &str, name: &str) {
+    let mut r = registry();
+    if let Ok(k) = r.open_key(None, &utf16(key), false) {
+        _ = r.delete_value(k, &utf16(name));
+    }
 }
 
 /// The last part of a key's name as the registry spells it.

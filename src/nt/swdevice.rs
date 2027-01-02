@@ -151,6 +151,13 @@ impl Software {
 pub fn with<T>(name: &str, f: impl FnOnce(&Software) -> T) -> Option<T> {
     pnp::software().lock().iter().find(|d| d.name.eq_ignore_ascii_case(name)).map(f)
 }
+/// Gives it a property, or takes it away if the value has no type.
+pub fn give(name: &str, key: Key, value: Value) -> Result<()> {
+    let mut all = pnp::software().lock();
+    let d = all.iter_mut().find(|d| d.name.eq_ignore_ascii_case(name)).ok_or(OBJECT_NAME_NOT_FOUND)?;
+    set(&mut d.properties, vec![(key, value)]);
+    Ok(())
+}
 fn given<T>(link: &str, f: impl FnOnce(&Properties) -> T) -> Option<T> {
     let all = pnp::software().lock();
     all.iter().flat_map(|d| &d.interfaces).find(|i| i.link.eq_ignore_ascii_case(link)).map(|i| f(&i.properties))
@@ -200,6 +207,7 @@ fn wanted(b: &[u8]) -> Result<Wanted> {
 
 // Types of values in the registry.
 const TEXT: u32 = 1;
+pub const BYTES: u32 = 3;
 pub const NUMBER: u32 = 4;
 pub const TEXTS: u32 = 7;
 pub fn text(s: &str) -> Vec<u8> {
