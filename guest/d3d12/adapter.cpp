@@ -199,6 +199,7 @@ Result create(Adapter *a, const CreateDevice *c) {
   }
   Result r = create_device(a->api, *c);
   a->newest = r < 0 ? nullptr : c->device;
+  if (r >= 0) log("device: made by wkgpu12 with vkd3d-proton");
   return r;
 }
 Result close(Adapter *a) { return a->api->Release(), delete a, OK; }

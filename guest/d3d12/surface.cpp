@@ -78,6 +78,7 @@ Result open_surface(ID3D12Device *d, const CreateDevice &c, const OpenHeap *o, v
   s->memory = r < 0 ? nullptr : l.data;
   if (r >= 0) r = take_memory(d, s);
   if (r < 0) return give_back(c, s), say("surface", r); // the runtime keeps what was not opened
+  log("surface: %u x %u, %s", t.width, t.height, s->instead ? "copied by the processor" : "written by the GPU");
   return *out = s, OK;
 }
 
