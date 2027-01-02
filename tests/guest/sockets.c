@@ -229,14 +229,27 @@ static void begin(U32 adds, U32 removes) {
   used = 16; *(U64 *)request = 0xCCCCCCCC00081001; *(U64 *)(request + 8) = 0;
   d(1); d(-1); d(adds); w(0); d(adds); d(adds); d(removes); d(removes);
 }
-// One that blocks whatever has a 16-bit value in a field at a layer, in force at once or not.
-static long block(H h, U32 layer, W field, W value, int now) {
+// One that blocks at a layer, up to its only condition: a field and how to compare it.
+static void blocking(U32 layer, W field, U32 how) {
   begin(1, 0);
   d(1); for (int i = 0; i < 4; i++) d(0); d(layer); d(0); d(1); d(1);
   q(7); d(4); d(4); d(1); w(1); w(0); d(1); d(1); d(0x1001); d(0); q(0); d(0); q(5);
-  d(1); w(field); w(0); d(0); d(2); d(2); w(value); align(8);
-  long r = engine(h, 0x128018);
+  d(1); w(field); w(0); d(how);
+}
+static long give(H h, int now) {
+  align(8); long r = engine(h, 0x128018);
   return r || !now ? r : engine(h, 0x128030);
+}
+// Whatever has a 16-bit value in the field, in force at once or not.
+static long block(H h, U32 layer, W field, W value, int now) {
+  blocking(layer, field, 0); d(2); d(2); w(value);
+  return give(h, now);
+}
+// Those whose package is that of no app, S-1-0-0, or all others.
+static long block_no_app(H h, U32 layer, W field, int others) {
+  blocking(layer, field, others ? 10 : 0); d(13); d(13); d(1);
+  d(1); d(0x101); d(0); d(0);
+  return give(h, 1);
 }
 static long unblock(H h, U32 layer) {
   begin(0, 1); d(1); align(8); d(layer); d(0); q(7);
@@ -292,6 +305,12 @@ static void filters(void) {
   IS(block(h, 48, 7, swap(peer.port), 1), 0);
   FAILS(send(c, "x", 1, 0), 10054); IS(recv(s, b, 8, 0), 0);
   IS(unblock(h, 48), 0); closesocket(c); closesocket(s);
+  // Apps are kept from the machine itself, as the firewall does it; this is none.
+  IS(block_no_app(h, 48, 33, 1), 0);
+  x = tcp(); IS(connect(x, &to, sizeof to), 0); closesocket(x);
+  IS(unblock(h, 48), 0); IS(block_no_app(h, 48, 33, 0), 0);
+  x = tcp(); FAILS(connect(x, &to, sizeof to), 10013); closesocket(x);
+  IS(unblock(h, 48), 0);
   // From anybody: nobody gets to know of the connection.
   closesocket(l); to = server(&l, 0);
   IS(block(h, 44, 4, swap(to.port), 1), 0);

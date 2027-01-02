@@ -174,8 +174,8 @@ impl Traffic for Question<'_> {
             Field::SystemPort => Some(Value::Number(0)),
             Field::Interface => within(LOOPBACK_INTERFACE),
             Field::Tunnel => within(0),
-            // Nobody's SID for who is no app.
-            Field::Package => Some(Value::Sid(self.owner.token.package.as_ref().map_or(sid(1, &[0]), |p| p.sid.clone()))),
+            // S-1-0-0, nobody, for who is no app.
+            Field::Package => Some(Value::Sid(self.owner.token.package.as_ref().map_or(sid(0, &[0]), |p| p.sid.clone()))),
         }
     }
     fn grants(&self, descriptor: &[u8]) -> Option<bool> {
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(q.value(Field::App), Some(Value::Bytes(text)));
         assert_eq!(q.value(Field::Near), Some(Value::Number(0x7F00_0001)));
         assert_eq!((q.value(Field::NearKind), q.value(Field::FarPort)), (Some(Value::Number(1)), Some(Value::Number(90))));
-        assert_eq!(q.value(Field::Package), Some(Value::Sid(sid(1, &[0]))));
+        assert_eq!(q.value(Field::Package), Some(Value::Sid(sid(0, &[0]))));
         assert_eq!(q.value(Field::Interface), Some(Value::Number(24)));
         assert_eq!(Question { flags: 0, ..q }.value(Field::Interface), None);
         assert_eq!([end("0.0.0.0", 0), end("::", 0), end("224.0.0.1", 0), end("ff02::1", 0)].map(|e| e.kind()), [0, 0, 3, 3]);

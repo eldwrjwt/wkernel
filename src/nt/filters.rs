@@ -852,7 +852,7 @@ mod tests {
             (1, 0, 14, Value::Descriptor(vec![1, 2, 3])),
             (7, 5, 258, Value::Range(Box::new((number(1024), number(65535))))),
             (6, 0, 256, Value::Network4(0x0A00_0000, 0xFF00_0000)),
-            (33, 10, 13, Value::Sid(sid(1, &[0]))),
+            (33, 10, 13, Value::Sid(sid(0, &[0]))),
             (12, 6, 3, number(1)),
         ];
         let first = Wanted { context: true, flags: 0x40, ..wanted(CONNECT, 10, (2, 1 << 63), PERMIT, conditions) };
@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(fields, [(5, 0), (4, 0), (0, 0), (1, 0), (7, 5), (6, 0), (33, 10), (12, 6)]);
         assert_eq!(f.conditions[2].value, Value::Bytes(b"program".to_vec()));
         assert_eq!(f.conditions[4].value, Value::Range(Box::new((number(1024), number(65535)))));
-        assert_eq!(f.conditions[6].value, Value::Sid(sid(1, &[0])));
+        assert_eq!(f.conditions[6].value, Value::Sid(sid(0, &[0])));
         assert_eq!(c.add[1].conditions[0].value, Value::Network6([0xFE; 16], 10));
     }
 
@@ -960,7 +960,7 @@ mod tests {
                 (Field::Near, number(0x0A01_0203)),
                 (Field::NearPort, number(80)),
                 (Field::App, Value::Bytes(b"a".to_vec())),
-                (Field::Package, Value::Sid(sid(1, &[0]))),
+                (Field::Package, Value::Sid(sid(0, &[0]))),
                 (Field::Flags, number(5)),
             ],
             None,
@@ -974,7 +974,7 @@ mod tests {
         assert_eq!((holds(12, 8, number(2)), holds(12, 8, number(1))), (Some(true), Some(false)));
         assert_eq!(holds(2, 0, Value::Network4(0x0A00_0000, 0xFF00_0000)), Some(true));
         assert_eq!(holds(2, 0, Value::Network4(0x0B00_0000, 0xFF00_0000)), Some(false));
-        assert_eq!((holds(0, 0, Value::Bytes(b"b".to_vec())), holds(33, 10, Value::Sid(sid(1, &[0])))), (Some(false), Some(false)));
+        assert_eq!((holds(0, 0, Value::Bytes(b"b".to_vec())), holds(33, 10, Value::Sid(sid(0, &[0])))), (Some(false), Some(false)));
         // Of another type than the field.
         assert_eq!(holds(4, 0, Value::Bytes(vec![80])), None);
         let net = |bits| {
