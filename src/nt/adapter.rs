@@ -8,7 +8,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         OnceLock,
-        atomic::{AtomicPtr, Ordering::*},
+        atomic::{AtomicBool, AtomicPtr, Ordering::*},
     },
 };
 
@@ -25,6 +25,14 @@ pub const NAME: &str = "Ethernet";
 pub const DESCRIPTION: &str = "Network of the host";
 /// Locally administered.
 pub const HARDWARE: [u8; 6] = [0x02, 0x77, 0x6B, 0x00, 0x00, 0x01];
+
+/// The interface that every system has, over which guests reach each other.
+pub const LOOPBACK: u32 = 1;
+pub const LOOPBACK_LUID: u64 = 24 << 48;
+pub const LOOPBACK_GUID: [u8; 16] = [0x5C, 0x91, 0x3E, 0xD2, 0x08, 0x6F, 0xA7, 0x4B, 0xB6, 0x1D, 0x70, 0x35, 0xE9, 0x0C, 0x44, 0xAB];
+/// Whether it has an address of version 6, which is for the host to say. Found before there are
+/// other processes.
+pub static LOOPBACK_6: AtomicBool = AtomicBool::new(false);
 
 /// An address and how many of its bits are those of the network.
 pub type Address<const N: usize> = ([u8; N], u8);
@@ -136,8 +144,8 @@ fn look() -> Option<Adapter> {
     })
 }
 
-/// The longest packet of an interface. Asked for so, as /sys may be that of another namespace.
-fn mtu(name: &str) -> Option<u32> {
+/// The longest packet of an interface in the caller's namespace. Asked for so, as /sys may be that of another namespace.
+pub fn mtu(name: &str) -> Option<u32> {
     let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if s < 0 {
         return None;

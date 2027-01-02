@@ -455,7 +455,9 @@ static void adapters(void) {
   IS(CALL(GetAdaptersAddresses, 0, 0x80, 0, all, &size), 0);
   // In it: the number, the next one, its addresses, its servers for names, and its gateways.
 #define AT(p, i32, i64) (*(unsigned char **)((char *)(p) + (sizeof(S) == 8 ? i64 : i32)))
-  U32 index = ((U32 *)all)[1]; IS((S)AT(all, 8, 8), 0);
+  U32 index = ((U32 *)all)[1];
+  // After it only the loopback interface, by its kind.
+  U32 *near = (U32 *)AT(all, 8, 8); IS(near != 0, 1); if (near) IS(near[1], 1), IS(near[sizeof(S) == 8 ? 25 : 16], 24), IS((S)AT(near, 8, 8), 0);
   unsigned char *a = AT(all, 16, 24), *s = AT(all, 28, 48), *g = AT(all, 164, 208);
   IS(a && s && g, 1);
   if (a) a = AT(a, 12, 16), IS(a[4], 10), IS(a[7], 2);

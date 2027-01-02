@@ -11,8 +11,6 @@ const ARRIVAL: i32 = 19;
 /// The same with a zone at the end.
 const ARRIVAL_EX: i32 = 51;
 const CONGESTION: i32 = 50;
-/// The number of the loopback interface on every Windows.
-const LOOPBACK: u32 = 1;
 
 /// The options by which a socket asks for these, with the host's for them.
 pub const WANTED: [(i32, u32, i32); 4] = [
@@ -53,7 +51,7 @@ pub fn to_guest(list: &[u8], w: usize, room: usize, named: bool) -> (Vec<u8>, bo
             // The interface, the address that answers go out from, and the one it was sent to.
             (IP, libc::IP_PKTINFO, [_, _, _, _, _, _, _, _, a @ ..]) if a.len() == 4 => {
                 let a = if named { &own[..] } else { a };
-                let n = if a[0] == 127 { LOOPBACK } else { adapter::INDEX };
+                let n = if a[0] == 127 { adapter::LOOPBACK } else { adapter::INDEX };
                 add(&mut v, w, (IP, ARRIVAL), &[a, &n.to_le_bytes()].concat());
             }
             (IPV6, libc::IPV6_PKTINFO, a) if a.len() == 20 => {
@@ -62,7 +60,7 @@ pub fn to_guest(list: &[u8], w: usize, room: usize, named: bool) -> (Vec<u8>, bo
                     a[12..].copy_from_slice(&own);
                 }
                 let here = a[..15] == [0; 15] || a[10..13] == [0xFF, 0xFF, 127];
-                let n = if here { LOOPBACK } else { adapter::INDEX };
+                let n = if here { adapter::LOOPBACK } else { adapter::INDEX };
                 add(&mut v, w, (IPV6, ARRIVAL), &[&a[..], &n.to_le_bytes()].concat());
             }
             (IP, libc::IP_TOS, [tos, ..]) | (IPV6, libc::IPV6_TCLASS, [tos, ..]) => {

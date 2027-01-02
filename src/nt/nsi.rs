@@ -1,16 +1,14 @@
 //! What programs ask the network store: tables of interfaces, addresses, routes, connections.
-//! Without `--net` guests have only sockets among themselves, so there are only these and the
-//! one compartment that everything is in. With it they have the one [`adapter`].
+//! There is the one compartment that everything is in, and the loopback interface, over which guests
+//! reach each other. With `--net` they also have the one [`adapter`].
 //!
 //! Services write down here what they find out about the network or are told by the user, for
 //! the firewall and others to read. What the host alone decides cannot be changed.
 use super::{
     Blob, Cx, access,
-    adapter::{self, Adapter, Limits, adapter},
+    adapter::{self, Adapter, LOOPBACK_6, Limits, adapter},
     afd::{self, LISTENS, Seen},
-    echo,
-    io,
-    narrow,
+    echo, io, narrow,
     news::{self, Kind, Wish},
     sddl,
     security::{self, mapping},
@@ -22,7 +20,7 @@ use crate::{
     status::*,
     vm::{self, read},
 };
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, atomic::Ordering::Relaxed};
 
 const PARAMETER: u32 = 0x12_0007;
 const SET_PARAMETER: u32 = 0x12_000B;
@@ -105,8 +103,9 @@ const REACH: usize = 0xD0;
 /// times, the size of packets, and one that is not known.
 const ZERO_KEEPS: [std::ops::Range<usize>; 3] = [0x20..0x2C, 0x78..0x7C, 0xD8..0xDC];
 
-/// By version, 4 and 6.
-pub type State = Mutex<[Kept; 2]>;
+/// By version, 4 and 6, of the loopback interface and of the adapter.
+pub type All = [[Kept; 2]; 2];
+pub type State = Mutex<All>;
 
 impl Kept {
     fn put(&self, row: &mut [u8]) {
@@ -141,7 +140,7 @@ impl Kept {
 }
 /// The kind of network that the adapter leads to.
 pub fn category(v6: bool) -> u32 {
-    kernel().network.lock()[usize::from(v6)].category
+    kernel().network.lock()[1][usize::from(v6)].category
 }
 
 /// Writes a part of a row that exists: the whole one that can be changed if `at` is zero.
@@ -166,7 +165,7 @@ fn write(module: u32, table: u32, key: &[u8], at: usize, data: &[u8]) -> Result<
     let (_, [now, ..]) = rows(module, table, adapter(), &all).into_iter().find(|r| r.0 == key).ok_or(NOT_FOUND)?;
     let mut new = vec![0xFF; now.len()];
     new.get_mut(at..at + data.len()).ok_or(INVALID_PARAMETER)?.copy_from_slice(data);
-    let kept = &mut all[usize::from(v6)];
+    let kept = &mut all[usize::from(key == adapter::LUID.to_le_bytes())][usize::from(v6)];
     let before = *kept;
     *kept = kept.with(&now, &new)?;
     let same = *kept == before;
@@ -184,7 +183,7 @@ pub fn changeable(module: u32, table: u32, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// What has happened to the rows of a table between two ways in which the adapter was.
-fn differences(module: u32, table: u32, [old, new]: [&Adapter; 2], kept: &[Kept; 2]) -> Vec<(Vec<u8>, Kind)> {
+fn differences(module: u32, table: u32, [old, new]: [&Adapter; 2], kept: &All) -> Vec<(Vec<u8>, Kind)> {
     let [old, new] = [old, new].map(|a| rows(module, table, Some(a), kept));
     let gone = old.iter().filter(|o| !new.iter().any(|n| n.0 == o.0)).map(|o| (o.0.clone(), Kind::Deleted));
     let now = new.iter().filter_map(|n| match old.iter().find(|o| o.0 == n.0) {
@@ -248,28 +247,25 @@ fn may_write() -> Result<()> {
 }
 
 /// The rows of a table with their keys.
-fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &[Kept; 2]) -> Vec<(Vec<u8>, Row)> {
-    if let Some(r) = compartment(module, table) {
-        return vec![r];
-    }
-    if let Some(r) = sockets(module, table) {
+fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &All) -> Vec<(Vec<u8>, Row)> {
+    if let Some(r) = standing(module, table) {
         return r;
     }
-    let Some(a) = adapter else { return vec![] };
-    let luid = adapter::LUID.to_le_bytes().to_vec();
+    let (v6, both) = (module == VERSION_6, [Card::of(adapter), Some(Card::loopback())]);
+    let cards = || both.iter().flatten();
+    // Of the adapter, only if it has such an address.
+    let users = || cards().filter(|c| !v6 || if c.solid { adapter.is_some_and(|a| !a.v6.is_empty()) } else { LOOPBACK_6.load(Relaxed) });
     match (module, table) {
-        (INTERFACES, ALL) => vec![(luid, interface(a))],
-        (INTERFACES, SHORT) => vec![(luid, short(a))],
-        (INTERFACES, BY_INDEX) => vec![(adapter::INDEX.to_le_bytes().to_vec(), [vec![], vec![], luid])],
-        (VERSION_4, PROTOCOL_INTERFACES) => vec![(luid, protocol(a, &kept[0]))],
-        (VERSION_6, PROTOCOL_INTERFACES) if !a.v6.is_empty() => vec![(luid, protocol(a, &kept[1]))],
-        // Without a connection neither leads anywhere.
-        (VERSION_4 | VERSION_6, ADDRESSES | ROUTES) if !a.on => vec![],
-        (VERSION_4, ADDRESSES) => vec![([&luid[..], &a.v4.0].concat(), address(a.v4.1))],
-        (VERSION_6, ADDRESSES) => a.v6.iter().map(|v| ([&luid[..], &v.0].concat(), address(v.1))).collect(),
-        (VERSION_4, ROUTES) => routes(&[a.v4], Some(a.gate4)).iter().map(|r| r.row()).collect(),
-        (VERSION_6, ROUTES) => routes(&a.v6, a.gate6).iter().map(|r| r.row()).collect(),
-        (VERSION_6, PROTOCOL_INTERFACES) => vec![],
+        (INTERFACES, ALL) => cards().map(|c| (c.key(), c.interface())).collect(),
+        (INTERFACES, SHORT) => cards().map(|c| (c.key(), c.short())).collect(),
+        (INTERFACES, BY_INDEX) => cards().rev().map(|c| (c.index.to_le_bytes().to_vec(), [vec![], vec![], c.key()])).collect(),
+        (VERSION_4 | VERSION_6, PROTOCOL_INTERFACES) => {
+            users().map(|c| (c.key(), c.protocol(&kept[usize::from(c.solid)][usize::from(v6)]))).collect()
+        }
+        (VERSION_4, ADDRESSES) => own4(adapter).iter().map(Own::row).collect(),
+        (VERSION_6, ADDRESSES) => own6(adapter).iter().map(Own::row).collect(),
+        (VERSION_4, ROUTES) => routes(&own4(adapter), gate4(adapter)).iter().map(Route::row).collect(),
+        (VERSION_6, ROUTES) => routes(&own6(adapter), gate6(adapter)).iter().map(Route::row).collect(),
         // Nobody here has looked for the hardware address of another machine.
         (VERSION_4 | VERSION_6, NEIGHBOURS) => vec![],
         // These have no rows, and answer with one.
@@ -284,6 +280,38 @@ fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &[Kept; 2]) ->
             vec![]
         }
     }
+}
+
+/// The rows that have nothing to do with interfaces.
+fn standing(module: u32, table: u32) -> Option<Vec<(Vec<u8>, Row)>> {
+    compartment(module, table).map(|r| vec![r]).or_else(|| sockets(module, table))
+}
+
+/// An address of ours, and of which interface it is.
+#[derive(Clone, Copy)]
+struct Own<const N: usize> {
+    ip: [u8; N],
+    len: u8,
+    card: (u32, u64),
+}
+const ADAPTER: (u32, u64) = (adapter::INDEX, adapter::LUID);
+const LOOPBACK: (u32, u64) = (adapter::LOOPBACK, adapter::LOOPBACK_LUID);
+
+/// All of them. Without a connection the adapter has none, and its ways lead nowhere.
+fn own4(a: Option<&Adapter>) -> Vec<Own<4>> {
+    let a = a.filter(|a| a.on).map(|a| Own { ip: a.v4.0, len: a.v4.1, card: ADAPTER });
+    a.into_iter().chain([Own { ip: [127, 0, 0, 1], len: 8, card: LOOPBACK }]).collect()
+}
+fn own6(a: Option<&Adapter>) -> Vec<Own<16>> {
+    let all = a.filter(|a| a.on).map_or(&[][..], |a| &a.v6);
+    let near = LOOPBACK_6.load(Relaxed).then(|| Own { ip: u128::to_be_bytes(1), len: 128, card: LOOPBACK });
+    all.iter().map(|a| Own { ip: a.0, len: a.1, card: ADAPTER }).chain(near).collect()
+}
+fn gate4(a: Option<&Adapter>) -> Option<[u8; 4]> {
+    a.filter(|a| a.on).map(|a| a.gate4)
+}
+fn gate6(a: Option<&Adapter>) -> Option<[u8; 16]> {
+    a.filter(|a| a.on && !a.v6.is_empty())?.gate6
 }
 
 /// The rows of a table of sockets.
@@ -319,68 +347,133 @@ fn text(b: Blob, s: &str, size: usize) -> Blob {
     let n = 2 * s.encode_utf16().count();
     b.w(n as u16).wide(s).zero(size - 2 - n)
 }
-/// The hardware address behind its length.
-fn hardware(b: Blob) -> Blob {
-    let n = adapter::HARDWARE.len();
-    and(b.w(n as u16), &adapter::HARDWARE).zero(32 - n)
-}
 fn and(b: Blob, more: &[u8]) -> Blob {
     Blob([&b.0[..], more].concat())
 }
 
-const ETHERNET: u16 = 6;
 /// Whether it is wanted, and whether it works, where 2 is for no.
 const UP: u32 = 1;
 const CONNECTED: u32 = 1;
-fn state(a: &Adapter) -> u32 {
-    if a.on { UP } else { 2 }
-}
 /// What the speed is when nobody knows it.
 const UNKNOWN: u64 = u64::MAX;
 
-/// What never changes of the interface: number, description, kind, identifier. `SHORT` has the
-/// hardware address among the rest, `ALL` has it here.
-fn fixed(whole: bool) -> Vec<u8> {
-    let b = text(Blob::default().d(adapter::INDEX), adapter::DESCRIPTION, 0x204);
-    // Broadcast, in both directions, always there.
-    let b = and(b.w(ETHERNET).at(0x20C).d(2).d(0).d(1), &adapter::GUID);
-    // It has a connector and is a piece of hardware; the medium is 802.3, twice.
-    let b = b.d(1);
-    let b = if whole { and(b, &adapter::HARDWARE).at(0x24C).d(1).d(0).d(14) } else { b.d(1).d(0).d(14) };
-    b.0
+/// An interface as the tables have it.
+struct Card {
+    index: u32,
+    luid: u64,
+    name: &'static str,
+    description: &'static str,
+    guid: [u8; 16],
+    hardware: &'static [u8],
+    /// Whether it is the adapter, which is a piece of hardware with a connector.
+    solid: bool,
+    /// How others are reached: 1 not at all, 2 also all at once.
+    access: u32,
+    /// The kinds of the medium, for programs and as it is.
+    medium: [u32; 2],
+    on: bool,
+    epoch: u32,
+    mtu: u32,
+    speed: u64,
+    metric: u32,
 }
-fn interface(a: &Adapter) -> Row {
-    let speed = a.speed.unwrap_or(UNKNOWN);
-    let b = text(Blob::default().at(0x10).d(UP), adapter::NAME, 0x204);
-    let changeable = hardware(b).at(0x444).0;
-    let counted = Blob::default().d(state(a)).d(0).d(state(a)).d(0).d(a.mtu).d(0).q(speed).q(speed);
-    [changeable, counted.at(0xD0).d(DEFAULT).d(0).0, fixed(true)]
-}
-fn short(a: &Adapter) -> Row {
-    let speed = a.speed.unwrap_or(UNKNOWN);
-    let b = text(Blob::default().d(DEFAULT).at(0x14), adapter::NAME, 0x204);
-    let b = hardware(b.d(state(a)).d(0).d(a.mtu)).at(0x248);
-    let b = and(b, &adapter::HARDWARE).at(0x268).d(UP).at(0x270).q(speed).q(speed);
-    [vec![], b.at(0x284).d(state(a)).at(0x290).0, fixed(false)]
-}
+impl Card {
+    fn of(a: Option<&Adapter>) -> Option<Card> {
+        a.map(|a| Card {
+            index: adapter::INDEX,
+            luid: adapter::LUID,
+            name: adapter::NAME,
+            description: adapter::DESCRIPTION,
+            guid: adapter::GUID,
+            hardware: &adapter::HARDWARE,
+            solid: true,
+            access: 2,
+            // 802.3, twice.
+            medium: [0, 14],
+            on: a.on,
+            epoch: a.epoch,
+            mtu: a.mtu,
+            speed: a.speed.unwrap_or(UNKNOWN),
+            metric: 25,
+        })
+    }
+    fn loopback() -> Card {
+        static MTU: OnceLock<u32> = OnceLock::new();
+        Card {
+            index: adapter::LOOPBACK,
+            luid: adapter::LOOPBACK_LUID,
+            name: "Loopback Pseudo-Interface 1",
+            description: "Software Loopback Interface 1",
+            guid: adapter::LOOPBACK_GUID,
+            hardware: &[],
+            solid: false,
+            access: 1,
+            medium: [17, 0],
+            on: true,
+            epoch: 0,
+            mtu: *MTU.get_or_init(|| adapter::mtu("lo").unwrap_or(0x1_0000)),
+            speed: UNKNOWN,
+            metric: 75,
+        }
+    }
+    fn key(&self) -> Vec<u8> {
+        self.luid.to_le_bytes().to_vec()
+    }
+    fn state(&self) -> u32 {
+        if self.on { UP } else { 2 }
+    }
+    /// Why it does not work: nothing is connected.
+    fn lacks(&self) -> u32 {
+        if self.on { 0 } else { 2 }
+    }
+    /// The hardware address behind its length.
+    fn hardware(&self, b: Blob) -> Blob {
+        let n = self.hardware.len();
+        and(b.w(n as u16), self.hardware).zero(32 - n)
+    }
 
-/// How a version of the protocol is set up on the interface.
-fn protocol(a: &Adapter, kept: &Kept) -> Row {
-    // Neighbours are looked for, the metric is found by itself, and no router is asked.
-    let b = Blob::default().at(5).b(1).b(1).at(0x1C).d(METRIC);
-    // Times in milliseconds: neighbours are there for so long, are asked again after, and the
-    // size of packets on a way is tried again after.
-    let b = b.d(30_000).d(1000).d(600_000);
-    let mut changeable = b.at(0x78).d(a.mtu).at(0xF0).0;
-    kept.put(&mut changeable);
-    let counted = Blob::default().d(adapter::INDEX).d(DEFAULT).d(0).d(30_000).d(if a.on { CONNECTED } else { 0 }).at(0x58).0;
-    [changeable, counted, Blob::default().b(1).b(1).at(4).d(a.epoch).at(0x20).0]
+    /// What never changes of the interface: number, description, kind, identifier. `SHORT` has the
+    /// hardware address among the rest, `ALL` has it here.
+    fn fixed(&self, whole: bool) -> Vec<u8> {
+        let b = text(Blob::default().d(self.index), self.description, 0x204);
+        // In both directions, always there.
+        let b = and(b.w((self.luid >> 48) as u16).at(0x20C).d(self.access).d(0).d(1), &self.guid);
+        // Whether it has a connector and is a piece of hardware.
+        let b = b.d(self.solid.into());
+        let b = if whole { and(b, self.hardware).at(0x24C) } else { b };
+        b.d(1).d(self.medium[0]).d(self.medium[1]).0
+    }
+    fn interface(&self) -> Row {
+        let b = text(Blob::default().at(0x10).d(UP), self.name, 0x204);
+        let changeable = self.hardware(b).at(0x444).0;
+        let counted = Blob::default().d(self.state()).d(self.lacks()).d(self.state()).d(0).d(self.mtu).d(0).q(self.speed).q(self.speed);
+        [changeable, counted.at(0xD0).d(DEFAULT).d(0).0, self.fixed(true)]
+    }
+    fn short(&self) -> Row {
+        let b = text(Blob::default().d(DEFAULT).at(0x14), self.name, 0x204);
+        let b = self.hardware(b.d(self.state()).d(self.lacks()).d(self.mtu)).at(0x248);
+        let b = and(b, self.hardware).at(0x268).d(UP).at(0x270).q(self.speed).q(self.speed);
+        [vec![], b.at(0x284).d(self.state()).at(0x290).0, self.fixed(false)]
+    }
+
+    /// How a version of the protocol is set up on the interface.
+    fn protocol(&self, kept: &Kept) -> Row {
+        // Whether neighbours are looked for. The metric is found by itself, and no router is asked.
+        let b = Blob::default().at(5).b(self.solid.into()).b(1).at(0x1C).d(self.metric);
+        // Times in milliseconds: neighbours are there for so long, are asked again after, and the
+        // size of packets on a way is tried again after.
+        let b = b.d(30_000).d(1000).d(600_000);
+        let mut changeable = b.at(0x78).d(self.mtu).at(0xF0).0;
+        kept.put(&mut changeable);
+        let counted = Blob::default().d(self.index).d(DEFAULT).d(0).d(30_000).d(if self.on { CONNECTED } else { 0 }).at(0x58).0;
+        let able = self.solid.into();
+        [changeable, counted, Blob::default().b(able).b(able).at(4).d(self.epoch).at(0x20).0]
+    }
 }
-const METRIC: u32 = 25;
 
 /// How a version of the protocol is set up. Nobody counts its packets: those between guests never
 /// become any, and those of the host are not theirs alone.
-fn setup(module: u32, table: u32, adapter: Option<&Adapter>) -> Option<Row> {
+fn setup(module: u32, table: u32, adapter: Option<&Adapter>, now: bool) -> Option<Row> {
     /// Nothing is passed on between networks.
     const ENDS_HERE: u32 = 1;
     if table == PROTOCOL {
@@ -388,16 +481,20 @@ fn setup(module: u32, table: u32, adapter: Option<&Adapter>) -> Option<Row> {
         let all = Blob::default().at(0x18).d(limits.life).at(0x9C).0;
         return Some([all, vec![0; 0xD0], limits.parts.to_le_bytes().to_vec()]);
     }
-    let count = |table| rows(module, table, adapter, &Default::default()).len() as u32;
+    let count = |table| if now { rows(module, table, adapter, &Default::default()).len() as u32 } else { 0 };
     let found = Blob::default().d(count(PROTOCOL_INTERFACES)).d(count(ROUTES)).d(0).d(count(ADDRESSES));
     Some([Blob::default().d(ENDS_HERE).d(0).d(u32::MAX).d(0).0, found.0, vec![]])
 }
 
-/// Of an address: for ever, set by hand, and nobody else has it.
-fn address(len: u8) -> Row {
-    const PREFERRED: u32 = 4;
-    let b = Blob::default().d(u32::MAX).d(u32::MAX).d(1).d(1).b(len).at(0x1C);
-    [b.0, Blob::default().d(0).d(PREFERRED).0, vec![0; 8]]
+impl<const N: usize> Own<N> {
+    /// For ever, and nobody else has it. The adapter's are set by hand, the others are known to all.
+    fn row(&self) -> (Vec<u8>, Row) {
+        const PREFERRED: u32 = 4;
+        let from = if self.card == LOOPBACK { 2 } else { 1 };
+        let b = Blob::default().d(u32::MAX).d(u32::MAX).d(from).d(from).b(self.len).at(0x1C);
+        let key = [&self.card.1.to_le_bytes()[..], &self.ip].concat();
+        (key, [b.0, Blob::default().d(0).d(PREFERRED).0, vec![0; 8]])
+    }
 }
 
 /// A way to the addresses that begin like `to`. N is the length of an address.
@@ -406,18 +503,21 @@ struct Route<const N: usize> {
     to: [u8; N],
     len: u8,
     gate: [u8; N],
+    card: (u32, u64),
 }
-fn routes<const N: usize>(own: &[adapter::Address<N>], gate: Option<[u8; N]>) -> Vec<Route<N>> {
+/// The gateway is the adapter's.
+fn routes<const N: usize>(own: &[Own<N>], gate: Option<[u8; N]>) -> Vec<Route<N>> {
     let none = [0; N];
     let mut all = vec![];
-    if let Some(gate) = gate.filter(|_| !own.is_empty()) {
-        all.push(Route { to: none, len: 0, gate });
+    if let Some(gate) = gate {
+        all.push(Route { to: none, len: 0, gate, card: ADAPTER });
     }
-    for (a, len) in own {
+    for Own { ip: a, len, card } in own {
+        let card = *card;
         let net = std::array::from_fn(|i| a[i] & !(0xFFu32 >> len.saturating_sub(8 * i as u8).min(8)) as u8);
-        all.push(Route { to: net, len: *len, gate: none });
+        all.push(Route { to: net, len: *len, gate: none, card });
         if usize::from(*len) < 8 * N {
-            all.push(Route { to: *a, len: 8 * N as u8, gate: none });
+            all.push(Route { to: *a, len: 8 * N as u8, gate: none, card });
         }
     }
     all
@@ -426,7 +526,7 @@ impl<const N: usize> Route<N> {
     fn key(&self) -> Vec<u8> {
         let b = and(Blob::default().d(DEFAULT), &self.to).b(self.len);
         // After an address of version 6 there is room for what the sender's has to begin with.
-        let b = b.at(if N == 4 { 0x18 } else { 0x28 }).q(adapter::LUID);
+        let b = b.at(if N == 4 { 0x18 } else { 0x28 }).q(self.card.1);
         let b = and(b.zero(8), &self.gate);
         b.at(if N == 4 { 0x30 } else { 0x48 }).0
     }
@@ -438,21 +538,21 @@ impl<const N: usize> Route<N> {
     }
     fn row(&self) -> (Vec<u8>, Row) {
         let age = vec![0; if N == 4 { 0x14 } else { 0x20 }];
-        (self.key(), [self.changeable().zero(4).0, age, Blob::default().d(0).d(adapter::INDEX).0])
+        (self.key(), [self.changeable().zero(4).0, age, Blob::default().d(0).d(self.card.0).0])
     }
     fn leads(&self, to: &[u8]) -> bool {
         (0..usize::from(self.len)).all(|i| (self.to[i / 8] ^ to[i / 8]) & 0x80 >> (i % 8) == 0)
     }
 }
 /// The best way to an address, and which of the own ones to speak from.
-fn best<const N: usize>(own: &[adapter::Address<N>], gate: Option<[u8; N]>, key: &[u8]) -> Option<Row> {
+fn best<const N: usize>(own: &[Own<N>], gate: Option<[u8; N]>, key: &[u8]) -> Option<Row> {
     let to = key.get(4..4 + N)?;
     let r = *routes(own, gate).iter().filter(|r| r.leads(to)).max_by_key(|r| r.len)?;
     // The same network if there is a choice.
     let begins = |a: &[u8; N]| a.iter().zip(to).take_while(|(a, b)| a == b).count();
-    let from = own.iter().max_by_key(|a| begins(&a.0))?.0;
+    let from = own.iter().filter(|a| a.card == r.card).max_by_key(|a| begins(&a.ip))?.ip;
     let (after, whole) = if N == 4 { (0x54, 0x68) } else { (0x78, 0x98) };
-    let b = and(Blob(r.key()), &r.changeable().0).at(after).d(0).d(adapter::INDEX).d(0);
+    let b = and(Blob(r.key()), &r.changeable().0).at(after).d(0).d(r.card.0).d(0);
     Some([vec![], and(b, &from).at(whole).0, vec![]])
 }
 
@@ -561,7 +661,8 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     }
     // What is kept for the next start is nothing: the adapter is found anew.
     let now = word(4)? as u32 == ACTIVE;
-    let mut all = rows(module, table, adapter().filter(|_| now), &kernel().network.lock());
+    let (a, kept) = (adapter(), *kernel().network.lock());
+    let mut all = if now { rows(module, table, a, &kept) } else { standing(module, table).unwrap_or_default() };
     if (module, table) == (INTERFACES, OF_THREAD) {
         all[0].1[0][4..].copy_from_slice(&thread().scope.load(Relaxed).to_le_bytes());
     }
@@ -583,10 +684,10 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
         return Ok((SUCCESS, 0));
     }
     let given_key = bytes(word(5)?, word(6)? as u32 as usize);
-    let found = match (module, table, adapter()) {
-        (VERSION_4 | VERSION_6, SETUP | PROTOCOL, _) => setup(module, table, adapter().filter(|_| now)),
-        (VERSION_4, BEST, Some(a)) if a.on => best(&[a.v4], Some(a.gate4), &given_key),
-        (VERSION_6, BEST, Some(a)) if a.on => best(&a.v6, a.gate6, &given_key),
+    let found = match (module, table) {
+        (VERSION_4 | VERSION_6, SETUP | PROTOCOL) => setup(module, table, a, now),
+        (VERSION_4, BEST) => best(&own4(a), gate4(a), &given_key),
+        (VERSION_6, BEST) => best(&own6(a), gate6(a), &given_key),
         _ => all.into_iter().find(|r| r.0.is_empty() || r.0 == given_key).map(|r| r.1),
     };
     let Some(parts) = found else {
@@ -646,26 +747,32 @@ mod tests {
         let a = one();
         let all = |m, t| rows(m, t, Some(&a), &Default::default());
         let size = |m, t| all(m, t).iter().map(|(k, [x, y, z])| [k.len(), x.len(), y.len(), z.len()]).collect::<Vec<_>>();
-        assert_eq!(size(INTERFACES, ALL), [[8, 0x444, 0xD8, 0x258]]);
-        assert_eq!(size(INTERFACES, SHORT), [[8, 0, 0x290, 0x238]]);
-        assert_eq!(size(INTERFACES, BY_INDEX), [[4, 0, 0, 8]]);
-        for (m, key) in [(VERSION_4, 0), (VERSION_6, 12)] {
-            assert_eq!(size(m, PROTOCOL_INTERFACES), [[8, 0xF0, 0x58, 0x20]]);
-            assert_eq!(size(m, ADDRESSES), [[12 + key, 0x1C, 8, 8]]);
-            assert_eq!(size(m, ROUTES), [[0x30 + 2 * key, 0x20, 0x14 + key, 8]; 3]);
+        assert_eq!(size(INTERFACES, ALL), [[8, 0x444, 0xD8, 0x258]; 2]);
+        assert_eq!(size(INTERFACES, SHORT), [[8, 0, 0x290, 0x238]; 2]);
+        assert_eq!(size(INTERFACES, BY_INDEX), [[4, 0, 0, 8]; 2]);
+        LOOPBACK_6.store(true, Relaxed);
+        for (m, key, ways) in [(VERSION_4, 0, 5), (VERSION_6, 12, 4)] {
+            assert_eq!(size(m, PROTOCOL_INTERFACES), [[8, 0xF0, 0x58, 0x20]; 2]);
+            assert_eq!(size(m, ADDRESSES), [[12 + key, 0x1C, 8, 8]; 2]);
+            assert_eq!(size(m, ROUTES), vec![[0x30 + 2 * key, 0x20, 0x14 + key, 8]; ways]);
         }
-        assert!(rows(INTERFACES, ALL, None, &Default::default()).is_empty() && rows(VERSION_4, ROUTES, None, &Default::default()).is_empty());
+        // The loopback interface is always there, after the adapter but for its number.
+        let alone = |m, t| rows(m, t, None, &Default::default());
+        assert_eq!(alone(INTERFACES, ALL)[..], all(INTERFACES, ALL)[1..]);
+        assert_eq!(alone(VERSION_4, ROUTES)[..], all(VERSION_4, ROUTES)[3..]);
+        assert_eq!(alone(INTERFACES, BY_INDEX)[..], all(INTERFACES, BY_INDEX)[..1]);
+        assert!(standing(INTERFACES, ALL).is_none());
         assert_eq!(rows(INTERFACES, COMPARTMENTS, None, &Default::default()).len(), 1);
     }
 
     #[test]
     fn set_up() {
         let a = one();
-        let [x, y, z] = setup(VERSION_4, PROTOCOL, Some(&a)).unwrap();
+        let [x, y, z] = setup(VERSION_4, PROTOCOL, Some(&a), true).unwrap();
         assert_eq!((x.len(), y.len(), x[0x18], &z[..]), (0x9C, 0xD0, 100, &[20, 0, 0, 0][..]));
-        let [x, y, _] = setup(VERSION_4, SETUP, Some(&a)).unwrap();
-        assert_eq!((x[0], x[8], y.len(), y[0], y[4], y[0xC]), (1, 0xFF, 0x10, 1, 3, 1));
-        assert_eq!(setup(VERSION_4, SETUP, None).unwrap()[1], [0; 0x10]);
+        let [x, y, _] = setup(VERSION_4, SETUP, Some(&a), true).unwrap();
+        assert_eq!((x[0], x[8], y.len(), y[0], y[4], y[0xC]), (1, 0xFF, 0x10, 2, 5, 2));
+        assert_eq!(setup(VERSION_4, SETUP, Some(&a), false).unwrap()[1], [0; 0x10]);
     }
 
     #[test]
@@ -685,7 +792,8 @@ mod tests {
     #[test]
     fn what_is_kept_of_the_network() {
         let a = one();
-        let now = &protocol(&a, &Kept::default())[0];
+        let a = Card::of(Some(&a)).unwrap();
+        let now = &a.protocol(&Kept::default())[0];
         // As SetIpInterfaceEntry has it when nothing is to change.
         let mut row = vec![0xFF; now.len()];
         ZERO_KEEPS.into_iter().for_each(|r| row[r].fill(0));
@@ -695,7 +803,7 @@ mod tests {
         row[NETWORK..NETWORK + 16].fill(7);
         let kept = Kept { category: 1, network: [7; 16], reach: 3 };
         assert_eq!(Kept::default().with(now, &row), Ok(kept));
-        let now = &protocol(&a, &kept)[0];
+        let now = &a.protocol(&kept)[0];
         assert_eq!((now[CATEGORY], now[REACH], now[NETWORK + 15]), (1, 3, 7));
         assert_eq!(kept.with(now, &vec![0xFF; now.len()]), Ok(kept));
         row[CATEGORY] = 3;
@@ -710,16 +818,19 @@ mod tests {
     fn best_ways() {
         let a = one();
         let by = |to: [u8; 4]| {
-            let [_, b, _] = best(&[a.v4], Some(a.gate4), &[&[0; 4][..], &to, &[0; 24]].concat()).unwrap();
-            assert_eq!((b.len(), &b[0x58..0x5C], &b[0x60..0x64]), (0x68, &[2, 0, 0, 0][..], &a.v4.0[..]));
+            let [_, b, _] = best(&own4(Some(&a)), gate4(Some(&a)), &[&[0; 4][..], &to, &[0; 24]].concat()).unwrap();
+            let near = to[0] == 127;
+            let (n, from) = if near { (1, [127, 0, 0, 1]) } else { (2, a.v4.0) };
+            assert_eq!((b.len(), &b[0x58..0x5C], &b[0x60..0x64]), (0x68, &[n, 0, 0, 0][..], &from[..]));
             (b[8], [b[0x28], b[0x29], b[0x2A], b[0x2B]])
         };
         assert_eq!(by([10, 1, 200, 1]), (17, [0; 4]));
         assert_eq!(by([10, 1, 100, 1]), (0, a.gate4));
         assert_eq!(by(a.v4.0), (32, [0; 4]));
-        assert_eq!(routes(&[a.v4], None)[0].to, [10, 1, 128, 0]);
-        let [_, b, _] = best(&a.v6, a.gate6, &[0; 0x38]).unwrap();
+        assert_eq!((by([127, 0, 0, 1]).0, by([127, 9, 9, 9]).0), (32, 8));
+        assert_eq!(routes(&own4(Some(&a)), None)[0].to, [10, 1, 128, 0]);
+        let [_, b, _] = best(&own6(Some(&a)), gate6(Some(&a)), &[0; 0x38]).unwrap();
         assert_eq!((b.len(), b[0x38], b[0x7C], b[0x84 + 15]), (0x98, 0xFE, 2, 7));
-        assert!(best::<16>(&[], None, &[0; 0x38]).is_none());
+        assert!(best(&own6(None), gate6(None), &[0; 0x38]).is_none());
     }
 }

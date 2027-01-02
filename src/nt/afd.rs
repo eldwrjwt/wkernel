@@ -1627,6 +1627,15 @@ pub fn prepare(reach: bool) {
             net.inside[0].store(s.into_raw_fd(), Release);
             own(net, None, connected())?;
         }
+        let mut six: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        six.sin6_family = libc::AF_INET6 as _;
+        six.sin6_addr.s6_addr[15] = 1;
+        let t = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if t >= 0 {
+            let t = unsafe { OwnedFd::from_raw_fd(t) };
+            let has = unsafe { libc::bind(t.as_raw_fd(), (&raw const six).cast(), size_of_val(&six) as u32) } == 0;
+            adapter::LOOPBACK_6.store(has, Release);
+        }
         net.nothing.store(nothing()?, Release);
         checked(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })
     };
