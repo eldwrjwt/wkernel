@@ -62,7 +62,9 @@ edition in it):
 What programs change is kept with the files in `STATE` and counts more than the table: attributes in
 the extended attribute `user.DOSATTRIB`, as text such as `0x26`, and the data of reparse points in
 `user.SmbReparse`. Samba reads both. It writes the first in another form, which `wkernel` takes for
-none, so change attributes from one side only. The descriptors are not used yet. The table, in little endian:
+none, so change attributes from one side only. Security descriptors are in `user.wkernel.security`, in the
+self-relative form of Windows. They are shown and inherited, but nobody is refused a file by them yet. The
+table, in little endian:
 
 | offset | size | |
 |---|---|---|

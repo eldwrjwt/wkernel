@@ -1,7 +1,7 @@
 //! Files are host files, by descriptor. What the host has no notion of gets a fixed answer:
 //! no alternate streams, no extended attributes.
 use super::{
-    Attributes, Blob, Cx, Handler, afd, condrv, devquery,
+    Attributes, Blob, Cx, Handler, afd, condrv, devquery, file_security,
     input,
     io::{self, Call, Device, Request},
     memory::Landing,
@@ -354,6 +354,11 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         }
     }
     let dir = before.as_ref().map_or(options & 1 != 0, Metadata::is_dir);
+    let security = if dev.is_none() && before.is_none() {
+        file_security::of_new(Attributes::read(cx.a(2)).security, &host, dir)
+    } else {
+        None
+    };
     if dir && before.is_none() {
         std::fs::create_dir(&host).map_err(|e| from_errno(e.raw_os_error().unwrap_or(0)))?;
     }
@@ -445,6 +450,9 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         if let Err(e) = done {
             gap!("attributes {given:#x} of {path} are lost: {e}");
         }
+    }
+    if let Some(Err(e)) = security.map(|d| file_security::made(&host, &d)) {
+        gap!("the security descriptor of {path} is lost: {e}");
     }
     let file = File {
         fd: fd.into(),
@@ -844,7 +852,7 @@ fn doom(was: u8, flags: u8) -> Result<u8> {
 
 /// The name that a file has now; it may have got another since it was opened, and some other
 /// file its old one.
-fn current(f: &File) -> std::io::Result<PathBuf> {
+pub(super) fn current(f: &File) -> std::io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", f.fd.as_raw_fd()))
 }
 
@@ -892,7 +900,7 @@ fn copy(cx: &mut Cx) -> Result<Status> {
     c.end(cx, Ok((SUCCESS, done as u64)))
 }
 
-fn from_host(e: std::io::Error) -> Status {
+pub(super) fn from_host(e: std::io::Error) -> Status {
     from_errno(e.raw_os_error().unwrap_or(0))
 }
 
@@ -931,7 +939,7 @@ fn network(m: &Metadata, attributes: u32) -> Blob {
 }
 
 /// A path by the descriptor, since the name may have gone.
-fn place_of(f: &File) -> PathBuf {
+pub(super) fn place_of(f: &File) -> PathBuf {
     format!("/proc/self/fd/{}", f.fd.as_raw_fd()).into()
 }
 

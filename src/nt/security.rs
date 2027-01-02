@@ -1,13 +1,13 @@
 //! Security descriptors of objects: what they were made with, what they inherit from the
 //! directory they are in, and what is asked and set later.
 use super::{
-    Blob, Cx, Handler, rights,
+    Blob, Cx, Handler, file_security, rights,
     access::{MAXIMUM_ALLOWED, Mapping, specific},
     reply,
     token::{Sid, Token, effective, read_sid, sid},
 };
 use crate::{
-    ob::{Handle, ObjId, Object, Tables, tables},
+    ob::{File, Handle, ObjId, Object, Tables, tables},
     status::*,
     vm,
 };
@@ -27,10 +27,9 @@ const NO_PROPAGATE: u8 = 4;
 const INHERIT_ONLY: u8 = 8;
 const INHERITED: u8 = 0x10;
 
-// Control bits: inheritance is not to touch a list, or has made it. For a DACL the latter stays only
-// where it is asked for, and not in what is given to something new.
+// Control bits: inheritance is not to touch a list, or has made it. The latter stays only where it is
+// asked for, and not in what is given to something new.
 const PROTECTED: u16 = 0x3000;
-const DACL_INHERIT_ASKED: u16 = 0x100;
 const DACL_INHERITED: u16 = 0x400;
 const SACL_INHERITED: u16 = 0x800;
 
@@ -170,6 +169,39 @@ impl Descriptor {
         }
     }
 
+    /// Reads the self-relative form from where anybody may have written it.
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let word = |at: usize| Some(u16::from_le_bytes(*b.get(at..)?.first_chunk()?));
+        let part = |i: usize| {
+            let at = u32::from_le_bytes(*b.get(4 + 4 * i..)?.first_chunk()?) as usize;
+            Some(if at == 0 { None } else { Some((at, b.get(at..)?)) })
+        };
+        let sid = |i| match part(i)? {
+            None => Some(vec![]),
+            Some((_, s)) => s.get(..8 + 4 * usize::from(*s.get(1)?)).map(<[u8]>::to_vec),
+        };
+        let list = |i, bit| match part(i)? {
+            _ if word(2)? & bit == 0 => Some(None),
+            None => Some(Some(vec![])),
+            Some((at, l)) => {
+                let l = l.get(..usize::from(word(at + 2)?)).filter(|l| l.len() >= 8)?;
+                let told = usize::from(u16::from_le_bytes([l[4], l[5]]));
+                (entries(l).len() == told).then(|| Some(l.to_vec()))
+            }
+        };
+        let control = word(2)?;
+        if b[0] != 1 || control & SELF_RELATIVE == 0 {
+            return None;
+        }
+        Some(Descriptor {
+            owner: sid(0)?,
+            group: sid(1)?,
+            sacl: list(2, SACL_PRESENT)?,
+            dacl: list(3, DACL_PRESENT)?,
+            control: control & !(SELF_RELATIVE | SACL_PRESENT | DACL_PRESENT),
+        })
+    }
+
     /// The self-relative form with the parts that `info` asks for.
     pub fn write(&self, info: u32) -> Vec<u8> {
         let empty = vec![];
@@ -195,44 +227,51 @@ impl Descriptor {
         }
         b.0
     }
+}
 
-    /// The control bits that stay when it is set for an object.
-    fn keeps(&self) -> u16 {
-        let asked = self.control & DACL_INHERIT_ASKED != 0;
-        self.control & (PROTECTED | if asked { DACL_INHERITED } else { 0 })
+/// Entries of a new list for an object of a kind: type, flags, everything from the mask on.
+struct List<'a>(&'a str, Vec<(u8, u8, Vec<u8>)>);
+
+impl List<'_> {
+    fn add(&mut self, ace: u8, flags: u8, body: Vec<u8>) {
+        let e = (ace, flags, body);
+        // Those of files have the same entry only once.
+        if self.0 != "File" || !self.1.contains(&e) {
+            self.1.push(e);
+        }
     }
+}
 
-    fn has_sacl(&self) -> bool {
-        self.sacl.as_ref().is_some_and(|s| !entries(s).is_empty())
-    }
-
-    /// The entries of this DACL that go to something made inside of the object. They are marked as
-    /// such if its own are.
-    fn inherited(&self, container: bool, kind: &str, owner: &Sid, group: &Sid) -> Option<Vec<u8>> {
-        let dacl = self.dacl.as_ref()?;
-        let mark = if self.control & DACL_INHERITED != 0 { INHERITED } else { 0 };
-        let mut out = vec![];
-        for (ace, flags, body) in entries(dacl) {
-            let keep = flags & (OBJECT_INHERIT | CONTAINER_INHERIT);
-            let effective = flags & if container { CONTAINER_INHERIT } else { OBJECT_INHERIT } != 0;
-            if effective {
-                let mut b = body.to_vec();
-                map(&mut b, kind);
-                for (creator, real) in [(sid(3, &[0]), owner), (sid(3, &[1]), group)] {
-                    if b[4..] == creator {
-                        b.truncate(4);
-                        b.extend(real);
-                    }
-                }
-                out.push((ace, mark, b));
-            }
-            // What is made inside of a container in turn gets the entry as it was.
-            if container && keep != 0 && flags & NO_PROPAGATE == 0 {
-                out.push((ace, keep | INHERIT_ONLY | mark, body.to_vec()));
+/// The entries of a list that go to something made inside of the object. `mark` says whether they
+/// tell where they are from, which they do where the parent's list did so too.
+fn inherited(list: &[u8], container: bool, kind: &str, mark: bool, owner: &Sid, group: &Sid) -> Option<Vec<u8>> {
+    let mark = if mark { INHERITED } else { 0 };
+    let mut out = List(kind, vec![]);
+    for (ace, flags, body) in entries(list) {
+        let keep = flags & (OBJECT_INHERIT | CONTAINER_INHERIT);
+        let effective = flags & if container { CONTAINER_INHERIT } else { OBJECT_INHERIT } != 0;
+        // What is made inside of a container in turn gets the entry as it was.
+        let further = if container && flags & NO_PROPAGATE == 0 { keep } else { 0 };
+        let mut b = body.to_vec();
+        map(&mut b, kind);
+        for (creator, real) in [(sid(3, &[0]), owner), (sid(3, &[1]), group)] {
+            if b[4..] == creator {
+                b.truncate(4);
+                b.extend(real);
             }
         }
-        (!out.is_empty()).then(|| acl(dacl[0], &out))
+        if effective && further != 0 && b == body {
+            out.add(ace, further | mark, b);
+            continue;
+        }
+        if effective {
+            out.add(ace, mark, b);
+        }
+        if further != 0 {
+            out.add(ace, further | INHERIT_ONLY | mark, body.to_vec());
+        }
     }
+    (!out.1.is_empty()).then(|| acl(list[0], &out.1))
 }
 
 /// The label of something that `token` makes, if it gets one by itself. Processes, threads, tokens and
@@ -253,28 +292,58 @@ fn label(kind: &str, token: &Token, level: u32) -> Option<Vec<u8>> {
     Some(acl(2, &[(LABEL, 0, Blob::default().d(policy).0.into_iter().chain(sid(16, &[level])).collect())]))
 }
 
-/// A list with the rights that the kind has. Where an entry is only inherited it stays as it is.
-fn mapped(list: &[u8], kind: &str) -> Vec<u8> {
-    if list.is_empty() {
+/// The list with the rights of the kind for generic ones, but not where they are only inherited.
+fn mapped(l: &[u8], kind: &str) -> Vec<u8> {
+    if l.is_empty() {
         return vec![];
     }
-    let all = entries(list).into_iter().map(|(ace, flags, body)| {
+    let mut all = List(kind, vec![]);
+    for (ace, flags, body) in entries(l) {
         let mut b = body.to_vec();
         if flags & INHERIT_ONLY == 0 {
             map(&mut b, kind);
         }
-        (ace, flags, b)
-    });
-    acl(list[0], &all.collect::<Vec<_>>())
+        all.add(ace, flags, b);
+    }
+    acl(l[0], &all.1)
 }
 
 /// The descriptor of something new: `d` is what its maker gave, `parent` what the directory has
-/// that it is in.
-fn complete(mut d: Descriptor, kind: &str, parent: Option<&Descriptor>, token: &Token, level: u32) -> Descriptor {
+/// that it is in, `container` whether others can be made inside.
+fn complete(mut d: Descriptor, kind: &str, container: bool, parent: Option<&Descriptor>, token: &Token, level: u32) -> Descriptor {
     d.control &= PROTECTED;
-    if d.has_sacl() || parent.is_some_and(Descriptor::has_sacl) || matches!(kind, "Process" | "Thread" | "Token" | "Job") {
+    let s = token.state.lock();
+    if d.owner.is_empty() {
+        d.owner = s.owner.clone();
+    }
+    if d.group.is_empty() {
+        d.group = s.group.clone();
+    }
+    let own = mapped(&s.dacl, kind);
+    drop(s);
+    let above = parent.map_or(0, |p| p.control);
+    let from = |list: &Option<Vec<u8>>, mark| inherited(list.as_ref()?, container, kind, mark, &d.owner, &d.group);
+    let more = parent.and_then(|p| from(&p.dacl, above & DACL_INHERITED != 0));
+    // What a SACL hands on is marked in any case.
+    let sacl = parent.and_then(|p| from(&p.sacl, true));
+    d.sacl = d.sacl.or(sacl);
+    if d.sacl.is_some() || above & SACL_INHERITED != 0 || matches!(kind, "Process" | "Thread" | "Token" | "Job") {
         d.control |= SACL_INHERITED;
     }
+    let list = match (&d.dacl, more) {
+        (Some(l), _) => mapped(l, kind),
+        (None, Some(more)) => {
+            d.control |= above & DACL_INHERITED;
+            more
+        }
+        (None, None) => {
+            let admins = sid(5, &[32, 544]);
+            let named = entries(&own).iter().any(|e| e.2[4..] == admins);
+            // Administrators can always look at a token.
+            if kind == "Token" && !named { with(&own, &admins, rights::token::QUERY) } else { own }
+        }
+    };
+    d.dacl = Some(list);
     if !d.sacl.as_ref().is_some_and(|s| entries(s).iter().any(|e| e.0 == 0x11))
         && let Some(l) = label(kind, token, level)
     {
@@ -286,36 +355,23 @@ fn complete(mut d: Descriptor, kind: &str, parent: Option<&Descriptor>, token: &
             _ => l,
         });
     }
-    let s = token.state.lock();
-    if d.owner.is_empty() {
-        d.owner = s.owner.clone();
-    }
-    if d.group.is_empty() {
-        d.group = s.group.clone();
-    }
-    let mapped = |l: &[u8]| mapped(l, kind);
-    let list = match (&d.dacl, parent.and_then(|p| p.inherited(kind == "Directory", kind, &d.owner, &d.group))) {
-        (Some(l), _) => mapped(l),
-        (None, Some(more)) => {
-            d.control |= parent.map_or(0, |p| p.control & DACL_INHERITED);
-            more
-        }
-        (None, None) => {
-            let (own, admins) = (mapped(&s.dacl), sid(5, &[32, 544]));
-            let named = entries(&own).iter().any(|e| e.2[4..] == admins);
-            // Administrators can always look at a token.
-            if kind == "Token" && !named { with(&own, &admins, rights::token::QUERY) } else { own }
-        }
-    };
-    d.dacl = Some(list);
     d
+}
+
+/// The descriptor of a new file, if its maker, its directory or the label of its maker say more than
+/// the defaults.
+pub fn of_file(given: Option<Descriptor>, parent: Option<&Descriptor>, dir: bool, token: &Token) -> Option<Descriptor> {
+    if given.is_none() && parent.is_none() && label("File", token, 0).is_none() {
+        return None;
+    }
+    Some(complete(given.unwrap_or_default(), "File", dir, parent, token, 0))
 }
 
 /// The descriptor of a process, a thread or a token that `token` makes, unless it is given one by
 /// the attributes. `level` is the integrity of who the new one is.
 pub fn of_subject(kind: &str, given: u64, token: &Token, level: u32) -> Arc<Descriptor> {
     let d = if given == 0 { Descriptor::default() } else { unsafe { Descriptor::read(given) } };
-    complete(d, kind, None, token, level).into()
+    complete(d, kind, false, None, token, level).into()
 }
 
 /// The descriptor of a new object of the caller's: with a name it always has one, from who made it,
@@ -325,7 +381,7 @@ pub fn of_object(t: &mut Tables, kind: &str, name: Option<&str>, given: Option<D
     if name.is_none() && given.is_none() {
         return None;
     }
-    Some(complete(given.unwrap_or_default(), kind, parent.as_deref(), &effective(), 0).into())
+    Some(complete(given.unwrap_or_default(), kind, kind == "Directory", parent.as_deref(), &effective(), 0).into())
 }
 
 /// The descriptor of a named object that the kernel makes itself.
@@ -373,7 +429,7 @@ pub fn of_kernel(path: &str, kind: &str) -> Arc<Descriptor> {
     };
     let entries: Vec<_> = list.iter().map(|(f, mask, who)| (0, *f, Blob::default().d(*mask).0.into_iter().chain(who.iter().copied()).collect())).collect();
     let dacl = (!entries.is_empty()).then(|| acl(2, &entries));
-    complete(Descriptor { dacl, ..Default::default() }, kind, None, &Token::system(), 0).into()
+    complete(Descriptor { dacl, ..Default::default() }, kind, kind == "Directory", None, &Token::system(), 0).into()
 }
 
 /// The descriptor of a token. One that the kernel made for a process is as if the process had made
@@ -383,7 +439,7 @@ pub fn of_token(x: &Token) -> Arc<Descriptor> {
         return d.clone();
     }
     if x.kind == 1 {
-        return complete(Descriptor::default(), "Token", None, x, 0).into();
+        return complete(Descriptor::default(), "Token", false, None, x, 0).into();
     }
     let own = crate::kernel::me().token.lock().clone();
     let mut who = vec![own.user.clone(), x.user.clone(), sid(5, &[32, 544]), sid(5, &[18])];
@@ -392,7 +448,7 @@ pub fn of_token(x: &Token) -> Arc<Descriptor> {
     }
     let entry = |s: Sid| (0, 0, Blob::default().d(1 << 28).0.into_iter().chain(s).collect());
     let dacl = Some(acl(2, &who.into_iter().map(entry).collect::<Vec<_>>()));
-    complete(Descriptor { dacl, ..Default::default() }, "Token", None, x, 0).into()
+    complete(Descriptor { dacl, ..Default::default() }, "Token", false, None, x, 0).into()
 }
 
 /// The descriptor that an object has.
@@ -580,6 +636,26 @@ fn object_of(t: &mut Tables, h: u64, need: u32) -> Result<ObjId> {
     own.copied().ok_or(INVALID_HANDLE)
 }
 
+fn file_of(t: &mut Tables, id: ObjId) -> Option<Arc<File>> {
+    match t.object(id) {
+        Object::File(f) => Some(f.clone()),
+        _ => None,
+    }
+}
+
+/// The control bits after some lists are set: whether each is protected from what the parent has, and
+/// whether it takes after that by itself, which only counts if the caller asks for it. What `info`
+/// says of protection is for others.
+fn controls(old: u16, new: u16, info: u32) -> u16 {
+    let mut c = old;
+    for (set, asks, auto, protected) in [(info & 4, 0x100, DACL_INHERITED, 0x1000), (info & 0x1F8, 0x200, SACL_INHERITED, 0x2000)] {
+        if set != 0 {
+            c = c & !(auto | protected) | new & protected | if new & asks != 0 { new & auto } else { 0 };
+        }
+    }
+    c
+}
+
 /// The rights that it takes to see the parts of a descriptor that `info` names, or to set them.
 fn to_see(info: u32) -> u32 {
     (if info & 0x17 != 0 { rights::READ_CONTROL } else { 0 }) | if info & 8 != 0 { rights::SYSTEM_SECURITY } else { 0 }
@@ -592,13 +668,13 @@ fn to_set(info: u32) -> u32 {
 
 /// The descriptor of the object of a handle, and the kind of that.
 fn of(h: u64, need: u32) -> Result<(Arc<Descriptor>, &'static str)> {
-    let d = {
+    let (d, kind, file) = {
         let mut t = tables();
         let id = object_of(&mut t, h, need)?;
-        (of_any(&mut t, id), t.object(id).kind())
+        (of_any(&mut t, id), t.object(id).kind(), file_of(&mut t, id))
     };
-    // Keys and files are not kept with their descriptors yet. What has no name needs none.
-    let (d, kind) = d;
+    let d = file.and_then(|f| file_security::get(&f)).or(d);
+    // Keys are not kept with their descriptors yet, nor are all files. What has no name needs none.
     if d.is_none() && !matches!(kind, "Key" | "File") {
         return Ok((Default::default(), kind));
     }
@@ -633,7 +709,6 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtSetSecurityObject", |cx| {
         let (h, info) = (cx.a(0), cx.d(1));
         let new = unsafe { Descriptor::read(cx.a(2)) };
-        let control = new.keeps();
         let (old, kind) = of(h, to_set(info))?;
         let mut d = (*old).clone();
         if info & 1 != 0 {
@@ -643,15 +718,21 @@ pub const TABLE: &[(&str, Handler)] = &[
             d.group = new.group;
         }
         if info & 4 != 0 {
-            d.control = d.control & !(PROTECTED | DACL_INHERITED) | control;
             d.dacl = new.dacl.map(|l| mapped(&l, kind));
         }
         if info & 0x1F8 != 0 {
             d.sacl = new.sacl;
-            d.control = d.control & !SACL_INHERITED | if d.has_sacl() { SACL_INHERITED } else { 0 };
         }
+        d.control = controls(d.control, new.control, info);
         let mut t = tables();
         let id = object_of(&mut t, h, rights::NONE)?;
+        if let Some(f) = file_of(&mut t, id) {
+            drop(t);
+            if file_security::set(&f, &d)? {
+                return Ok(SUCCESS);
+            }
+            t = tables();
+        }
         match t.object(id) {
             Object::Token(x) => *x.security.lock() = Some(d.into()),
             _ => *t.security(id) = Some(d.into()),
@@ -692,6 +773,100 @@ mod tests {
         assert_eq!((may(&user, 0x1000), may(&user, 0x10), may(&user, 0x20)), (Ok(0x1000), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
     }
 
+    fn rights_of(list: &[u8]) -> Vec<(u8, u32)> {
+        entries(list).iter().map(|e| (e.1, u32::from_le_bytes(*e.2.first_chunk().unwrap()))).collect()
+    }
+
+    // All of this is what Windows 11 was seen to do.
+    #[test]
+    fn what_is_in_a_directory_takes_after_it() {
+        let t = Token::system();
+        let to = |rights: u32, who: Sid| Blob::default().d(rights).0.into_iter().chain(who).collect::<Vec<_>>();
+        let (admins, all) = (sid(5, &[32, 544]), sid(1, &[0]));
+        let list = acl(2, &[
+            (0, 3, to(1 << 28, admins.clone())),
+            (0, 11, to(1 << 28, sid(3, &[0]))),
+            (0, CONTAINER_INHERIT | NO_PROPAGATE, to(1 << 31, all.clone())),
+            (0, 0, to(1 << 29, all.clone())),
+            (0, 0, to(1 << 29, all.clone())),
+        ]);
+        let low = acl(2, &[(0x11, 11, to(1, sid(16, &[0x1000])))]);
+        // Its maker cannot say that it takes after its parent.
+        let given = Descriptor { owner: admins.clone(), dacl: Some(list), sacl: Some(low), control: 0x1500, ..Default::default() };
+        let mut top = of_file(Some(given), None, true, &t).unwrap();
+        assert_eq!(top.control, 0x1800);
+        let lists = |d: &Descriptor| (rights_of(d.dacl.as_ref().unwrap()), rights_of(d.sacl.as_ref().unwrap()));
+        assert_eq!(lists(&top), (vec![(3, 0x1F_01FF), (11, 1 << 28), (6, 0x12_0089), (0, 0x12_00A0)], vec![(11, 1)]));
+        let owned = |parent: &Descriptor, dir| of_file(Some(Descriptor { owner: admins.clone(), ..Default::default() }), Some(parent), dir, &t).unwrap();
+        // Entries of a list that is not marked itself are not either.
+        let sub = owned(&top, true);
+        assert_eq!(sub.control, 0x800);
+        assert_eq!(lists(&sub), (vec![(3, 0x1F_01FF), (0, 0x1F_01FF), (11, 1 << 28), (0, 0x12_0089)], vec![(0x13, 1)]));
+        // What the owner has is the same entry as that of the administrators, and is there once.
+        assert_eq!(lists(&owned(&top, false)), (vec![(0, 0x1F_01FF)], vec![(0x10, 1)]));
+        top.control |= DACL_INHERITED;
+        assert_eq!((owned(&top, false).control, lists(&owned(&top, false)).0), (0xC00, vec![(0x10, 0x1F_01FF)]));
+        // A list that is given takes nothing from above.
+        let given = Descriptor { dacl: Some(acl(2, &[(0, 0, to(1 << 31, all))])), ..Default::default() };
+        let d = of_file(Some(given), Some(&top), false, &t).unwrap();
+        assert_eq!((d.control, lists(&d)), (0x800, (vec![(0, 0x12_0089)], vec![(0x10, 1)])));
+        // Nothing to say.
+        assert!(of_file(None, None, false, &t).is_none());
+    }
+
+    // So is this.
+    #[test]
+    fn what_is_in_a_directory_of_objects_takes_after_it_too() {
+        let t = Token::system();
+        let to = |rights: u32, who: Sid| Blob::default().d(rights).0.into_iter().chain(who).collect::<Vec<_>>();
+        let (admins, all, low) = (sid(5, &[32, 544]), sid(1, &[0]), sid(16, &[0x1000]));
+        let list = acl(2, &[
+            (0, 3, to(1 << 28, admins.clone())),
+            (0, 3, to(1 << 28, admins)),
+            (0, OBJECT_INHERIT, to(0x2_0001, all.clone())),
+            (0, 0, to(0xE0_0000, all.clone())),
+        ]);
+        let label = |flags| Some(acl(2, &[(0x11, flags, to(1, low.clone()))]));
+        let lists = |d: &Descriptor| (d.control, rights_of(d.dacl.as_ref().unwrap()), d.sacl.as_ref().map(|s| rights_of(s)));
+        let inside = |top: &Descriptor, kind| lists(&complete(Descriptor::default(), kind, kind == "Directory", Some(top), &t, 0));
+        let given = Descriptor { dacl: Some(list), sacl: label(3), ..Default::default() };
+        let mut top = complete(given, "Directory", true, None, &t, 0);
+        // The same entry stays twice, and rights that the kind does not have are left out.
+        assert_eq!(lists(&top), (0x800, vec![(3, 0xF_000F), (3, 0xF_000F), (1, 0x2_0001), (0, 0)], Some(vec![(3, 1)])));
+        assert_eq!(inside(&top, "Event"), (0x800, vec![(0, 0xF_0003), (0, 0xF_0003), (0, 0x2_0001)], Some(vec![(0x10, 1)])));
+        assert_eq!(inside(&top, "Directory"), (0x800, vec![(3, 0xF_000F), (3, 0xF_000F), (9, 0x2_0001)], Some(vec![(0x13, 1)])));
+        // A label that was set later is handed on and marked; one that stays leaves only the control bit.
+        top.control = 0;
+        assert_eq!(inside(&top, "Event").0, 0x800);
+        top.sacl = label(0);
+        assert_eq!((inside(&top, "Event").0, inside(&top, "Event").2), (0, None));
+        top.control = SACL_INHERITED;
+        assert_eq!((inside(&top, "Event").0, inside(&top, "Event").2), (0x800, None));
+    }
+
+    #[test]
+    fn a_descriptor_in_one_piece_is_checked() {
+        let d = of_subject("Process", 0, &Token::system(), 0x4000);
+        let b = d.write(0x1FF);
+        let back = Descriptor::parse(&b).unwrap();
+        assert_eq!((&back.owner, &back.group, &back.dacl, &back.sacl), (&d.owner, &d.group, &d.dacl, &d.sacl));
+        // Cut anywhere, or with any byte wrong, it is refused or read, but never beyond its end.
+        assert!((0..b.len()).all(|n| Descriptor::parse(&b[..n]).is_none()));
+        for i in 0..b.len() {
+            let mut bad = b.clone();
+            bad[i] = 0xFF;
+            _ = Descriptor::parse(&bad);
+        }
+    }
+
+    #[test]
+    fn who_sets_a_list_says_how_it_inherits() {
+        assert_eq!((controls(0, 0x1000, 4), controls(0x1400, 0, 4), controls(0x1000, 0, 1)), (0x1000, 0, 0x1000));
+        assert_eq!((controls(0, 0x400, 4), controls(0, 0x500, 4)), (0, 0x400));
+        assert_eq!((controls(0, 0, 4 | 1 << 31), controls(0, 0x1000, 4 | 1 << 29)), (0, 0x1000));
+        assert_eq!((controls(0x1800, 0, 0x10), controls(0x1000, 0x2A00, 0x10)), (0x1000, 0x3800));
+    }
+
     #[test]
     fn a_list_gets_one_more_entry() {
         let t = Token::system();
@@ -706,12 +881,12 @@ mod tests {
     #[test]
     fn what_low_ones_make_is_low() {
         let t = Token::system();
-        assert!(complete(Descriptor::default(), "Event", None, &t, 0).sacl.is_none());
+        assert!(complete(Descriptor::default(), "Event", false, None, &t, 0).sacl.is_none());
         t.state.lock().integrity = 0x1000;
-        let d = complete(Descriptor::default(), "Event", None, &t, 0);
+        let d = complete(Descriptor::default(), "Event", false, None, &t, 0);
         assert_eq!(entries(d.sacl.as_ref().unwrap())[0].2[12..], 0x1000u32.to_le_bytes());
         // A label that is given stays alone.
-        let d = complete((*of_subject("Process", 0, &t, 0x3000)).clone(), "Event", None, &t, 0);
+        let d = complete((*of_subject("Process", 0, &t, 0x3000)).clone(), "Event", false, None, &t, 0);
         assert_eq!(entries(d.sacl.as_ref().unwrap()).len(), 1);
     }
 
@@ -722,7 +897,7 @@ mod tests {
         let list = acl(2, &[read(0), read(OBJECT_INHERIT | INHERIT_ONLY), read(CONTAINER_INHERIT | INHERIT_ONLY)]);
         let mut parent = Descriptor { dacl: Some(list), ..Default::default() };
         let of = |p: &Descriptor, kind| {
-            let d = complete(Descriptor::default(), kind, Some(p), &t, 0);
+            let d = complete(Descriptor::default(), kind, kind == "Directory", Some(p), &t, 0);
             let list = entries(d.dacl.as_ref().unwrap()).iter().map(|e| (e.1, e.2[..4].try_into().map(u32::from_le_bytes).unwrap())).collect::<Vec<_>>();
             (d.control, list)
         };
@@ -734,7 +909,7 @@ mod tests {
         assert_eq!(of(&parent, "Event"), (DACL_INHERITED, vec![(INHERITED, 0x2_0001)]));
         // Without any, it is as the token says; what is given counts alone.
         assert_eq!(of(&Descriptor::default(), "Event").1.len(), 2);
-        let given = complete(parent.clone(), "Event", Some(&parent), &t, 0);
+        let given = complete(parent.clone(), "Event", false, Some(&parent), &t, 0);
         assert_eq!((given.control, entries(given.dacl.as_ref().unwrap())[0].1), (0, 0));
     }
 

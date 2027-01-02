@@ -13,7 +13,7 @@ for t in tokens unwind access; do scripts/pipes.sh $exe "$out/guests" "$nano" $t
 scripts/pipes.sh $exe "$out/guests" "$nano" names --refuse processes,rights,tokens,objects
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
-  for t in jobs devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes handles locks sockets; do echo "$t $nano"; done
+  for t in jobs devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks sockets; do echo "$t $nano"; done
   [ -z "$core" ] || for t in devices sessions; do echo "$t $core"; done
   # Nano Server has no 32-bit part, and Server Core may be without.
   if [ -e "$core/Windows/SysWOW64/ntdll.dll" ]; then echo "narrow $core"
@@ -21,7 +21,7 @@ all() {
 }
 all | while read -r t root; do
   # They start a whole system and tell on its console how it went.
-  case $t in devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|handles|locks) script=jobs;; sessions) script=devices;; *) script=$t;; esac
+  case $t in devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|descriptors|handles|locks) script=jobs;; sessions) script=devices;; *) script=$t;; esac
   TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :
   # Each part says how it went; one that hangs says nothing.
   case $t in sockets) parts=2;; narrow) parts=4;; *) parts=1;; esac
