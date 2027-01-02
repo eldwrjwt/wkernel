@@ -27,5 +27,31 @@ before it ends. Without names all are run. The machine's console is in `OUT/mach
 More in the environment: `OPTS` for options of wkernel such as `--slow`, `SECONDS_MAX` for all tests
 together, and `QEMU`, `CPU`, `SMP`, `MEM` and `APPEND` (for the kernel's command line), see `vm.sh`.
 
-What this cannot show: times, as the processor is emulated, and mistakes in the order of memory
-accesses, which real ARM64 processors make visible and an emulator on x86-64 mostly hides.
+## A machine with disks
+
+Windows 11 does not fit into memory. For it there is a machine that keeps its files on disks:
+
+    mkfs.erofs -zlz4hc windows.erofs DIR
+    KERNEL=vmlinuz LINUX=linux tests/arm64/disk.sh windows.erofs OUT SECONDS [OPTION...]
+
+- `windows.erofs` holds drive `C:` as the image brought it. It is only read.
+- `OUT/state.img` holds what Windows changes, and is made if it is not there. Copy it to keep a state,
+  such as the one after setup; remove it to begin anew. `SEED` names a directory with what is in it at
+  first: answers for setup go to `SEED/up/Windows/Panther/unattend.xml`.
+- `FILES` is a table for `--files`, see `docs/running.md`, and `OPTION`s are wkernel's. Setup needs
+  `--set 'SYSTEM\Setup\Image Based Setup\BcdHandledExternally=1'`.
+- `LINUX` needs the modules of the kernel that are not built in: in `mod`, with the names of their
+  files in the order of loading in `mod/list`. The machine uses `virtio_blk`, `erofs`, `ext4` and
+  `overlay`, with what these need, and `virtio_console` for `ask.py`.
+
+While it runs, `tests/arm64/ask.py OUT/control COMMAND` runs a command in the machine, where wkernel's
+log is `/tmp/log` and its picture `/tmp/screen.png`. At the end both go to the root of the state's disk.
+This ends Windows in a way that keeps the changes of the registry:
+
+    tests/arm64/ask.py OUT/control 'kill -TERM $(pgrep -o wkernel)'
+
+Setup ends by itself when it wants to start again: call `disk.sh` once more then.
+
+## What this cannot show
+
+Times, as the processor is emulated, and mistakes in the order of memory accesses, which real ARM64 processors make visible and an emulator on x86-64 mostly hides.
