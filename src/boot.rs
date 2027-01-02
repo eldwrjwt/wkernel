@@ -404,14 +404,18 @@ fn new_peb(image: u64, pe: &Pe, params: u64) -> Result<u64> {
     // The second page is for that of 32 bits.
     let peb = kernel::vm().alloc(0, if nt::narrow::here() { 2 * PAGE } else { PAGE }, PAGE_READWRITE)?;
     unsafe {
-        // The bit field: relocated image, protected process, and whether that is the light form.
+        // The bit field: relocated image, protected process, and whether that is the light form,
+        // packaged, in an app container. kernelbase answers from here whether there is one.
         // user32 tells win32k what it finds here, which refuses a process that is wrong.
         let protected = match me().protection & 7 {
             0 => 0,
             1 => 0x42,
             _ => 0x02,
         };
-        vm::write(peb + 0x03, u8::from(image != pe.base) << 2 | protected);
+        let token = me().token.lock().clone();
+        let packaged = u8::from(nt::claims::app(&token.state.lock().claims).is_some());
+        let confined = u8::from(token.package.is_some());
+        vm::write(peb + 0x03, u8::from(image != pe.base) << 2 | protected | packaged << 4 | confined << 5);
         vm::write(peb + 0x08, u64::MAX);
         vm::write(peb + 0x10, image);
         vm::write(peb + 0x20, params);

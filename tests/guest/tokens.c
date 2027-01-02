@@ -30,6 +30,7 @@ API NT NtSetInformationToken(H, U32, void *, U32);
 API NT NtQueryInformationToken(H, U32, void *, U32, U32 *);
 API NT NtQuerySecurityAttributesToken(H, USTR *, U32, void *, U32, U32 *);
 API NT NtCreateLowBoxToken(H *, H, U32, OA *, void *, U32, void *, U32, H *);
+API NT NtReadVirtualMemory(H, U64, void *, U64, U64 *);
 API NT NtSetInformationThread(H, U32, void *, U32);
 API NT NtImpersonateThread(H, H, QOS *);
 API NT NtSetInformationProcess(H, U32, void *, U32);
@@ -133,23 +134,25 @@ static void as_user(void) {
   IS(child(t, &m), 0); IS(NtTerminateProcess(m.process, 0), 0);
 }
 
-// A process for an app gets its token's attributes, also in an app container.
-static U32 passed(H token) {
-  MADE m; H its; U32 has;
+// A process for an app gets its token's attributes, and its PEB tells that it is packaged and
+// whether it is in an app container.
+static U32 kind(H token, U32 *has) {
+  MADE m; H its; U64 basic[6]; U32 n; unsigned char b = 0;
   IS(child(token, &m), 0);
-  IS(NtOpenProcessToken(m.process, 8, &its), 0); has = named(its); NtClose(its);
+  IS(NtOpenProcessToken(m.process, 8, &its), 0); *has = named(its); NtClose(its);
+  IS(NtQueryInformationProcess(m.process, 0, basic, 48, &n), 0); IS(NtReadVirtualMemory(m.process, basic[1] + 3, &b, 1, 0), 0);
   IS(NtTerminateProcess(m.process, 0), 0);
-  return has;
+  return b & 0x30;
 }
 static void apps(H mine) {
-  static U32 package[] = {0x801, 0x0F000000, 2, 1, 2, 3, 4, 5, 6, 7}; H t, box;
+  static U32 package[] = {0x801, 0x0F000000, 2, 1, 2, 3, 4, 5, 6, 7}; H t, box; U32 has;
   OA none = {48};
   IS(NtDuplicateToken(mine, ALL, &none, 0, 1, &t), 0);
-  IS(named(t), NOT_THERE); IS(passed(t), NOT_THERE);
+  IS(named(t), NOT_THERE); IS(kind(t, &has), 0);
   IS(name_app(t), 0); IS(named(t), 0); IS(name_app(t), COLLISION);
-  IS(passed(t), 0);
+  IS(kind(t, &has), 0x10); IS(has, 0);
   IS(NtCreateLowBoxToken(&box, t, ALL, &none, package, 0, 0, 0, 0), 0);
-  IS(passed(box), 0);
+  IS(kind(box, &has), 0x30); IS(has, 0);
 }
 
 void start(void) {
