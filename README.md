@@ -76,7 +76,7 @@ like NT; to Linux it is a handful of ordinary processes.
 | Packaged apps (UWP), such as Settings | 🟡 |
 | The screen in a window on the host, or for VNC viewers | 🟡 |
 | Direct3D 11 on the host's Vulkan | 🚧 |
-| Direct3D 12 on the host's Vulkan: a first triangle | 🚧 |
+| Direct3D 12 on the host's Vulkan: drawing, textures, depth and compute, not yet in a window | 🚧 |
 | 32-bit programs | 🟡 |
 | x64 programs on ARM64, by Windows's own translator, such as `cmd.exe` and PowerShell | 🧪 |
 
