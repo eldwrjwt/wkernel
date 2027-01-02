@@ -53,6 +53,10 @@ pub fn fill(o: &Object, body: u64) {
             set(body, field::PID, t.pid.into());
             set(body, field::TEB, t.teb);
             unsafe { vm::write(body + field::MODE, first_mode(t)) };
+            // The list of calls for it, which that kernel's functions look at, is always empty.
+            let list = body + field::APC_PROCESS - 0x20;
+            set(body, list - body, list);
+            set(body, list - body + 8, list);
         }
         Object::Process(p) => {
             set(body, field::PID, p.pid.into());
@@ -62,6 +66,14 @@ pub fn fill(o: &Object, body: u64) {
         Object::Input(e) => {
             set(body, 0, 0x00D8_0005);
             set(body, 8, e.object());
+        }
+        // The same, with a device of which only is known that it is a disk.
+        Object::File(_) => {
+            const DEVICE: u64 = 0x800;
+            const DISK: u64 = 7;
+            set(body, 0, 0x00D8_0005);
+            set(body, 8, body + DEVICE);
+            set(body + DEVICE, 0x48, DISK);
         }
         _ => {}
     }
@@ -499,6 +511,7 @@ exports! { TABLE:
     PsSetCreateProcessNotifyRoutineEx2() -> Status { SUCCESS }
     PsSetCreateThreadNotifyRoutine() -> Status { SUCCESS }
     PsSetLoadImageNotifyRoutine() -> Status { SUCCESS }
+    PsRemoveLoadImageNotifyRoutine() -> Status { SUCCESS }
     PsGetProcessServerSilo(_p: u64) -> u64 { 0 }
     PsGetEffectiveServerSilo(_s: u64) -> u64 { 0 }
     PsGetCurrentServerSilo() -> u64 { 0 }

@@ -258,7 +258,12 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtSetUuidSeed", ok),
     ("NtManageHotPatch", unsupported),
-    ("NtApphelpCacheControl", |_| Err(NOT_FOUND)),
+    ("NtApphelpCacheControl", |cx| match cx.d(0) {
+        0..9 | 10 | 11 => Ok(crate::km::compatibility(cx.d(0), cx.a(1))),
+        // What hardware is known for.
+        9 => Err(NOT_FOUND),
+        _ => Err(INVALID_PARAMETER),
+    }),
     ("NtQueryDefaultLocale", |cx| {
         cx.put(1, 0x409u32);
         Ok(SUCCESS)

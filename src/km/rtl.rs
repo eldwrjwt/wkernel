@@ -32,6 +32,11 @@ pub fn init() {
     set("InitSafeBootMode", 0, 4);
     set("KdDebuggerEnabled", 0, 1);
     set("KdDebuggerNotPresent", 1, 1);
+    // No module of the kernel is listed, but the list is there: the search for resources looks into
+    // it with a lock, and keeps that if it fails.
+    if let Some(list) = image::export("ntoskrnl.exe", "PsLoadedModuleList") {
+        unsafe { vm::store(list, &[list, list]) };
+    }
     if languages().is_none() {
         gap!("this build keeps its code pages elsewhere: only ASCII text can be converted");
     }

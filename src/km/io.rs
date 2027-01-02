@@ -286,14 +286,30 @@ fn find(name: &str) -> Option<u64> {
 /// Asks another driver's device for something that only drivers can have, without input.
 pub fn internal_control(device: u64, code: u32, output: u64, room: u32) -> Status {
     let device = top(device);
-    request(device, 15, |s| {
+    request(device, 15, 0, |s| {
         set(s, stack::OUT_LENGTH, room);
         set(s, stack::CODE, code);
     }, output)
 }
 
-/// Makes a request and carries it out.
-fn request(device: u64, major: u8, fill: impl FnOnce(u64), output: u64) -> Status {
+/// What ahcache.sys knows about the compatibility of programs: NtApphelpCacheControl, whose
+/// classes are the driver's control codes. The driver checks the caller's structure itself.
+pub fn compatibility(class: u32, data: u64) -> Status {
+    const UNSUCCESSFUL: Status = 0xC000_0001;
+    const LENGTH: u32 = 0x188;
+    let Some(device) = find(r"\Device\ahcache") else {
+        // Nothing is known of any program.
+        return if matches!(class, 0 | 6) { NOT_FOUND } else { UNSUCCESSFUL };
+    };
+    super::outside(|| request(device, 14, ps::mode(), |s| {
+        set(s, stack::IN_LENGTH, LENGTH);
+        set(s, stack::CODE, 0x22_0003 | class << 2);
+        set(s, stack::INPUT, data);
+    }, 0))
+}
+
+/// Makes a request for the user, mode 1, or for the kernel and its drivers, and carries it out.
+fn request(device: u64, major: u8, mode: u8, fill: impl FnOnce(u64), output: u64) -> Status {
     let p = new_irp(device);
     set(p, irp::USER_BUFFER, output);
     let s = next(p);
@@ -301,6 +317,7 @@ fn request(device: u64, major: u8, fill: impl FnOnce(u64), output: u64) -> Statu
     let block = [0u64; 2];
     set(p, irp::USER_STATUS, &raw const block as u64);
     set(p, irp::THREAD, ps::current_thread());
+    set(p, irp::MODE, mode);
     fill(s);
     call(device, p)
 }
@@ -332,6 +349,24 @@ exports! { TABLE:
                          _sddl: u64, _class: u64, out: *mut u64) -> Status {
         IoCreateDevice(driver, extra, name, kind, characteristics, exclusive, out)
     }
+    // One device stands for all volumes, so it has no name of its own. Files know theirs.
+    IoVolumeDeviceToDosName(_device: u64, _name: u64) -> Status { INVALID_PARAMETER }
+    IoQueryFileDosDeviceName(file: u64, out: *mut u64) -> Status {
+        let path = {
+            let mut t = tables();
+            match t.by_body(file).map(|i| t.object(i)) {
+                Some(Object::File(f)) => f.path.clone(),
+                _ => return INVALID_PARAMETER,
+            }
+        };
+        // Structure and text are freed together.
+        let w: Vec<u16> = path.strip_prefix(r"\??\").unwrap_or(&path).encode_utf16().collect();
+        let (p, n) = (ex::zeroed(0x12 + 2 * w.len() as u64), 2 * w.len() as u16);
+        set(p, 0, [n, n + 2]);
+        set(p, 8, p + 0x10);
+        unsafe { vm::store(p + 0x10, &w); out.put(p) };
+        SUCCESS
+    }
     IoDeleteDevice(d: u64) { obj::ObfDereferenceObject(d); }
     IoCreateSymbolicLink(name: u64, target: u64) -> Status {
         let (n, to) = (crate::nt::ustr(name), crate::nt::ustr(target));
@@ -355,7 +390,7 @@ exports! { TABLE:
         set(f, 0, [5u16, 0xD8]);
         set(f, 8, d);
         unsafe { file.put(f); device.put(d) };
-        request(d, 0, |s| {
+        request(d, 0, 0, |s| {
             // IRP_MJ_CREATE has a security context.
             set(s, 8, ex::zeroed(0x40));
             set(s, stack::FILE, f);

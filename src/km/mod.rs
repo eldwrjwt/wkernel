@@ -195,6 +195,7 @@ const PURE: &[&str] = &[
     "iswdigit", "iswspace", "isxdigit", "mbstowcs", "mbtowc", "memchr", "memcmp", "memcpy", "memcpy_s", "memmove", "memmove_s", "memset", "qsort",
     "qsort_s", "rand", "sprintf", "sprintf_s", "sqrt", "sqrtf", "srand", "strcat", "strcat_s", "strchr", "strcmp", "strcpy", "strcpy_s", "strlen",
     "strncat", "strncat_s", "strncmp", "strncpy", "strncpy_s", "strnlen", "strrchr", "strspn", "strstr", "strtok_s", "swprintf", "swprintf_s",
+    "swscanf_s",
     "tolower", "toupper", "towlower", "towupper", "vsprintf", "vsprintf_s", "vswprintf_s", "wcscat", "wcscat_s", "wcschr", "wcscmp", "wcscpy",
     "wcscpy_s", "wcscspn", "wcslen", "wcsncat", "wcsncat_s", "wcsncmp", "wcsncpy", "wcsncpy_s", "wcsnlen", "wcsrchr", "wcsspn", "wcsstr", "wcstombs",
     "wcstoul", "wctomb",
@@ -435,10 +436,10 @@ pub fn start(path: &str) -> Result<Status> {
             note!("library {name} starts with {r:#x}");
         }
     });
-    // Cryptography for other drivers; the one for power dependencies, which services ask over its
-    // port before they let the system rest; then the display drivers of last resort: dxgkrnl
-    // waits for them to start.
-    for d in ["cng.sys", "pdc.sys", "dxgkrnl.sys", "basicdisplay.sys", "basicrender.sys"] {
+    // Cryptography for other drivers; the one that knows what programs need to run as before;
+    // the one for power dependencies, which services ask over its port before they let the system
+    // rest; then the display drivers of last resort: dxgkrnl waits for them to start.
+    for d in ["cng.sys", "ahcache.sys", "pdc.sys", "dxgkrnl.sys", "basicdisplay.sys", "basicrender.sys"] {
         if image::find(d).is_some() && !state().started.lock().contains(&d) {
             state().started.lock().push(d);
             ke::as_system(|| begin(d).map(|_| pnp::start()))?;
@@ -591,6 +592,7 @@ fn forget_label(p: u64) {
     }
 }
 pub use apc::{later as call_later, run as run_calls};
+pub use io::compatibility;
 pub use ke::open_to_calls;
 pub use obj::{may_close, opens};
 pub use apc::rundown as end_calls;

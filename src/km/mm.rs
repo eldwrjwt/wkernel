@@ -189,6 +189,23 @@ exports! { TABLE:
             vm.release(r, 0)
         }).and_then(|r| r).map_or_else(|e| e, |_| SUCCESS)
     }
+    MmCopyVirtualMemory(from: u64, at: u64, to: u64, out: u64, size: u64, mode: u8, done: *mut u64) -> Status {
+        use crate::nt::memory::{PARTIAL_COPY, transfer};
+        // For a program only between what belongs to programs.
+        let beyond = |p: u64| p.checked_add(size).is_none_or(|e| e > crate::vm::GUEST_END);
+        if mode != 0 && (beyond(at) || beyond(out)) {
+            return ACCESS_VIOLATION;
+        }
+        let (Some(from), Some(to)) = (super::ps::process(from), super::ps::process(to)) else { return INVALID_PARAMETER };
+        // One of them is the caller.
+        let n = match (from.is_me(), to.is_me()) {
+            (_, true) => transfer(&from, at, out, size, false),
+            (true, _) => transfer(&to, out, at, size, true),
+            _ => return NOT_SUPPORTED,
+        };
+        unsafe { done.put(n) };
+        if n == size { SUCCESS } else { PARTIAL_COPY }
+    }
     MmSecureVirtualMemory(addr: u64, _size: u64, _mode: u32) -> u64 { addr | 1 }
     MmUnsecureVirtualMemory(_h: u64) {}
     MmPageEntireDriver(at: u64) -> u64 { image::at(at).map_or(0, |d| d.base) }

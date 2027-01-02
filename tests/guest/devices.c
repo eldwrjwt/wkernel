@@ -1,4 +1,4 @@
-// Searches for devices, through the system's own libraries.
+// Searches for devices, through the system's own libraries, and what the driver for compatibility says.
 typedef void *H;
 typedef unsigned int U32;
 typedef unsigned long long U64;
@@ -18,6 +18,7 @@ API U32 CM_Locate_DevNodeW(U32 *, const W *, U32);
 API U32 CM_Get_Parent(U32 *, U32, U32);
 API U32 CM_Get_Child(U32 *, U32, U32);
 API U32 CM_Get_Sibling(U32 *, U32, U32);
+API U32 NtApphelpCacheControl(U32, void *);
 API void Sleep(U32);
 API void ExitProcess(U32);
 API H GetStdHandle(U32);
@@ -46,6 +47,10 @@ static void came(H q, void *context, const RESULT *r) {
   else if (r->action == 0 && r->u.state == 1) complete++;
   else other++;
 }
+
+#define DRIVERS ((void *)0x401000000000)
+static U64 version;
+static struct { U64 others[47]; void *to; U64 size; } ask = {{0}, &version, 8};
 
 void start(void) {
   KEY keys[] = {INSTANCE, UNKNOWN};
@@ -82,6 +87,18 @@ void start(void) {
   IS(CM_Get_Parent(&parent, n, 0), 0); IS(parent, root); IS(CM_Get_Parent(&parent, root, 0), 13);
   for (U32 r = CM_Get_Child(&n, root, 0); !r; r = CM_Get_Sibling(&n, n, 0)) i++;
   IS(i, all);
+
+  // By this libraries decide whether to behave as they did for older programs.
+  IS(NtApphelpCacheControl(8, &ask), 0); IS(version != 0, 1);
+  // None takes an address of a driver, neither for what is asked nor in there. 3 empties the cache and 7 writes it down:
+  // they use none. 5 copies the cache, so it comes before 3. 9 is not for the driver.
+  ask.to = DRIVERS; IS(NtApphelpCacheControl(8, &ask), 0xC0000005);
+  for (int i = 0; i < 47; i++) ask.others[i] = (U64)DRIVERS;
+  ask.size = 1 << 20; IS(NtApphelpCacheControl(5, &ask), 0xC0000005);
+  for (U32 c = 12; c-- > 0;) {
+    IS(NtApphelpCacheControl(c, DRIVERS), c == 9 ? 0xC0000225 : 0xC0000005);
+    IS(NtApphelpCacheControl(c, &ask) != 0, c != 3 && c != 7);
+  }
   text(bad ? "devices: FAILED\r\n" : "devices: all passed\r\n");
   ExitProcess(bad);
 }

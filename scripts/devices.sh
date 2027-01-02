@@ -5,12 +5,12 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); exe=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); win=$(realpath "$3")/Windows; terminal=$(realpath "$4")
 export test=${TEST:-devices}
 cd "$out"
-for l in KernelBase cfgmgr32 wtsapi32; do
+for l in ntdll KernelBase cfgmgr32 wtsapi32; do
   { echo "LIBRARY $l.dll"; echo EXPORTS; llvm-readobj --coff-exports "$win/System32/$l.dll" | sed -n 's/^ *Name: \([A-Za-z_].*\)/\1/p'; } > $l.def
   llvm-lib /def:$l.def /machine:x64 /out:$l.lib > /dev/null
 done
 clang --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe -c "$here/tests/guest/$test.c" -o $test.obj
-lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:$test.exe $test.obj KernelBase.lib cfgmgr32.lib wtsapi32.lib
+lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:$test.exe $test.obj ntdll.lib KernelBase.lib cfgmgr32.lib wtsapi32.lib
 chmod -R u+rwX up work 2> /dev/null || :; rm -rf up work root; mkdir -p up work root
 export exe win terminal sessions='SYSTEM\ControlSet001\Control\Session Manager\NumberOfInitialSessions=2'
 # The system libraries need a session, so the system starts and runs it on its terminal.

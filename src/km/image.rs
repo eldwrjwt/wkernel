@@ -30,6 +30,7 @@ const FILES: &[&str] = &[
     r"drivers\cng.sys",
     r"drivers\CEA.sys",
     r"drivers\pdc.sys",
+    r"drivers\ahcache.sys",
     r"drivers\dxgkrnl.sys",
     "win32k.sys",
     "win32kbase.sys",
