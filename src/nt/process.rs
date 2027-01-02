@@ -227,7 +227,7 @@ pub const TABLE: &[(&str, Handler)] = &[
                 p.session.store(cx.at(2)?, Release);
                 crate::km::session_changed(&p);
             }
-            0x53 if cx.a(0) as i64 == -1 && super::hybrid::here() => super::hybrid::code_writes(cx.a(2), cx.d(3), false)?,
+            0x53 if cx.a(0) as i64 == -1 && super::hybrid::translates() => super::hybrid::code_writes(cx.a(2), cx.d(3), false)?,
             c => note!("process information class {c:#x} is ignored"),
         }
         Ok(SUCCESS)

@@ -131,7 +131,7 @@ pub const TABLE: &[(&str, Handler)] = &[
                     *t.context.lock() = Some((c, true));
                 }
             }
-            48 if cx.a(0) as i64 == -2 && hybrid::here() => hybrid::code_writes(cx.a(2), cx.d(3), true)?,
+            48 if cx.a(0) as i64 == -2 && hybrid::translates() => hybrid::code_writes(cx.a(2), cx.d(3), true)?,
             38 => {
                 let name = super::ustr(cx.a(2));
                 note!("name {name}");

@@ -78,7 +78,7 @@ like NT; to Linux it is a handful of ordinary processes.
 | Direct3D 11 on the host's Vulkan | 🚧 |
 | Direct3D 12 on the host's Vulkan: drawing, textures, depth, compute and windows | 🚧 |
 | 32-bit programs | 🟡 |
-| x64 programs on ARM64, by Windows's own translator, such as `cmd.exe` and PowerShell | 🧪 |
+| x64 and x86 programs on ARM64, by Windows's own translators, such as `cmd.exe` and PowerShell | 🧪 |
 
 <sub>✅ works · 🟡 works in part · 🧪 barely tried · 🚧 being worked on · 📋 planned · ❌ not yet</sub>
 

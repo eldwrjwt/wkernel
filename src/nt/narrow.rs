@@ -336,8 +336,9 @@ fn merge(to: &mut [u8], from: &[u8]) {
         old_form(to);
     }
     // These are not for the program to choose.
-    to[0xBC..0xC0].copy_from_slice(&0x23u32.to_le_bytes());
-    to[0xC8..0xCC].copy_from_slice(&0x2Bu32.to_le_bytes());
+    let [.., cs, ss] = arch::NARROW_SEGMENTS;
+    to[0xBC..0xC0].copy_from_slice(&cs.to_le_bytes());
+    to[0xC8..0xCC].copy_from_slice(&ss.to_le_bytes());
 }
 
 /// Makes the old form of the x87 unit from the new one.
@@ -376,9 +377,10 @@ pub fn registers(t: &kernel::Thread, saved: Option<&[u8]>, c: &mut [u8]) -> Resu
         all = process(t)?.run(move || unsafe { vm::bytes(area(teb) + 4, CONTEXT) })?;
     } else {
         old_form(&mut all);
-        all[0xC8] = 0x2B;
-        for (i, s) in [0x2B, 0x53, 0x2B, 0x2B].into_iter().enumerate() {
-            all[0x8C + 4 * i] = s;
+        let [data @ .., _, ss] = arch::NARROW_SEGMENTS;
+        all[0xC8] = ss as u8;
+        for (i, s) in data.into_iter().enumerate() {
+            all[0x8C + 4 * i] = s as u8;
         }
     }
     let wanted = flags(c);
@@ -424,15 +426,15 @@ fn context(pc: u32, sp: u32, ax: u32, bx: u32) -> Vec<u8> {
     put(0x00, 0x1_003F);
     put(0x1C, 0x27F);
     put(0x24, 0xFFFF);
-    // GS, FS, ES, DS
-    [0x2B, 0x53, 0x2B, 0x2B].into_iter().enumerate().for_each(|(i, s)| put(0x8C + 4 * i, s));
+    let [data @ .., cs, ss] = arch::NARROW_SEGMENTS;
+    data.into_iter().enumerate().for_each(|(i, s)| put(0x8C + 4 * i, s));
     put(0xA4, bx);
     put(0xB0, ax);
     put(0xB8, pc);
-    put(0xBC, 0x23);
+    put(0xBC, cs);
     put(0xC0, 0x202);
     put(0xC4, sp);
-    put(0xC8, 0x2B);
+    put(0xC8, ss);
     put(0xCC, 0x27F);
     put(0xCC + 24, 0x1F80);
     put(0xCC + 28, 0xFFFF);
@@ -496,7 +498,7 @@ mod tests {
     #[test]
     fn registers_are_where_others_look() {
         let c = context(0x7700_1000, 0xA0_FEF4, 0x40_1000, 0x1234);
-        assert_eq!((c.len(), c[0xB8 + 1], c[0xBC]), (0x2E4, 0x10, 0x23));
+        assert_eq!((c.len(), c[0xB8 + 1], c[0xBC]), (0x2E4, 0x10, arch::NARROW_SEGMENTS[4] as u8));
         assert_eq!(c[0xC4..0xC8], 0xA0_FEF4u32.to_le_bytes());
     }
 }

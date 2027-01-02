@@ -1,7 +1,11 @@
 use super::Start;
 use crate::{kernel::Apc, vm};
 use libc::{c_void, ucontext_t};
-use std::{arch::asm, mem::offset_of};
+use std::{
+    arch::asm,
+    mem::offset_of,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 mod kmode;
 pub use kmode::*;
@@ -453,23 +457,28 @@ pub fn protect(_: *mut c_void, _: usize) -> bool {
 pub fn open_kernel() {}
 /// There are processors that run 32-bit ARM code, but no such programs that matter. Those for x86
 /// are for the guest to translate.
-pub const NARROW_MACHINE: Option<u16> = None;
+pub const NARROW_MACHINE: Option<u16> = Some(0x14C);
+/// GS, FS, ES, DS, CS and SS, as the translator has them: those of a 32-bit system.
+pub const NARROW_SEGMENTS: [u32; 6] = [0, 0x3B, 0x23, 0x23, 0x1B, 0x23];
 /// Of the programs that a translator of the guest's runs.
 pub const TRANSLATED_MACHINE: Option<u16> = Some(0x8664);
 pub fn narrow_runs() -> bool {
-    false
+    true
 }
+/// The translator has the registers of x86 in a place of its own, and puts them where the kernel
+/// looks when it leaves the program.
 pub fn narrow_context(_: &[u8], _: &mut [u8]) -> bool {
     false
 }
 pub fn set_narrow_context(_: &mut [u8], _: &[u8]) {
     unreachable!()
 }
+static IS_NARROW: AtomicBool = AtomicBool::new(false);
 pub fn set_narrow() {
-    unreachable!()
+    IS_NARROW.store(true, Relaxed);
 }
 pub fn is_narrow() -> bool {
-    false
+    IS_NARROW.load(Relaxed)
 }
 pub fn close_kernel() {}
 

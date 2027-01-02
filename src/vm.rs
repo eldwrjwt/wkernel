@@ -309,7 +309,7 @@ impl Vm {
     /// The same the other way round.
     pub fn is_native(&self, addr: u64) -> bool {
         let bit = addr / PAGE;
-        addr < GUEST_END && unsafe { read::<u64>(self.native_code + bit / 64 * 8) } >> (bit % 64) & 1 != 0
+        self.native_code != 0 && addr < GUEST_END && unsafe { read::<u64>(self.native_code + bit / 64 * 8) } >> (bit % 64) & 1 != 0
     }
     /// The highest address for what the kernel makes for the program itself.
     pub fn highest(&self) -> u64 {

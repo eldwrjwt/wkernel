@@ -40,7 +40,7 @@ pub fn watched(f: &Frame, sig: i32, addr: u64) -> bool {
 /// when it says so.
 fn writes_code(kernel: bool, addr: u64) -> bool {
     let allowed = kernel || super::hybrid::MAY_WRITE_CODE.get();
-    allowed && kernel::in_guest() && super::hybrid::here() && !kernel::me().vm.is_mine() && kernel::vm().writes_code(addr, true)
+    allowed && kernel::in_guest() && super::hybrid::translates() && !kernel::me().vm.is_mine() && kernel::vm().writes_code(addr, true)
 }
 
 /// A host signal raised by guest code becomes an NT exception.
@@ -147,7 +147,7 @@ pub fn refused_call(f: &mut Frame) {
 
 /// `at` is where, if that is not where the program goes on.
 fn raise_here(f: &mut Frame, status: Status, info: &[u64], at: Option<u64>) {
-    if crate::log::trace() || status == ILLEGAL_INSTRUCTION && !super::hybrid::here() {
+    if crate::log::trace() || status == ILLEGAL_INSTRUCTION && !super::hybrid::translates() {
         say!("exception {status:#010x} {info:x?} at {}", boot::symbol(f.pc()));
         say!("    {}", f.dump());
         boot::trace_callers(f.sp());

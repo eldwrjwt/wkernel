@@ -20,6 +20,8 @@ use entry::{Entry, SEGMENTS};
 pub const MACHINE: u16 = 0x8664;
 /// The machine of 32-bit programs, which the processor runs as well.
 pub const NARROW_MACHINE: Option<u16> = Some(0x14C);
+/// GS, FS, ES, DS, CS and SS.
+pub const NARROW_SEGMENTS: [u32; 6] = [0x2B, 0x53, 0x2B, 0x2B, 0x23, 0x2B];
 /// Of the programs that a translator of the guest's runs.
 pub const TRANSLATED_MACHINE: Option<u16> = None;
 pub const AUDIT_ARCH: u32 = 0xC000_003E;

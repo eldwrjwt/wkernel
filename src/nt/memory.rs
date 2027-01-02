@@ -86,11 +86,15 @@ pub const TABLE: &[(&str, Handler)] = &[
         if !arch::CODE_IS_SEPARATE {
             return Ok(SUCCESS);
         }
+        // The translator says while it writes its own code that it does.
+        let noticed = !super::hybrid::MAY_WRITE_CODE.get();
         p.run(move || {
             let all = if at == 0 { kernel::vm().code() } else { vec![(at, len)] };
             crate::guard::guarded(|| all.iter().for_each(|c| arch::flush_code(c.0, c.1)))?;
             crate::lock::fence_threads(true);
-            all.iter().for_each(|c| kernel::vm().close_open_code(c.0, c.1));
+            if noticed {
+                all.iter().for_each(|c| kernel::vm().close_open_code(c.0, c.1));
+            }
             Ok(SUCCESS)
         })?
     }),

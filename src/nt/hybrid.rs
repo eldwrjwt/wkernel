@@ -49,6 +49,10 @@ pub fn is(p: &Process) -> bool {
 pub fn here() -> bool {
     is(me())
 }
+/// Whether a translator runs the program of the calling process, be it for x64 or for x86.
+pub fn translates() -> bool {
+    here() || arch::TRANSLATED_MACHINE.is_some() && super::narrow::here()
+}
 /// The machine that the program of a process is for.
 pub fn machine_of(p: &Process) -> u16 {
     let other = match () {
@@ -98,7 +102,7 @@ pub fn code_writes(at: u64, len: u32, of_thread: bool) -> Result<()> {
         return Err(INFO_LENGTH_MISMATCH);
     }
     let flags: u32 = unsafe { vm::read(at) };
-    if flags & 0xFF != VERSION || !here() {
+    if flags & 0xFF != VERSION || !translates() {
         return Err(INVALID_PARAMETER);
     }
     if of_thread {

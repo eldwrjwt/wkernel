@@ -27,6 +27,7 @@ typedef struct { U64 at; U32 size, kind; } PART;
 NT EtwEventRegister(const GUID *, void *, void *, U64 *);
 NT EtwEventUnregister(U64);
 NT EtwEventWriteNoRegistration(const GUID *, const void *, U32, PART *);
+NT NtProtectVirtualMemory(H, void **, U32 *, U32, U32 *);
 NT NtFreeVirtualMemory(H, void **, U32 *, U32);
 NT NtCreateKey(H *, U32, OA *, U32, void *, U32, U32 *);
 NT NtSetValueKey(H, USTR *, U32, U32, const void *, U32);
@@ -73,6 +74,12 @@ static void equal(const char *what, U32 got, U32 want) {
     say("FAIL %s: %#x, not %#x\n", (U32)what, got, want);
   }
 }
+// On ARM64 (12) a translator runs this, which has a few things of its own.
+#define TRANSLATED (*(volatile W *)0x7FFE026A == 12)
+// The segments are those of a 32-bit system there.
+#define CS (TRANSLATED ? 0x1B : 0x23)
+#define FS (TRANSLATED ? 0x3B : 0x53)
+#define SS (TRANSLATED ? 0x23 : 0x2B)
 #define SELECTOR(r) ({ U32 v_; __asm__("mov %%" r ", %0" : "=r"(v_)); v_ & 0xFFFF; })
 static U32 teb(U32 at) {
   U32 v;
@@ -87,7 +94,7 @@ static int __stdcall handler(POINTERS *p) {
   behind = p->ctx->eip - p->rec->at;
   count = p->rec->count;
   info[0] = p->rec->info[0], info[1] = p->rec->info[1];
-  narrow = p->ctx->cs == 0x23 && p->ctx->fs == 0x53 && p->ctx->ss == 0x2B && (p->ctx->flags & FULL) == FULL;
+  narrow = p->ctx->cs == CS && p->ctx->fs == FS && p->ctx->ss == SS && (p->ctx->flags & FULL) == FULL;
   p->ctx->eip = p->ctx->ebx;
   return -1;
 }
@@ -101,7 +108,7 @@ static void fault(const char *what, U32 status, U32 apart, U32 n, U32 a, U32 b) 
   equal("the address", behind, apart);
   equal("the number of parameters", count, n);
   if (n) equal("the first parameter", info[0], a);
-  if (n > 1) equal("the second parameter", info[1], b);
+  if (n == 2) equal("the second parameter", info[1], b);
 }
 
 static volatile U32 turns, moved, called;
@@ -148,9 +155,11 @@ static void faults(void) {
   FAULT("movl 0xFFFFFFF0, %%eax");
   fault("a read at the end", 0xC0000005, 0, 2, 0, 0xFFFFFFF0);
   FAULT("int3");
-  fault("int3", 0x80000003, 0, 1, 0, 0);
-  FAULT("xorl %%eax, %%eax\nint $0x2D\nnop");
-  fault("int 0x2D without a service", 0x80000003, -1, 1, 0, 0);
+  fault("int3", 0x80000003, 0, TRANSLATED ? 3 : 1, 0, 0);
+  if (!TRANSLATED) {
+    FAULT("xorl %%eax, %%eax\nint $0x2D\nnop");
+    fault("int 0x2D without a service", 0x80000003, -1, 1, 0, 0);
+  }
   FAULT("pushfl\norl $0x100, (%%esp)\npopfl\nnop\nnop");
   fault("a single step", 0x80000004, 0, 0, 0, 0);
   FAULT("xorl %%ecx, %%ecx\nxorl %%edx, %%edx\ndivl %%ecx");
@@ -159,11 +168,59 @@ static void faults(void) {
   fault("ud2", 0xC000001D, 0, 0, 0, 0);
   FAULT("hlt");
   fault("hlt", 0xC0000096, 0, 0, 0, 0);
-  // Calls to other systems, and to this one's past wow64cpu.dll.
+  // Calls to other systems, and to this one's past wow64cpu.dll. A translator takes them for calls.
+  if (TRANSLATED) return;
   FAULT("movl $20, %%eax\nint $0x80");
   fault("int 0x80", 0xC0000005, 0, 2, 0, -1);
   FAULT("movl $0x9999, %%eax\nint $0x2E");
   fault("int 0x2E", 0xC0000005, 0, 2, 0, -1);
+}
+
+// Atomic changes that no boundary stops, and code that is written while it runs.
+static U32 __stdcall adder(void *at) {
+  for (int i = 0; i < 20000; i++) __asm__ volatile("lock incl %0" : "+m"(*(U32 *)at));
+  return 0;
+}
+static void across(void) {
+  void *p = 0, *second;
+  U32 size = 0x2000, rest = 0x1000, old, wrong = 0;
+  long long tick = -100000;
+  equal("memory for code", NtAllocateVirtualMemory(ME, &p, 0, &size, 0x3000, 0x40), 0);
+  for (int at = 1; at < 64; at++) {
+    volatile U32 *v = (U32 *)((B *)p + at);
+    U32 was = 5, other = 0x10000;
+    *v = 0xFFFF;
+    __asm__ volatile("lock xaddl %1, %0" : "+m"(*v), "+r"(was) :: "cc");
+    wrong += was != 0xFFFF || *v != 0x10004;
+    __asm__ volatile("lock cmpxchgl %2, %0" : "+m"(*v), "+a"(other) : "r"(7) : "cc");
+    wrong += other != 0x10004 || *v != 0x10004;
+    __asm__ volatile("lock cmpxchgl %2, %0" : "+m"(*v), "+a"(other) : "r"(7) : "cc");
+    wrong += *v != 7;
+    __asm__ volatile("lock orl $0x70, %0\nlock andl $0x71, %0\nlock xorl $3, %0\nlock notl %0\nlock negl %0" : "+m"(*v)::"cc");
+    wrong += *v != 0x73;
+    __asm__ volatile("lock btsl $31, %0\nlock decw %0\nxchgl %1, %0" : "+m"(*v), "+r"(was)::"cc");
+    wrong += was != 0x80000072 || *v != 0xFFFF;
+  }
+  equal("changes at any address", wrong, 0);
+  H t[3];
+  U32 *shared = (U32 *)((B *)p + 62);
+  *shared = 0;
+  for (int i = 0; i < 3; i++) NtCreateThreadEx(&t[i], 0x1FFFFF, 0, ME, adder, shared, 0, 0, 0, 0, 0);
+  for (int i = 0; i < 3; i++) code(t[i]);
+  equal("none is lost", *shared, 60000);
+  second = (B *)p + 0x1000;
+  equal("the second page is for reading", NtProtectVirtualMemory(ME, &second, &rest, 2, &old), 0);
+  *(volatile W *)((B *)p + 0xFFE) = 0x1234;
+  __asm__ volatile("movl %0, %%edx" :: "r"((B *)p + 0xFFE) : "edx");
+  FAULT("lock incl (%%edx)");
+  fault("a change of half a place", 0xC0000005, 0, 2, 1, (U32)p + 0x1000);
+  equal("it changes nothing", *(volatile W *)((B *)p + 0xFFE), 0x1234);
+  for (U32 i = wrong = 0; i < 3000; i++) {
+    volatile B *f = (B *)p + 0x100 + 16 * (i & 3);
+    f[0] = 0xB8, f[5] = 0xC3, *(volatile U32 *)(f + 1) = i;
+    wrong += ((U32 (*)(void))f)() != i;
+  }
+  equal("code runs as it was written last", wrong, 0);
 }
 
 static void threads(void) {
@@ -183,7 +240,7 @@ static void threads(void) {
   equal("it stands still", turns, before);
   equal("where it is", c.eip - (U32)spin < 40, 1);
   equal("a register", c.esi, 0x1234567);
-  equal("the segments", c.cs << 16 | c.fs, 0x230053);
+  equal("the segments", c.cs << 16 | c.fs, CS << 16 | FS);
   equal("the top of the x87 unit", c.old[1] >> 11 & 7, 7);
   equal("what is in it, in the old form", c.old[7 + 1], 0x80000000);
   equal("and in the new one", *(U32 *)(c.ext + 36), 0x80000000);
@@ -193,7 +250,7 @@ static void threads(void) {
   NtResumeThread(t, &was);
   equal("it was suspended once", was, 1);
   equal("it ends elsewhere", code(t), 0x77);
-  equal("in 32-bit code with its TEB", moved, 0x230001);
+  equal("in 32-bit code with its TEB", moved, CS << 16 | 1);
 
   // A slot of thread-local storage is for its next user: of this code, not of wow64.dll.
   for (U32 slot = 0; slot < 64; slot++) {
@@ -312,7 +369,7 @@ static void child(void) {
   equal("is one for 32 bits", NtQueryInformationProcess(made.process, 26, &wow, 4, 0) | !wow, 0);
   c.flags = FULL;
   equal("its first registers", NtGetContextThread(made.thread, &c), 0);
-  equal("their segments", c.cs << 16 | c.fs, 0x230053);
+  equal("their segments", c.cs << 16 | c.fs, CS << 16 | FS);
   // EAX is where the program begins, and EBX its PEB.
   NtReadVirtualMemory(made.process, (void *)(c.ebx + 8), &wow, 4, &got);
   NtReadVirtualMemory(made.process, (void *)wow, &magic, 2, &got);
@@ -332,11 +389,12 @@ void __stdcall start(void) {
   peb = (B *)teb(0x30);
   params = *(PARAMS **)(peb + 0x10);
   if (params->command.len == 2) NtTerminateProcess(ME, 0x55);
-  equal("the code segment", SELECTOR("cs"), 0x23);
+  equal("the code segment", SELECTOR("cs"), CS);
   equal("the TEB tells where it is", *(U32 *)(teb(0x18) + 0x30), (U32)peb);
   equal("and where the other is", teb(0xFDC), -0x2000);
   memory();
   faults();
+  across();
   threads();
   late();
   key();
