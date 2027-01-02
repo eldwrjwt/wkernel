@@ -45,7 +45,7 @@ pub fn prepare() -> Result<()> {
     let mem = image.pe.layout(&file, image.pe.base)?;
     nt::init(&image.pe, &mem)?;
     crate::win32k::init()?;
-    crate::gpu::host::answer();
+    crate::gpu::looked();
     crate::km::init()?;
     let _ = SYSTEM.set((image.clone(), image.pe.exports(&mem)?.into_iter().collect()));
     nt::narrow::prepare();

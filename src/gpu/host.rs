@@ -48,7 +48,7 @@ pub fn tell(library: &str) {
 }
 
 /// Waits for the answer. To be called before there is a second process, as all of them want it.
-pub fn answer() {
+pub fn answer(library: &str) {
     let Some(mut child) = ASKED.lock().unwrap().take() else { return };
     let mut line = String::new();
     if let Some(mut from) = child.stdout.take() {
@@ -63,6 +63,9 @@ pub fn answer() {
     match &found {
         Some(d) => note!("the host's GPU: {d:x?}"),
         None => say!("wkernel: the host's Vulkan has no device to offer, so guests get no adapter for it"),
+    }
+    if found.is_some() {
+        super::time::start(library);
     }
     let _ = FOUND.set(found);
 }
@@ -106,7 +109,7 @@ struct ApplicationInfo {
     engine_version: u32,
     api: u32,
 }
-/// VkPhysicalDeviceProperties2 and, in front of its limits, what is of interest.
+/// VkPhysicalDeviceProperties2 and what is of interest in it.
 #[repr(C)]
 struct Properties {
     kind: u32,
@@ -118,6 +121,10 @@ struct Properties {
     /// Integrated 1, discrete 2, virtual 3, processor 4.
     class: u32,
     name: [u8; 256],
+    cache: [u8; 16],
+    limits: [u32; 107],
+    /// Of its clock, in ns.
+    period: f32,
     /// More than Vulkan has.
     rest: [u64; 128],
 }
@@ -138,10 +145,25 @@ struct Memory {
     heap: [[u64; 2]; 16],
 }
 
-type Get = unsafe extern "C" fn(u64, *const libc::c_char) -> *mut c_void;
+pub(super) type Get = unsafe extern "C" fn(u64, *const libc::c_char) -> *mut c_void;
 
-/// Asks the library, in a process that ends after this.
+/// The library with an instance, and the best of its GPUs.
+pub(super) struct Found {
+    pub get: Get,
+    pub instance: u64,
+    pub gpu: u64,
+    pub names: Vec<[u8; 260]>,
+    /// Of its clock, in ns.
+    pub period: f32,
+    device: Device,
+}
+
 fn query(library: &CStr) -> Option<Device> {
+    find(library).map(|f| f.device)
+}
+
+/// Asks the library, in a process that ends after this or has nothing else to do.
+pub(super) fn find(library: &CStr) -> Option<Found> {
     unsafe {
         let lib = libc::dlopen(library.as_ptr(), libc::RTLD_NOW);
         if lib.is_null() {
@@ -174,7 +196,7 @@ fn query(library: &CStr) -> Option<Device> {
             std::mem::transmute(find(i, c"vkEnumerateDeviceExtensionProperties")?);
         let memory: unsafe extern "C" fn(u64, *mut Memory) =
             std::mem::transmute(find(i, c"vkGetPhysicalDeviceMemoryProperties")?);
-        let mut best: Option<(u32, Device)> = None;
+        let mut best: Option<(u32, Found)> = None;
         for d in &all[..n as usize] {
             let mut p: Properties = std::mem::zeroed();
             p.kind = 1_000_059_001;
@@ -197,17 +219,15 @@ fn query(library: &CStr) -> Option<Device> {
             let (revision, subsystem) = card.unwrap_or_default();
             let mut m: Memory = std::mem::zeroed();
             memory(*d, &mut m);
-            best = Some((
-                rank,
-                Device {
-                    vendor: p.vendor,
-                    device: p.device,
-                    revision,
-                    subsystem,
-                    memory: m.heap[..m.heaps.min(16) as usize].iter().map(|h| h[0]).max().unwrap_or(0),
-                    name: CStr::from_bytes_until_nul(&p.name).ok()?.to_string_lossy().into(),
-                },
-            ));
+            let device = Device {
+                vendor: p.vendor,
+                device: p.device,
+                revision,
+                subsystem,
+                memory: m.heap[..m.heaps.min(16) as usize].iter().map(|h| h[0]).max().unwrap_or(0),
+                name: CStr::from_bytes_until_nul(&p.name).ok()?.to_string_lossy().into(),
+            };
+            best = Some((rank, Found { get, instance: i, gpu: *d, names, period: p.period, device }));
         }
         best.map(|b| b.1)
     }
@@ -239,7 +259,7 @@ mod tests {
     #[test]
     fn layout() {
         use std::mem::offset_of;
-        assert_eq!((offset_of!(Properties, api), offset_of!(Properties, name)), (16, 36));
+        assert_eq!((offset_of!(Properties, api), offset_of!(Properties, name), offset_of!(Properties, period)), (16, 36, 736));
         assert_eq!((size_of::<InstanceInfo>(), size_of::<ApplicationInfo>(), size_of::<Place>()), (64, 48, 32));
         assert_eq!((offset_of!(Memory, heaps), offset_of!(Memory, heap), size_of::<Memory>()), (260, 264, 520));
         // VkPhysicalDeviceProperties has 824 bytes.

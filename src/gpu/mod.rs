@@ -26,6 +26,7 @@ pub mod host;
 pub mod owned;
 pub mod share;
 mod table;
+pub mod time;
 use table::{CALLS_BACK, CHECK, EXTENSIONS, FUNCTIONS, TAKES_DESCRIPTOR};
 
 /// The third of NT's four tables, which Windows does not use. Number 0 is `ask`, the others are
@@ -108,6 +109,13 @@ pub fn look() {
         && is_there(DRIVER)
     {
         host::ask(file);
+    }
+}
+
+/// Waits for the answer.
+pub fn looked() {
+    if let Some(file) = LIBRARY.get().and_then(|f| f.to_str().ok()) {
+        host::answer(file);
     }
 }
 

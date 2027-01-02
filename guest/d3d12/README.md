@@ -5,9 +5,8 @@
 nothing of Windows, and its tests run on Linux.
 
 It is not complete: it draws, with buffers, images and samplers for the shaders, counts what it draws, and shows
-pictures in windows. Bundles, heaps alone, tiled resources and ray tracing are not written yet, and
-how fast the clock of the GPU runs is not told. A function that is not written says so once in the log, and fails
-where it can.
+pictures in windows. Bundles, heaps alone, tiled resources and ray tracing are not written yet. A function that is not
+written says so once in the log, and fails where it can.
 
 | File | |
 | --- | --- |

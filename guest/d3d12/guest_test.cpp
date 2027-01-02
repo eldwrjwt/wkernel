@@ -196,6 +196,33 @@ static std::vector<UINT> triangle(IDXGIAdapter *adapter, void (*also)(Device &, 
 static HRESULT serialize(const D3D12_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob) {
   return function<decltype(D3D12SerializeRootSignature)>("d3d12.dll", "D3D12SerializeRootSignature")(desc, D3D_ROOT_SIGNATURE_VERSION_1, blob, nullptr);
 }
+// The clock of the GPU has to run as the queue says, and the time of its work has to fit into that of the processor.
+static void clock(IDXGIAdapter *adapter) {
+  Device x(adapter);
+  ID3D12QueryHeap *heap;
+  D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+  DO(x.d->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap)));
+  ID3D12Resource *back = x.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+  UINT64 frequency = 0, calibrated[2][2] = {}, *times;
+  DO(x.q->GetTimestampFrequency(&frequency));
+  LARGE_INTEGER second;
+  QueryPerformanceFrequency(&second);
+  DO(back->Map(0, nullptr, reinterpret_cast<void **>(&times)));
+  DO(x.q->GetClockCalibration(&calibrated[0][0], &calibrated[0][1]));
+  x.l->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0), x.l->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+  x.l->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, back, 0);
+  x.run(), x.wait();
+  Sleep(100);
+  DO(x.q->GetClockCalibration(&calibrated[1][0], &calibrated[1][1]));
+  double gpu = double(calibrated[1][0] - calibrated[0][0]) / double(frequency), cpu = double(calibrated[1][1] - calibrated[0][1]) / double(second.QuadPart);
+  printf("clock: %llu in a second, work from %.3f to %.3f ms, then %.1f ms on the GPU and %.1f on the processor\n", frequency,
+         (double(times[0]) - double(calibrated[0][0])) * 1e3 / double(frequency), (double(times[1]) - double(calibrated[0][0])) * 1e3 / double(frequency), gpu * 1e3, cpu * 1e3);
+  EXPECT(calibrated[0][0] <= times[0] && times[0] <= times[1] && times[1] <= calibrated[1][0]);
+  EXPECT(gpu > cpu * 0.9 && gpu < cpu * 1.1);
+  back->Release(), heap->Release();
+}
+
+
 static void changes(IDXGIAdapter *adapter, bool warp) {
   Device x(adapter);
   bool can;
@@ -405,6 +432,7 @@ int main(int argc, char **argv) {
   EXPECT(covered > 100 && !elsewhere && most <= 1 && own[0] == CLEAR);
   same_pictures(first, warp);
   changes(first, false), changes(warp, true);
+  clock(first), clock(warp);
   times(first), times(warp);
   order(first);
   left_waiting(first);

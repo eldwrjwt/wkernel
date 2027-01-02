@@ -95,6 +95,7 @@ pub struct Kernel {
     pub screen: AtomicI32,
     pub gpu: crate::gpu::owned::State,
     pub gpu_shares: crate::gpu::share::State,
+    pub gpu_time: crate::gpu::time::State,
 }
 
 static KERNEL: AtomicPtr<Kernel> = AtomicPtr::new(null_mut());
@@ -114,6 +115,10 @@ static BEGAN: AtomicU64 = AtomicU64::new(0);
 /// 100 ns units since the start.
 pub fn uptime() -> u64 {
     host_time() - BEGAN.load(Relaxed)
+}
+/// The same for a time of the host's monotonic clock, in ns.
+pub fn uptime_at(ns: u64) -> u64 {
+    (ns / 100).saturating_sub(BEGAN.load(Relaxed))
 }
 fn host_time() -> u64 {
     let mut t: libc::timespec = unsafe { std::mem::zeroed() };
@@ -961,6 +966,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         screen: AtomicI32::new(-1),
         gpu: Default::default(),
         gpu_shares: Default::default(),
+        gpu_time: Default::default(),
     };
     BEGAN.store(host_time(), Relaxed);
     KERNEL.store(Box::into_raw(Box::new(k)), Release);

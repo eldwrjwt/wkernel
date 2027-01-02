@@ -279,8 +279,7 @@ fn functions() -> [(u64, *const ()); 50] {
         // CancelCommand
         (78, yes),
         (83, node as *const ()),
-        // CalibrateGpuClock
-        (87, no),
+        (87, calibrate as *const ()),
         (90, submit_virtual as *const ()),
         (96, create_process as *const ()),
         // DestroyProcess
@@ -428,6 +427,15 @@ extern "efiapi" fn preempt(_a: u64, p: u64) -> Status {
 }
 extern "efiapi" fn current_fence(_a: u64, p: u64) -> Status {
     unsafe { vm::write(p, own().fence.load(Acquire)) };
+    SUCCESS
+}
+
+/// The clock of the GPU beside that of the processor, for timestamps. All nodes have the same.
+/// Observed: dxgkrnl asks when a program does. What it takes are the ticks in a second, those of the GPU
+/// and those of KeQueryPerformanceCounter; the flags after them were 0.
+extern "efiapi" fn calibrate(_a: u64, _node: u32, _engine: u32, p: u64) -> Status {
+    let Some(t) = gpu::time::now() else { return NOT_SUPPORTED };
+    unsafe { vm::write(p, [t.frequency, t.gpu, crate::kernel::uptime_at(t.host)]) };
     SUCCESS
 }
 
