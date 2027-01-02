@@ -1,7 +1,7 @@
 //! The devices of the kernel's cryptography, `\Device\CNG` and `\Device\KsecDD`: random
 //! numbers, which implementation of an algorithm to load, and memory that is kept encrypted.
 use super::{
-    Cx,
+    Cx, narrow,
     process::target,
     registry::{Open, registry},
     rights,
@@ -126,8 +126,8 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
             return Ok((SUCCESS, n as u64));
         }
         // Gives back the memory that an answer of the security authority is in.
-        0x39_0058 if given >= 8 => {
-            let at: u64 = unsafe { vm::read(input) };
+        0x39_0058 if given as u64 >= narrow::pointer() => {
+            let at = unsafe { narrow::word(input, narrow::pointer()) };
             forget(&me(), at);
             return kernel::vm().release(at, 0).map(|_| (SUCCESS, 0));
         }

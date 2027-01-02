@@ -20,6 +20,7 @@ use super::{
     Attributes, Cx,
     filters::{FROM_APP, FROM_NO_APP, LOOPBACK, Place, RAW, WILDCARD},
     io::{self, Call, Device, Io, Request},
+    narrow::{self, word},
     put,
     wfp::{End as Name, Owner, Question},
 };
@@ -274,14 +275,15 @@ fn rest(all: &[(u64, usize)], mut n: usize) -> Vec<(u64, usize)> {
     v
 }
 
-/// The list of buffers that receiving and sending calls begin with.
-fn buffers(input: u64) -> Result<Vec<(u64, usize)>> {
-    let (list, count): (u64, u32) = unsafe { (read(input), read(input + 8)) };
+/// The list of buffers that receiving and sending calls begin with. `w` is the size of a pointer
+/// or a handle in the program that asks, here and below: all after one is moved by it.
+fn buffers(input: u64, w: u64) -> Result<Vec<(u64, usize)>> {
+    let (list, count): (u64, u32) = unsafe { (word(input, w), read(input + w)) };
     if count > libc::UIO_MAXIOV as u32 {
         return Err(INVALID_PARAMETER);
     }
     Ok((0..u64::from(count))
-        .map(|i| unsafe { (read::<u64>(list + 16 * i + 8), read::<u32>(list + 16 * i) as usize) })
+        .map(|i| unsafe { (word(list + 2 * w * i + w, w), read::<u32>(list + 2 * w * i) as usize) })
         .collect())
 }
 
@@ -327,17 +329,19 @@ enum Take {
 /// Where the next connection goes, in one call.
 struct Pass {
     to: Arc<Socket>,
-    /// The buffer: first data, and the two addresses, which each end with their length.
+    /// The buffer: first data, and the two addresses.
     at: u64,
     first: usize,
     names: [usize; 2],
+    /// How those are written down.
+    form: [Form; 2],
 }
 impl Pass {
-    fn new(to: Arc<Socket>, at: u64, first: usize, names: [usize; 2]) -> Result<Arc<Pass>> {
+    fn new(to: Arc<Socket>, at: u64, first: usize, names: [usize; 2], form: [Form; 2]) -> Result<Arc<Pass>> {
         if to.promised.swap(true, AcqRel) {
             return Err(INVALID_PARAMETER);
         }
-        let p = Arc::new(Pass { to, at, first, names });
+        let p = Arc::new(Pass { to, at, first, names, form });
         let free = p.to.fd.is_some() && p.to.state.lock().phase == Phase::Idle;
         if free { Ok(p) } else { Err(INVALID_PARAMETER) }
     }
@@ -347,12 +351,41 @@ impl Drop for Pass {
         self.to.promised.store(false, Release);
     }
 }
-/// An address in a field of `len` bytes, the last two of which are its length.
-fn field(name: &[u8], len: usize) -> Vec<u8> {
-    let mut v = name.to_vec();
-    v.resize(len - 2, 0);
-    v.extend((name.len() as u16).to_le_bytes());
-    v
+/// How an address is in a field that is longer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Form {
+    /// At the start, and its length in the last two bytes. Programs of 64 bits want it so.
+    Plain,
+    /// As the one member of a list, after this many bytes: how many there are, the length without
+    /// the family, and the address, which is not at a multiple of 4 then.
+    Listed(usize),
+}
+impl Form {
+    /// What the field needs beside the address.
+    fn more(self) -> usize {
+        match self {
+            Form::Plain => 2,
+            Form::Listed(before) => before + 6,
+        }
+    }
+    fn field(self, name: &[u8], len: usize) -> Vec<u8> {
+        let (size, mut v) = (name.len() as u16, vec![]);
+        match self {
+            Form::Plain => {
+                v.extend(name);
+                v.resize(len - 2, 0);
+                v.extend(size.to_le_bytes());
+            }
+            Form::Listed(before) => {
+                v.resize(before, 0);
+                v.extend(1u32.to_le_bytes());
+                v.extend((size - 2).to_le_bytes());
+                v.extend(name);
+                v.resize(len, 0);
+            }
+        }
+        v
+    }
 }
 
 /// A call that sends something.
@@ -431,15 +464,16 @@ struct Poll {
     all: Vec<(u64, u64, u32)>,
     request: OnceLock<Weak<Request>>,
     head: [u64; 2],
+    w: u64,
     done: AtomicBool,
 }
 impl Poll {
     /// The answer has the form of the question, with the sockets to which something happened.
-    fn answer(head: [u64; 2], list: &[(u64, u32, Status)]) -> Vec<u8> {
+    fn answer(head: [u64; 2], w: u64, list: &[(u64, u32, Status)]) -> Vec<u8> {
         let second = head[1] & !0xFFFF_FFFF | list.len() as u64;
         let mut v = [head[0].to_le_bytes(), second.to_le_bytes()].concat();
         for (handle, events, status) in list {
-            v.extend(handle.to_le_bytes());
+            v.extend(&handle.to_le_bytes()[..w as usize]);
             v.extend(events.to_le_bytes());
             v.extend(status.to_le_bytes());
         }
@@ -452,7 +486,7 @@ impl Poll {
             && let Some(r) = self.request.get().and_then(Weak::upgrade)
             && !self.done.swap(true, AcqRel)
         {
-            let a = Poll::answer(self.head, &[(*handle, now.0 & mask, now.1)]);
+            let a = Poll::answer(self.head, self.w, &[(*handle, now.0 & mask, now.1)]);
             r.settle(SUCCESS, a.len() as u64, &a);
             done.push(r);
         }
@@ -465,7 +499,7 @@ impl Device for Poll {
             return vec![];
         }
         if status == IO_TIMEOUT {
-            let a = Poll::answer(self.head, &[]);
+            let a = Poll::answer(self.head, self.w, &[]);
             r.settle(TIMEOUT, a.len() as u64, &a);
         } else {
             r.settle(status, 0, &[]);
@@ -1014,7 +1048,7 @@ impl Socket {
         let i = s.callers.iter().position(|c| c.number == number).ok_or(INVALID_PARAMETER)?;
         p.to.adopt(&s.callers[i])?;
         let other = s.callers.remove(i).ok_or(INVALID_PARAMETER)?.name;
-        let names = [field(&p.to.name(false)?, p.names[0]), field(&other, p.names[1])].concat();
+        let names = [p.form[0].field(&p.to.name(false)?, p.names[0]), p.form[1].field(&other, p.names[1])].concat();
         let at = p.at + p.first as u64;
         if r.mine() {
             unsafe { vm::store(at, &names) };
@@ -1415,14 +1449,17 @@ fn poll(cx: &mut Cx, c: Call, input: u64, given: usize, out: (u64, usize)) -> Re
     if given < 16 || out.1 < 16 {
         return Err(INVALID_PARAMETER);
     }
+    let w = narrow::pointer();
     let head: [u64; 2] = unsafe { read(input) };
     let count = head[1] as u32 as usize;
-    if given < 16 + 16 * count || out.1 < 16 + 16 * count {
+    let size = w as usize + 8;
+    if given.min(out.1) < 16 + size * count {
         return Err(INVALID_PARAMETER);
     }
-    let all = (0..count as u64)
+    let all = (0..count)
         .map(|i| {
-            let (handle, mask): (u64, u32) = unsafe { (read(input + 16 + 16 * i), read(input + 24 + 16 * i)) };
+            let at = input + (16 + size * i) as u64;
+            let (handle, mask): (u64, u32) = unsafe { (word(at, w), read(at + w)) };
             Ok((socket(handle)?, handle, mask))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1436,7 +1473,7 @@ fn poll(cx: &mut Cx, c: Call, input: u64, given: usize, out: (u64, usize)) -> Re
         }
     };
     let answer = |list: &[(u64, u32, Status)], status| {
-        let a = Poll::answer(head, list);
+        let a = Poll::answer(head, w, list);
         unsafe { vm::store(out.0, &a) };
         Ok((status, a.len() as u64))
     };
@@ -1444,6 +1481,7 @@ fn poll(cx: &mut Cx, c: Call, input: u64, given: usize, out: (u64, usize)) -> Re
         all: all.iter().map(|e| (e.0.id, e.1, e.2)).collect(),
         request: OnceLock::new(),
         head,
+        w,
         done: AtomicBool::new(false),
     });
     c.run(cx, p.clone(), out, (until, false), |r| {
@@ -1607,19 +1645,20 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
     let code = cx.d(5);
     let (input, out) = ((cx.a(6), cx.d(7) as usize), (cx.a(8), cx.d(9) as usize));
     let c = io::begin(cx)?;
-    let need = |n: usize| if input.1 < n { Err(INVALID_PARAMETER) } else { Ok(()) };
+    let w = narrow::pointer();
+    let need = |n: u64| if (input.1 as u64) < n { Err(INVALID_PARAMETER) } else { Ok(()) };
     note!("socket {} call {code:#x}", s.id);
     match code {
         0x12007 | 0x120C7 => {
             // After room for other handles; or as a list of one address, and then the output
             // buffer has the first data to send.
-            let at = if code == 0x12007 { 0x18 } else { 0xA };
+            let at = if code == 0x12007 { 3 * w } else { 0xA };
             need(at + 2)?;
-            let to = to_host(&bytes((input.0 + at as u64, input.1 - at)))?;
+            let to = to_host(&bytes((input.0 + at, input.1 - at as usize)))?;
             // A file that only carries the call names the socket.
             let s = match s.fd {
                 Some(_) => s.clone(),
-                None => socket(unsafe { read(input.0 + 0x10) })?,
+                None => socket(unsafe { word(input.0 + 2 * w, w) })?,
             };
             if code == 0x120C7 && out.1 != 0 {
                 gap!("connecting and sending {} bytes in one call", out.1);
@@ -1639,15 +1678,17 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
             return take(cx, c, s, Take::Caller, out, false);
         }
         0x12083 => {
-            need(0x20)?;
-            let to = socket(unsafe { read(input.0 + 8) })?;
-            let [first, near, far]: [u32; 3] = unsafe { [read(input.0 + 0x10), read(input.0 + 0x14), read(input.0 + 0x18)] };
+            need(2 * w + 12)?;
+            let to = socket(unsafe { word(input.0 + w, w) })?;
+            let [first, near, far]: [u32; 3] = unsafe { read(input.0 + 2 * w) };
             let (first, names) = (first as usize, [near as usize, far as usize]);
-            let least = 2 + if s.kind[0] == libc::AF_INET { 16 } else { 28 };
-            if names.iter().any(|n| *n < least) || out.1 < first + names[0] + names[1] {
+            let least = if s.kind[0] == libc::AF_INET { 16 } else { 28 };
+            let plain = unsafe { read::<u8>(input.0 + 1) } != 0;
+            let form = if plain { [Form::Plain; 2] } else { [Form::Listed(4), Form::Listed(0)] };
+            if names.iter().zip(form).any(|(n, f)| *n < least + f.more()) || out.1 < first + names[0] + names[1] {
                 return c.end(cx, Err(BUFFER_TOO_SMALL));
             }
-            return pass(cx, c, s, Pass::new(to, out.0, first, names)?, out);
+            return pass(cx, c, s, Pass::new(to, out.0, first, names, form)?, out);
         }
         0x120B4 => {
             return c.run(cx, s.clone(), (0, 0), (None, false), |r| {
@@ -1656,27 +1697,30 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
             });
         }
         0x12017 | 0x1201B => {
-            need(if code == 0x12017 { 0x18 } else { 0x28 })?;
-            let [how, flags]: [u32; 2] = unsafe { read(input.0 + 0xC) };
-            let name = if code == 0x1201B { unsafe { read::<[u64; 2]>(input.0 + 0x18) }.into() } else { (0, 0) };
+            let names = 2 * w + 8;
+            need(if code == 0x12017 { names } else { names + 2 * w })?;
+            let [how, flags]: [u32; 2] = unsafe { read(input.0 + w + 4) };
+            let name = if code == 0x1201B { unsafe { (word(input.0 + names, w), word(input.0 + names + w, w)) } } else { (0, 0) };
             let mut host = if flags & 0x40 != 0 { libc::MSG_OOB } else { 0 };
             if flags & 0x80 != 0 {
                 host |= libc::MSG_PEEK;
             }
             let all = flags & 0x4000 != 0 && s.stream();
-            let t = Take::Data { to: buffers(input.0)?, done: 0, flags: host, all, name };
+            let t = Take::Data { to: buffers(input.0, w)?, done: 0, flags: host, all, name };
             return take(cx, c, s, t, (0, 0), how & OVERLAPPED != 0);
         }
         0x1201F | 0x12023 => {
-            need(if code == 0x1201F { 0x18 } else { 0x68 })?;
-            let [how, flags]: [u32; 2] = unsafe { read(input.0 + 0xC) };
+            // The place for the address is the last of many things.
+            let last = 10 * w + 8;
+            need(if code == 0x1201F { 2 * w + 8 } else { last + 2 * w })?;
+            let [how, flags]: [u32; 2] = unsafe { read(input.0 + w + 4) };
             let (to, flags) = if code == 0x12023 {
-                let (len, at): (u32, u64) = unsafe { (read(input.0 + 0x58), read(input.0 + 0x60)) };
+                let (len, at): (u32, u64) = unsafe { (read(input.0 + last), word(input.0 + last + w, w)) };
                 (if len == 0 { vec![] } else { to_host(&bytes((at, len as usize)))? }, 0)
             } else {
                 (vec![], if flags & 0x20 != 0 { libc::MSG_OOB } else { 0 })
             };
-            let g = Give { from: buffers(input.0)?, kept: None, done: 0, flags, to };
+            let g = Give { from: buffers(input.0, w)?, kept: None, done: 0, flags, to };
             return give(cx, c, s, g, how & OVERLAPPED != 0);
         }
         _ => {}
@@ -1687,7 +1731,8 @@ pub fn control(cx: &mut Cx, s: &Arc<Socket>) -> Result<Status> {
 
 /// The calls that never wait.
 fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u64, usize)) -> Result<(Status, u64)> {
-    let need = |n: usize| if input.1 < n { Err(INVALID_PARAMETER) } else { Ok(()) };
+    let w = narrow::pointer();
+    let need = |n: u64| if (input.1 as u64) < n { Err(INVALID_PARAMETER) } else { Ok(()) };
     let done = Ok((SUCCESS, 0));
     match code {
         // Takes an address, and tells which port it became.
@@ -1735,8 +1780,8 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
                 state.callers.remove(i).ok_or(INVALID_PARAMETER)?
             };
             if code == 0x12010 {
-                need(0x10)?;
-                socket(unsafe { read(input.0 + 8) })?.adopt(&caller)?;
+                need(8 + w)?;
+                socket(unsafe { word(input.0 + 8, w) })?.adopt(&caller)?;
             }
             done
         }
@@ -1761,9 +1806,9 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
         0x1202F => answer(out, &s.name(false)?),
         0x1203F => answer(out, &s.name(true)?),
         // The handles of the transport below, which has none here.
-        0x12037 if out.1 >= 0x10 => {
-            put(out.0, [0u64; 2]);
-            Ok((SUCCESS, 0x10))
+        0x12037 if out.1 as u64 >= 2 * w => {
+            unsafe { vm::store(out.0, &[0u8; 16][..2 * w as usize]) };
+            Ok((SUCCESS, 2 * w))
         }
         0x12033 if out.1 >= 8 => {
             let mut n = 0u32;
@@ -1816,8 +1861,8 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
             done
         }
         0x12087 => {
-            need(0xC)?;
-            let (handle, interest): (u64, u32) = unsafe { (read(input.0), read(input.0 + 8)) };
+            need(w + 4)?;
+            let (handle, interest): (u64, u32) = unsafe { (word(input.0, w), read(input.0 + w)) };
             let mut t = tables();
             let new = if handle == 0 || interest == 0 { None } else { Some(t.handle(ob::holder(), handle)?.id) };
             if let Some(e) = new {
@@ -1863,9 +1908,9 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
             Ok((SUCCESS, size_of_val(&v) as u64))
         }
         0x120BF => {
-            need(0x20)?;
+            need(0x10 + 2 * w)?;
             let [op, level, name]: [u32; 3] = unsafe { read(input.0) };
-            let value: (u64, usize) = unsafe { (read(input.0 + 0x10), read::<u64>(input.0 + 0x18) as usize) };
+            let value: (u64, usize) = unsafe { (word(input.0 + 0x10, w), word(input.0 + 0x10 + w, w) as usize) };
             note!("socket option call {op} {level:#x} {name:#x}");
             match op {
                 1 | 2 => option_call(s, op, (level, name), value, out),
@@ -1884,6 +1929,14 @@ fn at_once(cx: &mut Cx, s: &Arc<Socket>, code: u32, input: (u64, usize), out: (u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_in_their_fields() {
+        let name = [2, 0, 0, 80];
+        assert_eq!(Form::Plain.field(&name, 8), [2, 0, 0, 80, 0, 0, 4, 0]);
+        assert_eq!(Form::Listed(4).field(&name, 16), [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 2, 0, 0, 80, 0, 0]);
+        assert_eq!((Form::Listed(0).field(&name, 10).len(), Form::Listed(0).more()), (10, 6));
+    }
 
     #[test]
     fn addresses() {
@@ -1957,9 +2010,10 @@ mod tests {
 
     #[test]
     fn answers_of_a_poll() {
-        let a = Poll::answer([5, 0x1_0000_0003], &[(0x44, RECEIVE, SUCCESS)]);
+        let a = Poll::answer([5, 0x1_0000_0003], 8, &[(0x44, RECEIVE, SUCCESS)]);
         assert_eq!(a.len(), 32);
         assert_eq!(a[8..16], [1, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!((a[16], a[24]), (0x44, 1));
+        assert_eq!(Poll::answer([5, 3], 4, &[(0x44, RECEIVE, SUCCESS)])[16..], [&0x44u32.to_le_bytes()[..], &RECEIVE.to_le_bytes(), &[0; 4]].concat());
     }
 }

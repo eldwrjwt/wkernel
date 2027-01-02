@@ -5,7 +5,7 @@ use super::{
     devquery::{self, GUID, Key, NUMBER, TEXT, TRUTH, Value},
     driverdb,
     etw::guid,
-    put,
+    narrow, put,
     registry::{self, registry},
     swdevice, wnf,
 };
@@ -313,7 +313,18 @@ pub fn keys() -> impl Iterator<Item = Key> {
 
 /// A request to one of the devices below `\Device\DeviceApi`.
 pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
-    let (code, input, out, room) = (cx.d(5), cx.a(6), cx.a(8), cx.d(9));
+    let (code, out, room) = (cx.d(5), cx.a(8), cx.d(9));
+    // Where the structures of 32-bit programs have pointers. They are read in the form for 64 bits.
+    let pointers: &[usize] = match code {
+        DEVICES => &[8],
+        INTERFACES | ALIAS => &[0x18],
+        PROPERTY => &[0xC, 0x2C],
+        OLD_PROPERTY => &[0xC, 0x1C],
+        LOCATE | RELATION | DRIVERS | DRIVER_KEY | DEVICE_KEY | CONDITION => &[0xC],
+        _ => &[],
+    };
+    let given = narrow::widened(cx.a(6), cx.d(7) as usize, pointers);
+    let (input, given) = (given.as_ptr() as u64, given.len());
     let device = path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
     match (device.as_str(), code) {
         ("cmnotify", REGISTER) if room >= 8 => {
@@ -323,7 +334,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
         // There is nothing to begin with.
         ("cmnotify", LISTEN) => Ok((SUCCESS, 0)),
         // The size, flags, a kind, and the name. If the flags say 2, the registry is enough.
-        ("cmapi", LOCATE) if cx.d(7) >= 0x28 && room >= 8 => {
+        ("cmapi", LOCATE) if given >= 0x28 && room >= 8 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let known = || registry().open_key(None, &utf16(&format!(r"{ENUM}\{name}")), false).is_ok();
             let there = is_there(&name)
@@ -333,7 +344,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             Ok((SUCCESS, 8))
         }
         // The size, two numbers, the name, and at 0x1C which relative.
-        ("cmapi", RELATION) if cx.d(7) >= 0x28 && room >= 0x14 => {
+        ("cmapi", RELATION) if given >= 0x28 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let kind = unsafe { read(input + 0x1C) };
             let all: Vec<_> = pnp::devices().into_iter().map(|d| (parent(&d.0), d.0)).map(|(p, d)| (d, p)).collect();
@@ -341,7 +352,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             note!("relative {kind} of {name}: {found:x?}");
             answer(out, &property(found.map(|n| (0, Blob::default().wide(&n).w(0).0)), room as usize))
         }
-        ("cmapi", DEVICES) if cx.d(7) >= 0x18 && room >= 0x14 => {
+        ("cmapi", DEVICES) if given >= 0x18 && room >= 0x14 => {
             // Size, flags, the filter and its length.
             let (flags, at, len): (u32, u64, u32) = unsafe { (read(input + 4), read(input + 8), read(input + 0x10)) };
             let filter = text(at, len);
@@ -362,7 +373,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             };
             answer(out, &list(&names, room as usize))
         }
-        ("cmapi", INTERFACES) if cx.d(7) >= 0x28 && room >= 0x14 => {
+        ("cmapi", INTERFACES) if given >= 0x28 && room >= 0x14 => {
             // Size, flags, the class, a device and the length of its name.
             let (flags, class, at, len): (u32, [u8; 16], u64, u32) =
                 unsafe { (read(input + 4), read(input + 8), read(input + 0x18), read(input + 0x20)) };
@@ -373,7 +384,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             answer(out, &list(&names, room as usize))
         }
         // The same structure, with the name of an interface for the device's.
-        ("cmapi", ALIAS) if cx.d(7) >= 0x28 && room >= LIST as u32 => {
+        ("cmapi", ALIAS) if given >= 0x28 && room >= LIST as u32 => {
             let (class, at, len): ([u8; 16], u64, u32) = unsafe { (read(input + 8), read(input + 0x18), read(input + 0x20)) };
             let name = text(at, len);
             let found = alias(&name, &class, &pnp::interfaces());
@@ -381,12 +392,12 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             let found = found.map(|n| (0, value_text(&n))).ok_or(OBJECT_NAME_NOT_FOUND);
             answer(out, &property(found, room as usize))
         }
-        ("cmapi", DRIVERS) if cx.d(7) >= 0x28 && room >= 0x14 && driverdb::is_kind(unsafe { read(input + 8) }) => {
+        ("cmapi", DRIVERS) if given >= 0x28 && room >= 0x14 && driverdb::is_kind(unsafe { read(input + 8) }) => {
             let names = driverdb::all(unsafe { read(input + 8) });
             note!("{} objects of the driver store of kind {:#x}", names.len(), unsafe { read::<u32>(input + 8) });
             answer(out, &list(&names, room as usize))
         }
-        ("cmapi", DRIVER_KEY) if cx.d(7) >= 0x30 && room >= 0x10 && driverdb::is_kind(unsafe { read(input + 8) }) => {
+        ("cmapi", DRIVER_KEY) if given >= 0x30 && room >= 0x10 && driverdb::is_kind(unsafe { read(input + 8) }) => {
             let (kind, access): (u32, u32) = unsafe { (read(input + 8), read(input + 0x1C)) };
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let key = driverdb::key(kind, &name);
@@ -399,7 +410,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             Ok((SUCCESS, 0x10))
         }
         // The size and which key, a kind, the name, and at 0x1C the access and whether to make it.
-        ("cmapi", DEVICE_KEY) if cx.d(7) >= 0x30 && room >= 0x10 && unsafe { read::<u32>(input + 8) } == 1 => {
+        ("cmapi", DEVICE_KEY) if given >= 0x30 && room >= 0x10 && unsafe { read::<u32>(input + 8) } == 1 => {
             let (flags, access, how): (u32, u32, u32) = unsafe { (read(input + 4), read(input + 0x1C), read(input + 0x20)) };
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let key = device_key(&name, flags, access, how == 1);
@@ -409,12 +420,12 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             Ok((SUCCESS, 0x10))
         }
         // The size, and at 8 the kind and the index.
-        ("cmapi", NTH) if cx.d(7) >= 0x14 && room >= LIST as u32 => {
+        ("cmapi", NTH) if given >= 0x14 && room >= LIST as u32 => {
             let found = nth(unsafe { read(input + 8) }, unsafe { read(input + 0xC) });
             answer(out, &property(found.map(|n| (0, value_text(&n))), room as usize))
         }
         // Each begins with its size, a kind, and from 0x10 the name of a device.
-        ("cmapi", PROPERTY) if cx.d(7) >= 0x48 && room >= 0x14 => {
+        ("cmapi", PROPERTY) if given >= 0x48 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let (group, number): ([u8; 16], u32) = unsafe { (read(input + 0x1C), read(input + 0x2C)) };
             let found = match unsafe { read(input + 8) } {
@@ -428,14 +439,14 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             note!("property {group:02x?} {number} of {name}: {:x?}", found.as_ref().map(|f| f.0));
             answer(out, &property(found, room as usize))
         }
-        ("cmapi", OLD_PROPERTY) if cx.d(7) >= 0x38 && room >= 0x14 => {
+        ("cmapi", OLD_PROPERTY) if given >= 0x38 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             let number: u32 = unsafe { read(input + 0x1C) };
             let found = by_name(&name).and_then(|d| value(&d, number));
             note!("property {number} of {name}: {:x?}", found.as_ref().map(|f| f.0));
             answer(out, &property(found, room as usize))
         }
-        ("cmapi", CONDITION) if cx.d(7) >= 0x28 && room >= 0x14 => {
+        ("cmapi", CONDITION) if given >= 0x28 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
             note!("condition of {name}");
             let (status, (flags, problem)) = match by_name(&name) {

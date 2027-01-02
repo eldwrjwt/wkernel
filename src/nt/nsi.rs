@@ -1,7 +1,7 @@
 //! What programs ask the network store: tables of interfaces, addresses, routes, connections.
 //! Guests have no network adapters, only sockets among themselves, so the tables are empty but
 //! for the one compartment that everything is in.
-use super::Cx;
+use super::{Cx, narrow};
 use crate::{
     status::*,
     vm::{self, read},
@@ -63,8 +63,7 @@ fn copy(from: &[u8], to: u64, len: usize) {
 }
 
 pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
-    let (code, input, given) = (cx.d(5), cx.a(6), cx.d(7));
-    let word = |i: u64| if given as u64 >= 8 * (i + 1) { Ok(unsafe { read::<u64>(input + 8 * i) }) } else { Err(INVALID_PARAMETER) };
+    let (code, input) = (cx.d(5), cx.a(6));
     match code {
         WAIT => return Err(PENDING),
         REGISTER | DEREGISTER => return Ok((SUCCESS, 0)),
@@ -74,6 +73,10 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
             return Err(NOT_SUPPORTED);
         }
     }
+    // Only the fifth word is two numbers, and the last of a question for a parameter.
+    let pointers = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13].map(|i| 4 * i);
+    let given = narrow::widened(input, cx.d(7) as usize, if code == PARAMETER { &pointers[..8] } else { &pointers });
+    let word = |i: usize| given.as_chunks().0.get(i).map(|w| u64::from_le_bytes(*w)).ok_or(INVALID_PARAMETER);
     let (id, table) = (word(2)?, word(3)? as u32);
     if id == 0 {
         return Err(INVALID_PARAMETER);
@@ -84,7 +87,7 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     let found = row(module, table);
     if code == ROWS {
         let room = word(13)? as u32;
-        let count = input + 8 * 13;
+        let count = input + if narrow::pointer() == 4 { 4 * 14 } else { 8 * 13 };
         let Some((key, parts)) = found else {
             super::put(count, 0u32);
             return Ok((SUCCESS, 0));

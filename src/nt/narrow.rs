@@ -85,6 +85,36 @@ pub fn here() -> bool {
     me().narrow.load(Relaxed) != 0
 }
 
+/// How long the pointers and handles are in structures that the caller of a service gives.
+/// wow64.dll does not know what is in the buffers of device controls, so it leaves them alone.
+pub fn pointer() -> u64 {
+    if here() && !crate::km::is_caller() { 4 } else { 8 }
+}
+/// One of them.
+pub unsafe fn word(at: u64, pointer: u64) -> u64 {
+    if pointer == 4 { unsafe { read::<u32>(at) }.into() } else { unsafe { read(at) } }
+}
+/// A structure as it is in 64-bit programs, from that of the caller, in which all is as long there
+/// or is among `pointers`, by their places. Those begin at multiples of their size.
+pub fn widened(at: u64, size: usize, pointers: &[usize]) -> Vec<u8> {
+    let given = unsafe { vm::bytes(at, size) };
+    if pointer() == 8 { given } else { widen(&given, pointers) }
+}
+fn widen(given: &[u8], pointers: &[usize]) -> Vec<u8> {
+    let (mut v, mut from) = (vec![], 0);
+    for &p in pointers {
+        let Some(word) = given.get(p..p + 4) else { break };
+        v.extend(&given[from..p]);
+        v.resize(v.len().next_multiple_of(8), 0);
+        v.extend(word);
+        v.extend([0; 4]);
+        from = p + 4;
+    }
+    v.extend(&given[from..]);
+    v.resize(v.len().next_multiple_of(8), 0);
+    v
+}
+
 /// The same while it is made and has no ntdll yet.
 pub fn begun() -> bool {
     arch::is_narrow()
@@ -437,6 +467,15 @@ mod tests {
         assert_eq!((&b[0x2C4..0x2CC], &b[0x4CC..]), (&[1, 1, 1, 1, 1, 1, 0, 0][..], &[2, 2, 2, 2, 0, 0, 0, 0][..]));
         // Nothing is where there was nothing.
         assert_eq!(word(0x7C), 0);
+    }
+
+    #[test]
+    fn structures_for_both() {
+        let given: Vec<u8> = (1..=7u32).flat_map(u32::to_le_bytes).collect();
+        let words = |p: &[usize]| -> Vec<u32> { widen(&given, p).as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).collect() };
+        assert_eq!(words(&[]), [1, 2, 3, 4, 5, 6, 7, 0]);
+        assert_eq!(words(&[12]), [1, 2, 3, 0, 4, 0, 5, 6, 7, 0]);
+        assert_eq!(words(&[0, 4, 16, 28]), [1, 0, 2, 0, 3, 4, 5, 0, 6, 7]);
     }
 
     #[test]

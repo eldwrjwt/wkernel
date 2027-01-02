@@ -549,8 +549,10 @@ fn issue(e: &End, p: u64, n: usize) -> Result<(Status, u64)> {
     if (n - 16) / 16 < count {
         return Err(INVALID_PARAMETER);
     }
+    // 32-bit programs give the same, with addresses that they widen as signed numbers.
+    let reach = if super::narrow::here() { super::narrow::END - 1 } else { u64::MAX };
     let parts: Vec<(usize, u64)> = (0..count as u64)
-        .map(|i| unsafe { (vm::read::<u32>(p + 16 + 16 * i) as usize, vm::read(p + 24 + 16 * i)) })
+        .map(|i| unsafe { (vm::read::<u32>(p + 16 + 16 * i) as usize, vm::read::<u64>(p + 24 + 16 * i) & reach) })
         .collect();
     let (ins, outs) = parts.split_at(ins as usize);
     let room = outs.iter().map(|o| o.0).sum();
