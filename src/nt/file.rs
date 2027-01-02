@@ -76,8 +76,30 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtQueryInformationByName", |cx| {
-        gap!("NtQueryInformationByName class {}", cx.d(4));
-        Err(INVALID_INFO_CLASS)
+        let (oa, iosb, buf, len, class) = (cx.a(0), cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+        let need = match class {
+            STAT => 72,
+            STAT_LX => 96,
+            CASE => 4,
+            STAT_BASIC => 104,
+            // Those that only an open file has.
+            4..=9 | 14 | 16..=18 | 21..=26 | 28 | 29 | 32..=35 | 41 | 43..=49 | 51 | 53..=55 | 58 | 59 | 62 | 67
+            | 74..=76 | 82 => return Err(INVALID_PARAMETER),
+            _ => return Err(INVALID_INFO_CLASS),
+        };
+        if len < need {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        match stat_by_name(oa, class) {
+            Ok(b) => {
+                unsafe { vm::store(buf, &b.0) };
+                done(iosb, need.into())
+            }
+            Err(e) => {
+                put_status(iosb, e, 0);
+                Err(e)
+            }
+        }
     }),
     ("NtDeviceIoControlFile", |cx| {
         match ob::get(cx.a(0))? {
@@ -168,13 +190,56 @@ fn no_transaction() -> Result<()> {
 
 fn by_name(oa: u64) -> Result<(Metadata, u32)> {
     no_transaction()?;
+    let (_, m, attributes) = at_path(&path_of(oa)?)?;
+    Ok((m, attributes))
+}
+fn path_of(oa: u64) -> Result<String> {
     let path = fs::by_letter(Attributes::read(oa).full()?.ok_or(OBJECT_NAME_INVALID)?);
     note!("path {path}");
-    let (host, m) = fs::stat(&path)?;
+    Ok(path)
+}
+fn at_path(path: &str) -> Result<(PathBuf, Metadata, u32)> {
+    let (host, m) = fs::stat(path)?;
     kernel().shares.check(&host, m.as_ref().ok())?;
     let m = m.map_err(from_host)?;
     let attributes = shown(&m, catalog::of(&host, &m));
-    Ok((m, attributes))
+    Ok((host, m, attributes))
+}
+
+/// FILE_STAT_INFORMATION, FILE_STAT_LX_INFORMATION and FILE_STAT_BASIC_INFORMATION.
+const STAT: u32 = 68;
+const STAT_LX: u32 = 70;
+const STAT_BASIC: u32 = 77;
+const CASE: u32 = 71;
+
+fn stat_by_name(oa: u64, class: u32) -> Result<Blob> {
+    no_transaction()?;
+    let path = path_of(oa)?;
+    if device(&path).is_some() {
+        return Err(INVALID_INFO_CLASS);
+    }
+    if is_volume(&path) {
+        return Err(INVALID_PARAMETER);
+    }
+    let (host, m, attributes) = at_path(&path)?;
+    if path.ends_with('\\') && !m.is_dir() {
+        return Err(NOT_A_DIRECTORY);
+    }
+    // Windows 11 tells only of an open file whether case matters in its names.
+    if class == CASE { Err(ACCESS_DENIED) } else { Ok(all_of(&host, &m, attributes, class)) }
+}
+
+fn all_of(host: &Path, m: &Metadata, attributes: u32, class: u32) -> Blob {
+    let (alloc, size) = sizes(m);
+    let b = times(m).into_iter().fold(Blob::default().q(m.ino()), Blob::q).q(alloc).q(size);
+    let b = b.d(attributes).d(reparse::tag(host, attributes)).d(m.nlink() as u32);
+    match class {
+        // A disk, opened with the checks of its file system; then the ids, as FILE_ID_INFORMATION.
+        STAT_BASIC => b.d(7).d(0x100).d(0).q(m.dev()).q(m.ino()).q(0),
+        // Nothing of Linux is kept with a file.
+        STAT_LX => b.d(file_security::effective_access(host)).zero(24),
+        _ => b.d(file_security::effective_access(host)),
+    }
 }
 
 /// Whether a path names the volume itself. Only with a backslash behind it is it the root
@@ -1120,6 +1185,13 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // Remote protocol, case sensitivity.
         55 => return Err(INVALID_PARAMETER),
         71 => (b.d(0), false),
+        STAT | STAT_BASIC => {
+            const READ_ATTRIBUTES: u32 = 0x80;
+            if !crate::km::is_caller() && ob::tables().handle(ob::holder(), cx.a(0))?.access & READ_ATTRIBUTES == 0 {
+                return Err(ACCESS_DENIED);
+            }
+            (all_of(&place_of(&f), &m, attributes(), class), false)
+        }
         58 => {
             let n = super::mount::DEVICE;
             (b.d(2 * n.len() as u32).wide(n), true)

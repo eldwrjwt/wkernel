@@ -2,6 +2,7 @@
 //! image came with, both in one piece as Windows lays them out. A file without one shows what
 //! its caller would give a new object. Nothing is refused by them yet.
 use super::{
+    access::{MAXIMUM_ALLOWED, Mapping, granted},
     file,
     security::{self, Descriptor},
     token::effective,
@@ -22,6 +23,12 @@ pub fn of_new(given: u64, host: &Path, dir: bool) -> Option<Descriptor> {
     let given = (given != 0).then(|| unsafe { Descriptor::read(given) });
     let parent = host.parent().and_then(|p| of(p, || p.into()));
     security::of_file(given, parent.as_ref(), dir, &effective())
+}
+
+/// What the caller may do with a file, by what its descriptor says.
+pub fn effective_access(host: &Path) -> u32 {
+    const MAP: Mapping = [0x12_0089, 0x12_0116, 0x12_00A0, 0x1F_01FF];
+    of(host, || host.into()).map_or(MAP[3], |d| granted(&d, &effective(), MAXIMUM_ALLOWED, &MAP).unwrap_or(0))
 }
 
 /// Gives a file that was just made its descriptor.

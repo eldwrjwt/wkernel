@@ -51,6 +51,47 @@ static void check(int line, U64 got, U64 want) {
 }
 #define IS(a, b) check(__LINE__, (U64)(a), (U64)(b))
 
+static W path[300] = L"\\??\\";
+static STR name;
+static OA oa = {sizeof oa, 0, 0, &name, 0x40};
+static B buf[0x400];
+static void named(const W *tail, U32 at) { do path[at++] = *tail; while (*tail++); RtlInitUnicodeString(&name, path); }
+// With the status and length that are written besides.
+static void by_name(int line, U32 class, U32 len, U32 want, U32 info) {
+  IOSB io = {0x77777777, 0x55};
+  check(line, NtQueryInformationByName(&oa, &io, buf, len, class), want);
+  check(line, (U32)io.status, info == 0x55 ? 0x77777777 : want); check(line, io.info, info);
+}
+#define NAMED(...) by_name(__LINE__, __VA_ARGS__)
+static void of(H h, U32 class, void *p, U32 len) { IOSB io; IS(NtQueryInformationFile(h, &io, p, len, class), 0); IS(io.info, len); }
+
+enum { STATS = 68, SENSITIVE = 71, BASIC = 77 };
+static void files(void) {
+  IOSB io; H h; W temp[260]; STAT s, t; U64 basic[5], standard[3], id[3]; U32 n = GetTempPathW(260, temp);
+  temp[n] = 0; named(temp, 4); named(L"queries test.txt", n + 4);
+  NAMED(BASIC, 104, 0xC0000034, 0);
+  IS(NtCreateFile(&h, 0x110083, &oa, &io, 0, 0x80, 7, 2, 0x1020, 0, 0), 0);
+  IS(NtWriteFile(h, 0, 0, 0, &io, "hello", 5, 0, 0), 0);
+  NAMED(BASIC, sizeof buf, 0, 104); s = *(STAT *)buf; of(h, BASIC, &t, 104);
+  of(h, 4, basic, 40); of(h, 5, standard, 24); of(h, 59, id, 24);
+  for (int i = 0; i < 4; i++) IS(s.times[i], basic[i]), IS(t.times[i], basic[i]);
+  IS(s.attributes, (U32)basic[4]); IS(s.allocated, standard[0]); IS(s.size, 5); IS(s.links, 1); IS(s.tag, 0);
+  IS(s.type, 7); IS(s.traits, 0x100); IS(s.zero, 0); IS(s.volume, id[0]); IS(s.id, id[1]); IS(s.id2[0], id[1]); IS(s.id2[1], id[2]); IS(t.id, s.id);
+  NAMED(STATS, 72, 0, 72); IS(((STAT *)buf)->size, 5); IS(((U32 *)buf)[17] & 7, 7);
+  NAMED(STATS, 71, 0xC0000004, 0x55); NAMED(BASIC, 103, 0xC0000004, 0x55);
+  // What only an open file has, and what there is not.
+  NAMED(4, 40, 0xC000000D, 0x55); NAMED(0, 40, 0xC0000003, 0x55); NAMED(200, 40, 0xC0000003, 0x55);
+  NtClose(h);
+  NAMED(BASIC, 104, 0xC0000034, 0);
+  named(L"no\\such", n + 4); NAMED(BASIC, 104, 0xC000003A, 0);
+  named(temp, 4); NAMED(BASIC, 104, 0, 104); IS(((STAT *)buf)->attributes & 0x10, 0x10);
+  named(L"C:\\Windows\\System32\\ntdll.dll\\", 4); NAMED(BASIC, 104, 0xC0000103, 0);
+  named(L"C:", 4); NAMED(BASIC, 104, 0xC000000D, 0); named(L"NUL", 4); NAMED(BASIC, 104, 0xC0000003, 0);
+  named(L"C:\\Windows\\System32\\ntdll.dll", 4); NAMED(SENSITIVE, 4, 0xC0000022, 0);
+  // Who may not read attributes does not get them.
+  IS(NtCreateFile(&h, 0x100000, &oa, &io, 0, 0, 7, 1, 0x20, 0, 0), 0); IS(NtQueryInformationFile(h, &io, buf, 104, BASIC), 0xC0000022); NtClose(h);
+}
+
 static U64 used(void) { U64 t[4]; IS(NtQueryInformationThread((H)-2, 1, t, sizeof t, 0), 0); return t[2] + t[3]; }
 // What the list of processes says of this thread.
 static U64 listed(B *p, U32 class) {
@@ -72,7 +113,7 @@ static void list(void) {
 }
 
 void start(void) {
-  list();
+  files(); list();
   text(bad ? "FAILED\r\n" : "all passed\r\n");
   ExitProcess(bad);
 }
