@@ -51,7 +51,10 @@ static void part(W is) {
 // How long the host of a console outlives a client that leaves another process behind.
 static void stays(W how, U32 want) {
   U32 pid = 0; H h = run(how, NO_WINDOW); WaitForSingleObject(h, -1); GetExitCodeProcess(h, &pid);
-  h = OpenProcess(0x100000, 0, pid); IS(pid != 0 && h != 0, 1); IS(WaitForSingleObject(h, 1500), want); IS(WaitForSingleObject(h, 8000), 0); CloseHandle(h);
+  h = OpenProcess(0x100000, 0, pid); IS(pid != 0, 1);
+  // One that is to end soon may have done so already.
+  if (!h && !want && GetLastError() == 87) return;
+  IS(h != 0, 1); IS(WaitForSingleObject(h, 1500), want); IS(WaitForSingleObject(h, 8000), 0); CloseHandle(h);
 }
 
 void start(void) {
