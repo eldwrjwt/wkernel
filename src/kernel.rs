@@ -83,6 +83,7 @@ pub struct Kernel {
     pub net: crate::nt::afd::Net,
     pub filters: crate::nt::wfp::Filters,
     pub network: crate::nt::nsi::State,
+    pub news: crate::nt::news::News,
     pub input: crate::nt::input::Input,
     pub km: crate::km::State,
     pub atoms: crate::nt::atom::Table,
@@ -887,6 +888,7 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     *p.used.lock() = crate::nt::usage::at_end(used);
     crate::nt::job::left(&mut t, &p, code);
     crate::nt::wnf::forget(&mut t, p.pid);
+    kernel().news.forget(p.pid);
     if let Some(e) = crate::nt::etw::forget(p.pid) {
         t.unref(e);
     }
@@ -1006,6 +1008,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         net: Default::default(),
         filters: Default::default(),
         network: Default::default(),
+        news: Default::default(),
         input: Default::default(),
         km: Default::default(),
         atoms: Default::default(),

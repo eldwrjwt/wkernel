@@ -8,7 +8,9 @@ use super::{
     Blob, Cx, access,
     adapter::{self, Adapter, Limits, adapter},
     afd::{self, LISTENS, Seen},
-    narrow, sddl,
+    narrow,
+    news::{self, Wish},
+    sddl,
     security::{self, mapping},
     token::effective,
 };
@@ -25,9 +27,10 @@ const SET_PARAMETER: u32 = 0x12_000B;
 const ROW: u32 = 0x12_000F;
 const SET_ROW: u32 = 0x12_0013;
 const ROWS: u32 = 0x12_001B;
-/// Registers for news of changes in a table, or waits for them. There never are any.
+/// The service that tells of changes registers for news of a table. See [`news`].
 const REGISTER: u32 = 0x12_001F;
 const DEREGISTER: u32 = 0x12_0023;
+/// Waits for news without the service. Nobody was seen to ask that, and none ever come.
 const WAIT: u32 = 0x12_003F;
 /// The store of what is the case, and not of what is kept.
 const ACTIVE: u32 = 1;
@@ -402,13 +405,32 @@ fn copy(from: &[u8], to: u64, len: usize) {
     }
 }
 
+/// Takes a wish for news of a table, or takes it back.
+fn register(code: u32, b: &[u8]) -> Result<()> {
+    news::may_register()?;
+    let word = |i: usize| b.as_chunks().0.get(i).map(|w| u64::from_le_bytes(*w)).ok_or(INVALID_PARAMETER);
+    let (id, table, me) = (word(1)?, word(2)? as u32, thread().pid);
+    // Some name no module.
+    let module: u32 = if id == 0 { 0 } else { unsafe { read(id + 8) } };
+    if code == DEREGISTER {
+        note!("network store: no more news of module {module:x} table {table}");
+        return kernel().news.remove(me, module, table, word(3)?);
+    }
+    let (wish, to) = Wish::read(module, table, b)?;
+    note!("network store: {wish:x?}");
+    // Before it is kept, as writing may fail.
+    super::put(to, 0u64);
+    super::put(to, kernel().news.add(me, wish)?);
+    Ok(())
+}
+
 pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     let (code, input) = (cx.d(5), cx.a(6));
     match code {
         WAIT => return Err(PENDING),
-        REGISTER | DEREGISTER => return Ok((SUCCESS, 0)),
         PARAMETER | ROW | ROWS => {}
         SET_PARAMETER | SET_ROW if narrow::pointer() == 8 => {}
+        REGISTER | DEREGISTER if narrow::pointer() == 8 => return register(code, &bytes(input, cx.d(7) as usize)).map(|()| (SUCCESS, 0)),
         _ => {
             gap!("network store request {code:#x}");
             return Err(NOT_SUPPORTED);
