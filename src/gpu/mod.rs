@@ -347,7 +347,7 @@ fn wait(frame: &mut Frame, mut c: Ready, at: usize) -> u64 {
         if r as i32 != VK_TIMEOUT || left <= SLICE {
             return r;
         }
-        nt::thread::check(frame);
+        nt::thread::pause(frame);
     }
 }
 
@@ -365,7 +365,7 @@ fn query(frame: &mut Frame, mut c: Ready) -> u64 {
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(1));
-        nt::thread::check(frame);
+        nt::thread::pause(frame);
     }
 }
 

@@ -1,5 +1,5 @@
 use super::Start;
-use crate::vm;
+use crate::{kernel::Apc, vm};
 use libc::{c_void, ucontext_t};
 use std::{arch::asm, mem::offset_of};
 
@@ -232,12 +232,20 @@ impl Frame {
     }
 
     /// Calls KiUserApcDispatcher, which continues with the present registers afterwards.
-    pub fn apc(&mut self, entry: u64, [routine, a, b, c]: [u64; 4]) {
+    pub fn apc(&mut self, entry: u64, apc: &Apc) {
+        const DATA: usize = APC_CONTEXT + CONTEXT_SIZE;
+        let [routine, a, mut b, c] = apc.call;
         let at = (self.sp() - APC_FRAME) & !0xF;
         let mut f = [0u8; APC_FRAME as usize];
         unsafe { self.save_context(f[APC_CONTEXT..].as_mut_ptr()) };
+        if apc.data {
+            // APC_CALLBACK_DATA
+            f[DATA..DATA + 8].copy_from_slice(&b.to_le_bytes());
+            f[DATA + 8..DATA + 16].copy_from_slice(&(at + APC_CONTEXT as u64).to_le_bytes());
+            b = at + DATA as u64;
+        }
         // Then whether to test for more APCs.
-        for (to, v) in f.as_chunks_mut::<8>().0.iter_mut().zip([routine, a, b, c, 1]) {
+        for (to, v) in f.as_chunks_mut::<8>().0.iter_mut().zip([routine, a, b, c, (!apc.special).into()]) {
             *to = v.to_le_bytes();
         }
         unsafe { vm::write(at, f) };

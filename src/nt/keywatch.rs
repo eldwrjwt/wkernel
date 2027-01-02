@@ -111,7 +111,7 @@ impl Due {
                 t.unref(e);
             }
             if w.routine != 0 {
-                w.thread.apcs.lock().push_back([w.routine, w.context, w.iosb.at, 0]);
+                w.thread.apcs.lock().push_back([w.routine, w.context, w.iosb.at, 0].into());
                 w.thread.bell.ring();
             }
         }

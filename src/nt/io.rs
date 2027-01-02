@@ -129,7 +129,7 @@ impl Target {
         if self.routine != 0 && self.driver {
             crate::km::call_later(thread, self.routine, [self.context, self.iosb, 0]);
         } else if self.routine != 0 {
-            thread.apcs.lock().push_back([self.routine, self.context, self.later.at, 0]);
+            thread.apcs.lock().push_back([self.routine, self.context, self.later.at, 0].into());
             thread.bell.ring();
         } else if self.context != 0 && !(inline && modes & SKIP_PORT_ON_SUCCESS != 0) {
             let port = *io.port.lock();

@@ -1,5 +1,5 @@
 use super::Start;
-use crate::vm;
+use crate::{kernel::Apc, vm};
 use libc::{ucontext_t, *};
 use std::arch::x86_64::{__cpuid, __cpuid_count};
 
@@ -271,17 +271,26 @@ impl Frame {
     }
 
     /// Calls KiUserApcDispatcher, which continues with the present registers afterwards.
-    pub fn apc(&mut self, entry: u64, [routine, a, b, c]: [u64; 4]) {
+    pub fn apc(&mut self, entry: u64, apc: &Apc) {
         const SIZE: usize = 0x560;
+        const DATA: usize = 0x510;
+        let [routine, a, mut b, c] = apc.call;
         let at = (self.sp() - 0x80 - SIZE as u64) & !0xF;
         let mut f = [0u8; SIZE];
         unsafe { self.save_context(f.as_mut_ptr()) };
+        if apc.data {
+            // APC_CALLBACK_DATA
+            f[DATA..DATA + 8].copy_from_slice(&b.to_le_bytes());
+            f[DATA + 8..DATA + 16].copy_from_slice(&at.to_le_bytes());
+            b = at + DATA as u64;
+        }
         // The home area of the CONTEXT carries the call.
         for (to, v) in f.as_chunks_mut::<8>().0.iter_mut().zip([a, b, c, routine]) {
             to.copy_from_slice(&v.to_le_bytes());
         }
-        // KCONTINUE_ARGUMENT: unwind, and test for more APCs.
-        f[0x4F4] = 1;
+        // KCONTINUE_ARGUMENT: unwind, then test for more APCs if the thread has waited for them,
+        // and take those that do not ask for that.
+        (f[0x4F0], f[0x4F4]) = (1, if apc.special { 2 } else { 3 });
         self.save_machine(&mut f[0x530..]);
         unsafe { vm::write(at, f) };
         self.redirect(entry, at);

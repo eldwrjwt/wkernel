@@ -169,8 +169,22 @@ pub struct Process {
     pub visits: crate::km::visit::Visits,
 }
 
-/// An asynchronous procedure call: routine and three arguments.
-pub type Apc = [u64; 4];
+/// An asynchronous procedure call in user mode.
+#[derive(Clone, Copy)]
+pub struct Apc {
+    /// Routine and three arguments.
+    pub call: [u64; 4],
+    /// It does not wait for an alertable wait, but only until the thread is in user mode.
+    pub special: bool,
+    /// Instead of the second argument the routine gets an APC_CALLBACK_DATA with that and the
+    /// registers that the thread goes on with.
+    pub data: bool,
+}
+impl From<[u64; 4]> for Apc {
+    fn from(call: [u64; 4]) -> Apc {
+        Apc { call, special: false, data: false }
+    }
+}
 
 #[derive(Default)]
 pub struct Thread {
@@ -198,7 +212,10 @@ pub struct Thread {
     pub used: Mutex<[u64; 3]>,
     /// The time in the kernel and outside when they were last listed.
     pub counted: Mutex<Option<[u64; 2]>>,
+    /// The special ones come first.
     pub apcs: Mutex<VecDeque<Apc>>,
+    /// How many of them are special.
+    pub special: AtomicU32,
     /// Calls for it from drivers, by their address, and how many there are.
     pub calls: Mutex<VecDeque<u64>>,
     pub called: AtomicU32,
@@ -346,7 +363,38 @@ impl Thread {
         let _ = self.dying.compare_exchange(0, 1, AcqRel, Relaxed);
         self.poke();
     }
+    /// Queues a user APC. A special one interrupts what the thread does in user mode, and as any
+    /// other an alertable wait; a system call comes to its end before.
+    pub fn queue(&self, apc: Apc) {
+        let mut all = self.apcs.lock();
+        if !apc.special {
+            all.push_back(apc);
+            drop(all);
+            return self.bell.ring();
+        }
+        let n = self.special.fetch_add(1, AcqRel);
+        all.insert(n as usize, apc);
+        drop(all);
+        if self.tid != tid() {
+            self.poke();
+        }
+    }
+    /// The next one to deliver. Of the special ones, which all are delivered before the thread
+    /// goes on, that is the last: the one delivered after it interrupts it before it begins.
+    pub fn next_apc(&self, special: bool) -> Option<Apc> {
+        let mut all = self.apcs.lock();
+        let n = self.special.load(Relaxed);
+        if !special {
+            return all.remove(n as usize);
+        }
+        self.special.store(n.checked_sub(1)?, Release);
+        all.remove(n as usize - 1)
+    }
     /// Whether the thread has something to do before it may run guest code again.
+    pub fn flagged(&self) -> bool {
+        self.must_stop() | (self.special.load(Relaxed) != 0)
+    }
+    /// Whether it may not run guest code for now, or not any more.
     pub fn must_stop(&self) -> bool {
         self.dying.load(Relaxed) | self.suspended.load(Relaxed) != 0
     }

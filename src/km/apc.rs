@@ -57,7 +57,7 @@ fn make(apc: u64) {
         super::outside(|| unsafe { arch::call(kernel_routine, [apc, args[0], args[1], args[2], args[3]]) });
         if normal == 0 {
         } else if user {
-            t.apcs.lock().push_back([normal, context, a, b]);
+            t.apcs.lock().push_back([normal, context, a, b].into());
         } else {
             enter(normal, [context, a, b, 0]);
         }

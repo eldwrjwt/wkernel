@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     arch, boot,
-    kernel::{self, Process, RUNNING, Thread, guest_thread, me, new_id, thread},
+    kernel::{self, Apc, Process, RUNNING, Thread, guest_thread, me, new_id, thread},
     lock::Mutex,
     ob::{self, Object, Tables, tables},
     status::*,
@@ -231,9 +231,14 @@ pub const TABLE: &[(&str, Handler)] = &[
         }
         Ok(SUCCESS)
     }),
-    ("NtQueueApcThread", |cx| queue(cx, 1)),
-    ("NtQueueApcThreadEx", |cx| queue(cx, 2)),
-    ("NtQueueApcThreadEx2", |cx| queue(cx, 3)),
+    ("NtQueueApcThread", |cx| queue(cx, 1, 0)),
+    // For a special one there is a 1 in the place of the reserve object.
+    ("NtQueueApcThreadEx", |cx| match cx.a(1) {
+        SPECIAL if narrow::here() => Err(INVALID_HANDLE),
+        special @ SPECIAL => queue(cx, 2, special),
+        _ => queue(cx, 2, 0),
+    }),
+    ("NtQueueApcThreadEx2", |cx| queue(cx, 3, cx.d(2).into())),
     ("NtAlertThread", |cx| {
         target(cx.a(0), right::ALERT)?.bell.ring();
         Ok(SUCCESS)
@@ -427,11 +432,24 @@ fn clear_slot(slot: u32) -> Result<()> {
     Ok(())
 }
 
-fn queue(cx: &mut Cx, first: usize) -> Result<Status> {
+/// QUEUE_USER_APC_FLAGS
+const SPECIAL: u64 = 1;
+const DATA: u64 = 0x1_0000;
+
+fn queue(cx: &mut Cx, first: usize, flags: u64) -> Result<Status> {
+    if flags & !(SPECIAL | DATA) != 0 {
+        return Err(INVALID_PARAMETER);
+    }
     let t = target(cx.a(0), right::SET_CONTEXT)?;
-    let apc = std::array::from_fn(|i| cx.a(first + i));
-    t.apcs.lock().push_back(apc);
-    t.bell.ring();
+    let special = flags & SPECIAL != 0;
+    // 32-bit code cannot be interrupted for one: the routine is to be called by wow64.dll.
+    if special && tables().processes.get(&t.pid).is_some_and(|p| narrow::peb(p) != 0) {
+        return Err(NOT_SUPPORTED);
+    }
+    if t.terminating() {
+        return Err(UNSUCCESSFUL);
+    }
+    t.queue(Apc { call: std::array::from_fn(|i| cx.a(first + i)), special, data: flags & DATA != 0 });
     Ok(SUCCESS)
 }
 
@@ -459,11 +477,14 @@ fn part_of_teb(t: &Arc<Thread>, buf: u64, len: u32, ret: u64) -> Result<Status> 
 }
 
 /// Makes the thread run its next user APC, after which it goes on where the frame is now.
+/// The special ones come on top of it in `check`.
 pub fn deliver_apc(f: &mut arch::Frame) -> bool {
     thread().apc_due.store(false, Relaxed);
-    let Some(apc) = thread().apcs.lock().pop_front() else { return false };
+    thread().next_apc(false).is_some_and(|apc| deliver(f, &apc))
+}
+fn deliver(f: &mut arch::Frame, apc: &Apc) -> bool {
     let Some(entry) = boot::ntdll_export("KiUserApcDispatcher") else { return false };
-    note!("APC {:#x}", apc[0]);
+    note!("APC {:#x}", apc.call[0]);
     reach_stack(f.sp(), f.sp() - 0x80 - arch::EXCEPTION_FRAME_SIZE);
     f.apc(entry, apc);
     true
@@ -471,6 +492,18 @@ pub fn deliver_apc(f: &mut arch::Frame) -> bool {
 
 /// To be called before guest code runs again.
 pub fn check(f: &mut arch::Frame) {
+    if thread().flagged() {
+        pause(f);
+        while let Some(apc) = thread().next_apc(true) {
+            if let Err(s) = crate::guard::guarded(|| deliver(f, &apc)) {
+                say!("wkernel: the stack at {:#x} cannot take an APC", f.sp());
+                super::process::exit(s);
+            }
+        }
+    }
+}
+/// The same where the guest does not run next, in the middle of a call.
+pub fn pause(f: &mut arch::Frame) {
     if thread().must_stop() {
         stop(f);
     }
