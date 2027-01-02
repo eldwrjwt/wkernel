@@ -752,7 +752,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         let other = super::narrow::peb(&p);
         let (params, others, manifest) = p.run(move || unsafe {
             let base: u64 = read(peb + 0x10);
-            let found = pe.resource(vm::slice(base, pe.image_size as usize), MANIFEST, 1);
+            let found = pe.resources().and_then(|(at, n)| pe.resource(vm::slice(base + u64::from(at), n as usize), MANIFEST, 1));
             let others = if other == 0 { 0 } else { read::<u32>(other + 0x10) };
             (read::<u64>(peb + 0x20), others, found.map(|(at, size)| (base + u64::from(at), size)))
         })?;

@@ -355,13 +355,21 @@ impl Pe {
         Ok(changed)
     }
 
+    /// Where the resources begin in an image, and how much of their section follows. Of other
+    /// sections there may be some that nobody can read.
+    pub fn resources(&self) -> Option<(u32, u32)> {
+        let root = self.dirs.get(2).filter(|d| d.1 != 0)?.0;
+        let left = |s: &Section| root.checked_sub(s.rva).and_then(|n| s.vsize.max(s.raw_size).checked_sub(n));
+        let left = self.sections.iter().filter_map(left).find(|n| *n != 0)?;
+        Some((root, left.min(self.image_size.checked_sub(root)?)))
+    }
     /// Where a resource of an image laid out in memory lies, and its size, in the first language
-    /// that it is there in. Type and name are numbers.
+    /// that it is there in. Type and name are numbers, and `m` is what `resources` tells of.
     pub fn resource(&self, m: &[u8], kind: u32, name: u32) -> Option<(u32, u32)> {
         let root = self.dirs.get(2).filter(|d| d.1 != 0)?.0;
         // The entries with names come before those with numbers.
         let entry = |dir: u32, id: Option<u32>| {
-            let dir = root.checked_add(dir)? as usize;
+            let dir = dir as usize;
             let count = usize::from(r16(m, dir + 12).ok()?) + usize::from(r16(m, dir + 14).ok()?);
             let mut entries = (0..count).map_while(|i| Some((r32(m, dir + 16 + 8 * i).ok()?, r32(m, dir + 20 + 8 * i).ok()?)));
             entries.find(|e| id.is_none_or(|id| id == e.0)).map(|e| e.1)
@@ -369,9 +377,9 @@ impl Pe {
         const DIRECTORY: u32 = 1 << 31;
         let names = entry(0, Some(kind))?;
         let languages = entry(names & !DIRECTORY, Some(name))?;
-        let data = root.checked_add(entry(languages & !DIRECTORY, None)?)? as usize;
+        let data = entry(languages & !DIRECTORY, None)? as usize;
         let (at, size) = (r32(m, data).ok()?, r32(m, data + 4).ok()?);
-        m.get(at as usize..)?.get(..size as usize).map(|_| (at, size))
+        m.get(at.checked_sub(root)? as usize..)?.get(..size as usize).map(|_| (at, size))
     }
 
     /// Named exports of an image laid out in memory.
@@ -476,6 +484,13 @@ mod tests {
         assert_eq!(pe(0, 0).resource(&m, 24, 1), None);
         // What points outside of the image is not there.
         assert_eq!(pe(u32::MAX, 8).resource(&m, 24, 1), None);
+        // They are looked for in their own section, of which there is no more than the image has.
+        let section = |rva, vsize| Section { name: String::new(), rva, vsize, raw: 0, raw_size: 0, flags: 0 };
+        let pe_in = |root, size| Pe { image_size: 0x4000, sections: vec![section(0x1000, 0x100), section(0x2000, size)], ..pe(root, 0x58) };
+        assert_eq!(pe_in(0x2010, 0x1000).resources(), Some((0x2010, 0xFF0)));
+        assert_eq!(pe_in(0x2010, 0x9000).resources(), Some((0x2010, 0x1FF0)));
+        assert_eq!(pe_in(0x3000, 0x1000).resources(), None);
+        assert_eq!(pe_in(0x1F00, 0x1000).resources(), None);
         m.truncate(0x5A);
         assert_eq!(pe(0, 0x58).resource(&m, 24, 1), None);
     }
