@@ -9,6 +9,24 @@ A current stable Rust is all that the kernel needs:
 The test programs and the terminal service for the guest also need `clang`, `lld` and the LLVM
 tools.
 
+### For Android
+
+For 64-bit ARM from API level 29 (Android 10) on, with the Android NDK, which has the linker and the C library. We use
+version r30. With `NDK` for its directory, on Linux:
+
+    rustup target add aarch64-linux-android
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang
+    cargo build --release --target aarch64-linux-android
+
+That makes one program, `target/aarch64-linux-android/release/wkernel`, which needs only libraries that Android has.
+Apps may start programs only from the directory of their native libraries, and there only what is named like one: as
+`libwkernel.so`, and with the libraries unpacked at the installation (`android:extractNativeLibs`). An app starts it
+with `--system-dir DIR`, a directory of its own with Windows in it. The kernel has to have pages of 4 KiB.
+
+To see whether it runs at all, `wkernel --bare --system-dir DIR 'C:\bare.exe'` starts a small test program of ours,
+which says hello and ends with code 42. Besides it, `DIR` needs only `ntdll.dll`, `apisetschema.dll`, `C_1252.NLS`,
+`C_437.NLS` and `l_intl.nls` of Windows, in `Windows/System32`. `scripts/guests.sh` builds it.
+
 ## Running
 
 There is nothing of Windows in this repository. You need an installation or image of your own,
