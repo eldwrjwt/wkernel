@@ -38,6 +38,7 @@ const REQUEST: u16 = 1;
 const REPLY: u16 = 2;
 const DATAGRAM: u16 = 3;
 const PORT_CLOSED: u16 = 5;
+const THREAD_ENDED: u16 = 6;
 const CONNECTION_REQUEST: u16 = 10;
 const CONNECTION_REPLY: u16 = 11;
 /// In place of the kind of a message whose sender has left or does not want an answer any more.
@@ -588,7 +589,25 @@ pub fn closed(t: &mut Tables, p: &Arc<Port>) {
     news.iter().filter_map(|m| enqueue(m).ok()).for_each(|n| n.tell(t));
 }
 
-fn port(h: u64) -> Result<Arc<Port>> {
+/// Tells the port for the errors of its process that a thread ends. csrss keeps a process and its
+/// first thread until then. To be called while the process has its handles.
+pub fn thread_ends(t: &mut Tables, p: &kernel::Process, th: &Thread) {
+    let port = p.errors.lock().clone();
+    if let Some(port) = port
+        && !th.told.swap(true, AcqRel)
+        && let Ok(news) = ended(&port, message_id(), (th.pid, th.tid), th.started)
+    {
+        news.tell(t);
+    }
+}
+/// The thread is named by its ids and by the time when it began.
+fn ended(port: &Arc<Port>, id: u32, thread: (u32, u32), began: u64) -> Result<News> {
+    let mut m = Message::new(id, THREAD_ENDED, began.to_le_bytes().into(), port, &other_end(port)?);
+    m.from = thread;
+    enqueue(&m.into())
+}
+
+pub fn port(h: u64) -> Result<Arc<Port>> {
     match ob::get(h)? {
         Object::Port(p) => Ok(p),
         _ => Err(OBJECT_TYPE_MISMATCH),
@@ -1524,6 +1543,21 @@ mod tests {
         }
         forget_views(&first, &other_end(&first).unwrap());
         assert_eq!(sections.iter().map(|s| s.strong_count()).collect::<Vec<_>>(), [0, 1]);
+    }
+    /// The port may be one that the server listens on, or that of a client of it.
+    #[test]
+    fn the_end_of_a_thread_goes_to_the_server() {
+        let new = |of| Port::with_owner(1, 0, of);
+        let listening = new(None);
+        let (server, client) = (new(Some(listening.clone())), new(None));
+        link(&server, &client).unwrap();
+        for p in [&listening, &client] {
+            assert!(ended(p, 1, (8, 12), 0x1234).is_ok());
+            let m = listening.state.lock().take(None).unwrap().unwrap();
+            assert_eq!((m.kind(), m.from, &m.data[..]), (THREAD_ENDED, (8, 12), &0x1234u64.to_le_bytes()[..]));
+        }
+        disconnect(&server);
+        assert!(ended(&client, 2, (8, 12), 0).is_err());
     }
     #[test]
     fn kinds_in_messages() {

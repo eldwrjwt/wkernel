@@ -160,6 +160,8 @@ pub struct Process {
     pub protection: u8,
     /// Where the security authority may read and write in it all the same: start and end.
     pub answers: Mutex<Vec<(u64, u64)>>,
+    /// The port for its errors, which also gets to know of each of its threads that ends.
+    pub errors: Mutex<Option<Arc<crate::nt::alpc::Port>>>,
     pub token: Mutex<Arc<crate::nt::token::Token>>,
     pub host: AtomicU32,
     /// Threads that have not ended.
@@ -242,6 +244,8 @@ pub struct Thread {
     pub called: AtomicU32,
     /// It takes no more of them.
     pub sealed: AtomicU32,
+    /// Its end was told to the port for errors.
+    pub told: AtomicBool,
     /// A wait has ended for a user APC, to be run on the way back to the guest.
     pub apc_due: AtomicBool,
     /// Registers of a thread that is stopped, and whether they were changed.
@@ -581,6 +585,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         session: AtomicU32::new(plan.session),
         protection: plan.protection,
         answers: Mutex::default(),
+        errors: Mutex::default(),
         token: Mutex::new(plan.token.clone()),
         host: AtomicU32::new(0),
         // The first, which is still to be made.
@@ -836,6 +841,7 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     t.behalf = Some(id);
     for (_, th) in &gone {
         crate::km::thread_lost(th);
+        crate::nt::alpc::thread_ends(&mut t, &p, th);
         end_thread(&mut t, th, code);
     }
     // The host may give the number to another process.

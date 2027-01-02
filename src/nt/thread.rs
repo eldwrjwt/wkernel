@@ -608,6 +608,7 @@ fn end_step(step: u32, last: bool, code: u32) {
             let last = p.live.fetch_sub(1, AcqRel) == 1 || last;
             END.set((1, last));
             crate::km::end_calls();
+            super::alpc::thread_ends(&mut tables(), p, &thread());
         }
         1 => crate::km::thread_leaves(),
         2 if last => {

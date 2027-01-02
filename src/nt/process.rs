@@ -215,6 +215,12 @@ pub const TABLE: &[(&str, Handler)] = &[
         };
         let p = target(cx.a(0), need)?;
         match cx.d(1) {
+            // The port for its errors. The csrss of its session takes the place of that of its maker's.
+            8 => {
+                super::token::demand_system()?;
+                let port = super::alpc::port(cx.at(2)?)?;
+                *p.errors.lock() = Some(port);
+            }
             // Access token: token and thread handles.
             9 => {
                 let t = super::token::get(cx.at(2)?, rights::token::ASSIGN_PRIMARY)?;
