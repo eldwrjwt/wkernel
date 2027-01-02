@@ -12,6 +12,7 @@ mod guard;
 mod heap;
 mod kernel;
 mod km;
+mod large;
 mod lock;
 mod nt;
 mod ob;
@@ -131,6 +132,7 @@ fn lend_terminal() {
 }
 
 fn main() {
+    large::own_code();
     if let Err(why) = vm::check_host(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64) {
         eprintln!("wkernel: {why}");
         std::process::exit(1);

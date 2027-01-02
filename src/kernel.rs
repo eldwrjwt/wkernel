@@ -91,6 +91,8 @@ pub struct Kernel {
     bell: Bell,
     /// The page of KUSER_SHARED_DATA: descriptor and the kernel's mapping.
     pub shared: OnceLock<(std::os::fd::OwnedFd, u64)>,
+    /// Files that every process maps.
+    pub tables: crate::boot::Tables,
     /// The memory of the screen, or -1 if there is none yet.
     pub screen: AtomicI32,
     pub gpu: crate::gpu::owned::State,
@@ -963,6 +965,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         calls: Mutex::default(),
         bell: Bell::default(),
         shared: OnceLock::new(),
+        tables: Default::default(),
         screen: AtomicI32::new(-1),
         gpu: Default::default(),
         gpu_shares: Default::default(),

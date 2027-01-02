@@ -16,7 +16,10 @@ use crate::{
 use std::{
     collections::HashMap,
     convert::Infallible,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::FileExt,
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -103,17 +106,32 @@ pub fn callers(sp: u64) -> impl Iterator<Item = u64> {
     words.filter(|a| returns_to(*a))
 }
 
-/// Maps a file of System32 read-only.
+/// Maps a table that many processes have, a file of System32, read-only.
 pub fn map_nls(name: &str) -> Result<(u64, u64)> {
     let path = format!(r"\??\C:\Windows\System32\{name}");
-    let f = std::fs::File::open(fs::resolve(&path)?).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
-    let size = f.metadata().map_err(|_| ACCESS_DENIED)?.len();
-    let len = align_up(size, PAGE);
+    map_table(&path, || {
+        let f = std::fs::File::open(fs::resolve(&path)?).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
+        let size = f.metadata().map_err(|_| ACCESS_DENIED)?.len();
+        Ok((f.into(), size))
+    })
+}
+/// The descriptor and size of each of these that was needed so far stay, as the sections do in NT.
+pub type Tables = crate::lock::Mutex<HashMap<String, (OwnedFd, u64)>>;
+/// The path is empty for what is no file.
+fn map_table(path: &str, open: impl FnOnce() -> Result<(OwnedFd, u64)>) -> Result<(u64, u64)> {
+    let mut all = kernel().tables.lock();
+    if !all.contains_key(path) {
+        all.insert(path.into(), open()?);
+    }
+    let (fd, size) = &all[path];
+    let len = align_up(*size, PAGE);
     let mut vm = kernel::vm();
     let base = vm.reserve(0, len, PAGE_READONLY, MEM_MAPPED, u64::MAX, 0)?;
-    vm.map_file(base, len, f.as_raw_fd(), 0, PAGE_READONLY)?;
-    vm.set_file(base, path);
-    Ok((base, size))
+    vm.map_file(base, len, fd.as_raw_fd(), 0, PAGE_READONLY)?;
+    if !path.is_empty() {
+        vm.set_file(base, path.into());
+    }
+    Ok((base, *size))
 }
 
 fn std_handles() -> Result<()> {
@@ -393,12 +411,14 @@ pub fn api_sets() -> Result<Vec<u8>> {
 }
 
 fn map_api_sets() -> Result<u64> {
-    let data = api_sets()?;
-    let mut vm = kernel::vm();
-    let at = vm.alloc(0, data.len() as u64, PAGE_READWRITE)?;
-    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
-    vm.protect(at, align_up(data.len() as u64, PAGE), PAGE_READONLY)?;
-    Ok(at)
+    let at = map_table("", || {
+        let data = api_sets()?;
+        let fd = section::memfd(align_up(data.len() as u64, PAGE))?;
+        let file = std::fs::File::from(fd);
+        file.write_all_at(&data, 0).map_err(|_| NO_MEMORY)?;
+        Ok((file.into(), data.len() as u64))
+    })?;
+    Ok(at.0)
 }
 
 fn new_peb(image: u64, pe: &Pe, params: u64) -> Result<u64> {

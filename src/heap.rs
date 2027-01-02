@@ -10,7 +10,7 @@
 //! the range, and a block goes back to the part it came from, whoever frees it. There are no
 //! caches of threads or processes, as what one of them has is lost when it is killed.
 use crate::{
-    arch,
+    arch, large,
     lock::{self, RawLock},
 };
 use std::{
@@ -24,7 +24,7 @@ const BASE: usize = crate::vm::GUEST_END as usize + 0x20_0000_0000;
 const SIZE: usize = 16 << 30;
 const CLASSES: usize = 80;
 /// Freed blocks from this size on give their pages back.
-const LARGE: usize = 1 << 18;
+const LARGE: usize = large::SIZE;
 
 const CHUNK: usize = 1 << 20;
 const PARTS: usize = 32;
@@ -40,8 +40,10 @@ struct Part {
 }
 #[repr(C)]
 struct Head {
-    /// Where the chunks end that are in use.
+    /// Where the chunks end that are in use, and where those of large blocks begin: these come from
+    /// the other end, as a large page that gives back a part of itself is large no more.
     next: AtomicU64,
+    last: AtomicU64,
     parts: [Part; PARTS],
     /// Which part each chunk belongs to.
     owners: [AtomicU8; SIZE / CHUNK],
@@ -70,6 +72,8 @@ fn head() -> &'static Head {
             if m != p.cast() {
                 libc::abort();
             }
+            large::shared(BASE);
+            (*p).last.store((BASE + SIZE) as u64, Relaxed);
             (*p).next.store((BASE + size_of::<Head>()).next_multiple_of(CHUNK) as u64, Relaxed);
         }
         MAPPED.store(1, Release);
@@ -99,14 +103,25 @@ impl Head {
 
     /// Room that was never used, a whole number of chunks; 0 if there is none.
     fn chunks(&self, size: usize, part: usize) -> u64 {
-        let size = size.next_multiple_of(CHUNK) as u64;
-        let at = self.next.fetch_add(size, Relaxed);
-        if at + size > (BASE + SIZE) as u64 {
-            self.next.fetch_sub(size, Relaxed);
+        let large = size >= LARGE;
+        let size = size.next_multiple_of(if large { large::SIZE } else { CHUNK }) as u64;
+        // Both ends move first and look at the other one then, so that they cannot pass each other.
+        let (at, room) = if large {
+            let at = self.last.fetch_sub(size, SeqCst) - size;
+            (at, at >= self.next.load(SeqCst))
+        } else {
+            let at = self.next.fetch_add(size, SeqCst);
+            (at, at + size <= self.last.load(SeqCst))
+        };
+        if !room {
+            if large { self.last.fetch_add(size, SeqCst) } else { self.next.fetch_sub(size, SeqCst) };
             return 0;
         }
         for c in (at - BASE as u64) / CHUNK as u64..(at + size - BASE as u64) / CHUNK as u64 {
             self.owners[c as usize].store(part as u8, Relaxed);
+        }
+        if !large && (at as usize).is_multiple_of(large::SIZE) {
+            large::shared(at as usize);
         }
         at
     }
@@ -122,8 +137,8 @@ impl Head {
     }
 }
 
-unsafe impl GlobalAlloc for Heap {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+impl Heap {
+    unsafe fn block(&self, l: Layout) -> *mut u8 {
         let (c, size) = class(l);
         let h = head();
         if c >= CLASSES {
@@ -150,9 +165,20 @@ unsafe impl GlobalAlloc for Heap {
         part.lock.unlock();
         p as *mut u8
     }
+}
+
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { self.block(l) };
+        // Most of what is this large is a file that is read into it.
+        if class(l).1 >= LARGE && !p.is_null() {
+            (0..l.size() / large::SIZE).for_each(|i| large::shared(p as usize + i * large::SIZE));
+        }
+        p
+    }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { self.alloc(l) };
+        let p = unsafe { self.block(l) };
         if !p.is_null() {
             // The pages of large blocks are as new; only the first word may have been used.
             let used = if class(l).1 >= LARGE { size_of::<Node>() } else { l.size() };
@@ -217,7 +243,7 @@ mod tests {
 
     #[test]
     fn zeroed_blocks_are_zero() {
-        for size in [100, 5000, LARGE, 3 * LARGE] {
+        for size in [100, 5000, CHUNK / 2, CHUNK, LARGE, 3 * LARGE] {
             let l = Layout::from_size_align(size, 16).unwrap();
             for _ in 0..4 {
                 unsafe {
@@ -228,6 +254,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_blocks_are_apart_from_the_others() {
+        let of = |size| unsafe { HEAP.alloc(Layout::from_size_align(size, 16).unwrap()) } as u64;
+        let (small, large) = (of(CHUNK), of(LARGE));
+        assert!(small < head().next.load(Relaxed) && large >= head().last.load(Relaxed));
     }
 
     /// A process that is killed while it has the locks does not stop the others.

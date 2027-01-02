@@ -778,6 +778,8 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64
         unsafe { vm::store(base, &data) };
         vm.protect(base, size, PAGE_READONLY)?;
     }
+    // Neighbours that are alike are mapped at once: where, how much, where in the file, how.
+    let mut parts: Vec<(u64, u64, u64, u32)> = vec![];
     for s in &pe.sections {
         let start = u64::from(s.rva);
         let len = align_up(u64::from(if s.vsize == 0 { s.raw_size } else { s.vsize }), PAGE);
@@ -802,11 +804,17 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64
         let same = i.same.iter().find(|s| shared && s.0 == start);
         let done = same.map_or(0, |s| s.1.min(len));
         if let Some(s) = same {
-            vm.map_file(base + start, done, i.file.as_raw_fd(), s.2, p)?;
+            match parts.last_mut() {
+                Some(l) if l.0 + l.1 == start && l.2 + l.1 == s.2 && l.3 == p => l.1 += done,
+                _ => parts.push((start, done, s.2, p)),
+            }
         }
         if done < len && p != PAGE_READONLY {
             vm.protect(base + start + done, len - done, p)?;
         }
+    }
+    for (start, len, off, p) in parts {
+        vm.map_file(base + start, len, i.file.as_raw_fd(), off, p)?;
     }
     vm.set_file(base, nt.into());
     vm.hold(base, i.clone());
