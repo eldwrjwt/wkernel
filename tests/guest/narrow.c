@@ -27,6 +27,12 @@ typedef struct { U64 at; U32 size, kind; } PART;
 NT EtwEventRegister(const GUID *, void *, void *, U64 *);
 NT EtwEventUnregister(U64);
 NT EtwEventWriteNoRegistration(const GUID *, const void *, U32, PART *);
+NT NtFreeVirtualMemory(H, void **, U32 *, U32);
+NT NtCreateKey(H *, U32, OA *, U32, void *, U32, U32 *);
+NT NtSetValueKey(H, USTR *, U32, U32, const void *, U32);
+NT NtDeleteKey(H);
+NT NtNotifyChangeKey(H, H, void *, void *, IOSB *, U32, B, void *, U32, B);
+NT NtClose(H);
 NT NtReadVirtualMemory(H, void *, void *, U32, U32 *);
 NT NtQueryInformationProcess(H, U32, void *, U32, U32 *);
 NT NtQueryInformationThread(H, U32, void *, U32, U32 *);
@@ -235,6 +241,38 @@ static void late(void) {
   equal("with the size", two.info, 4);
 }
 
+// For changes of a key wow64.dll hands through the program's block, which has the last result in it.
+static void key(void) {
+  H key, again, event;
+  IOSB io[2] = {{0x10C, 0}, {5, 6}}, *own = 0;
+  W path[] = L"\\Registry\\Machine\\narrow";
+  USTR n = {sizeof path - 2, sizeof path, path}, value = {0, 0, path};
+  OA oa = {sizeof oa, 0, &n, 0x40};
+  U32 size = 4096;
+  long long now = 0;
+  equal("a key", NtCreateKey(&key, 0xF003F, &oa, 0, 0, 1, 0), 0);
+  NtCreateEvent(&event, 0x1F0003, 0, 1, 0);
+  for (U32 i = 0; i < 2; i++) {
+    equal("it is watched", NtNotifyChangeKey(key, event, 0, 0, io, 4, 0, 0, 0, 1), 0x103);
+    equal("nothing has happened", NtWaitForSingleObject(event, 0, &now), 0x102);
+    equal("a change", NtSetValueKey(key, &value, 0, 4, &i, 4), 0);
+    equal("is told of", NtWaitForSingleObject(event, 0, &now), 0);
+    equal("with a status", io[0].status, 0x10C);
+    equal("and no size", io[0].info, 0);
+    equal("nothing else is written", io[1].status << 4 | io[1].info, 0x56);
+  }
+  equal("memory for a block", NtAllocateVirtualMemory(ME, (void **)&own, 0, &size, 0x3000, 4), 0);
+  equal("the key again", NtCreateKey(&again, 0xF003F, &oa, 0, 0, 1, 0), 0);
+  equal("is watched with that", NtNotifyChangeKey(again, event, 0, 0, own, 4, 0, 0, 0, 1), 0x103);
+  size = 0;
+  equal("which is freed", NtFreeVirtualMemory(ME, (void **)&own, &size, 0x8000), 0);
+  equal("the watched key is closed", NtClose(again), 0);
+  equal("and the event tells", NtWaitForSingleObject(event, 0, &now), 0);
+  NtDeleteKey(key);
+  NtClose(key);
+  NtClose(event);
+}
+
 // Events, which wow64.dll hands through as they are.
 static void events(void) {
   static const GUID id = {0x12345678, 0x9ABCDEF0, {1, 2, 3, 4, 5, 6, 7, 8}};
@@ -295,6 +333,7 @@ void __stdcall start(void) {
   faults();
   threads();
   late();
+  key();
   events();
   child();
   say("32-bit code: %u checks, %u failed\n", done, bad, 0);

@@ -78,6 +78,10 @@ impl Block {
         }
         Block { at: iosb, size: 8 }
     }
+    /// The same for a call for which wow64.dll passes on the address of the program's block.
+    pub fn passed_on(iosb: u64) -> Block {
+        Block { at: iosb, size: if super::narrow::here() && !crate::km::is_caller() { 4 } else { 8 } }
+    }
     /// For a process that is the calling one.
     pub fn put(&self, status: Status, info: u64) {
         if self.size == 8 {

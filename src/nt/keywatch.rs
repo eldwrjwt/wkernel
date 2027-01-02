@@ -11,6 +11,7 @@ use super::{
     sync,
 };
 use crate::{
+    guard::guarded,
     kernel::{Process, Thread, kernel, me, thread},
     lock::Mutex,
     ob::{self, How, ObjId, Object, Tables, tables},
@@ -96,7 +97,8 @@ impl Due {
             w.status.store(status, Release);
             let result = [u64::from(status), 0];
             if w.process.is_me() {
-                w.iosb.put(status, 0);
+                // The program may have freed it by now.
+                let _ = guarded(|| w.iosb.put(status, 0));
             } else if w.iosb.at != 0 {
                 let [from, to] = w.iosb.parts(&result);
                 w.process.write(&from, &to);
@@ -160,7 +162,7 @@ fn notify(cx: &mut Cx, others: Vec<KeyId>, at: usize) -> Result<Status> {
         event,
         routine: if later { routine } else { 0 },
         context,
-        iosb: Block::new(iosb),
+        iosb: Block::passed_on(iosb),
         thread: thread().clone(),
         process: me().clone(),
         bound: filter & AGNOSTIC == 0,
