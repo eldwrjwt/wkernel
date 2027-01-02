@@ -941,10 +941,51 @@ impl Kernel {
     }
 }
 
-/// Ends the system: all processes go with the first.
-pub fn halt() {
-    kernel().calls.lock().push_back(Box::new(|| unsafe { libc::_exit(0) }));
-    kernel().bell.ring();
+/// The exit code that asks who started the system to start it again: EX_TEMPFAIL of sysexits.h.
+const AGAIN: i32 = 75;
+
+/// Whether the host wants the system to end, which is then not to come again. Of the first process.
+static UNWANTED: AtomicBool = AtomicBool::new(false);
+
+/// Ends the system, which wants to be started again or not.
+pub fn halt(again: bool) {
+    kernel().later(move || leave(if again && !UNWANTED.load(SeqCst) { AGAIN } else { 0 }));
+}
+
+/// The exit code of the system when the process it followed has ended with `code`: the low byte, but
+/// never one that says something else.
+fn told(code: u32) -> i32 {
+    match code & 0xFF {
+        0 if code != 0 => 255,
+        low if code > 0xFF && low == AGAIN as u32 => 255,
+        low => low as i32,
+    }
+}
+
+/// Whether the first process is about to end.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// Ends the first process, and all others before it: they have its descriptors, and the directory of
+/// the changes and the sockets are free for the next start only when the last one is gone.
+fn leave(code: i32) -> ! {
+    if LEAVING.swap(true, SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    // Even if somebody has died with the lock.
+    unsafe { libc::alarm(20) };
+    let hosts: Vec<u32> = tables().processes.values().map(|p| p.host.load(Acquire)).filter(|h| *h != 0).collect();
+    for h in hosts {
+        unsafe { libc::kill(h as i32, libc::SIGKILL) };
+    }
+    let began = Instant::now();
+    // Any that is not there yet dies with this one.
+    while began.elapsed().as_secs() < 5 && unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } >= 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    crate::vnc::end();
+    unsafe { libc::_exit(code) }
 }
 
 /// Where a request of the host to end is told.
@@ -1006,6 +1047,7 @@ fn end_when_asked() {
         unsafe { libc::signal(libc::SIGTERM, asked as *const () as usize) };
         let mut b = 0u8;
         while unsafe { libc::read(ends[0], (&raw mut b).cast(), 1) } != 1 {}
+        UNWANTED.store(true, SeqCst);
         shut_down(PATIENCE.load(Relaxed), ends[0]);
         say!("wkernel: the host ends the system");
         // Even if somebody has died with a lock that the rest needs.
@@ -1013,7 +1055,7 @@ fn end_when_asked() {
         crate::clock::sums();
         crate::nt::registry::keep_all();
         crate::fs::end();
-        unsafe { libc::_exit(0) }
+        leave(0)
     });
 }
 
@@ -1089,6 +1131,9 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
             let mut status = 0;
             let mut used: libc::rusage = unsafe { std::mem::zeroed() };
             let host = unsafe { libc::wait4(-1, &mut status, 0, &mut used) };
+            if LEAVING.load(SeqCst) {
+                return;
+            }
             if host <= 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
@@ -1099,11 +1144,17 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
             }
             if !followed.alive() {
                 // Everything else goes with this process.
-                let code = followed.exit.load(Acquire) as u32;
-                let low = (code & 0xFF) as i32;
-                unsafe { libc::_exit(if low == 0 && code != 0 { 255 } else { low }) };
+                leave(told(followed.exit.load(Acquire) as u32));
             }
         }
     });
     serve(&kernel().calls, &kernel().bell)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_the_system_asks_for_another_start() {
+        assert_eq!([0, 1, 75, 255, 256, 0xC000_0005, 0xC000_004B].map(super::told), [0, 1, 75, 255, 255, 5, 255]);
+    }
 }

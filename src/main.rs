@@ -99,7 +99,9 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               move by -5 0 | button left down (right, middle, x1, x2) | wheel -120 | hwheel 120 |
               sleep 500 (ms) | wait keyboard, wait mouse (until the system reads from it)
   --bare      start at the program's entry point, without ntdll
-  PROGRAM     a Windows path (C:\\...) or a host path";
+  PROGRAM     a Windows path (C:\\...) or a host path
+The exit code is 0 when Windows was shut down, 75 when it wants to be started again, and otherwise
+that of PROGRAM";
 
 pub struct Options {
     pub root: PathBuf,

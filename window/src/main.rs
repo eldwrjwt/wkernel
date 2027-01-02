@@ -26,7 +26,9 @@ HOST:PORT. Of another machine, ssh brings the socket here:
     wkernel-window :1
 
 Ctrl+Alt+F: full screen. Ctrl+Alt+G: whether keys like Alt+Tab go to the system in the window.
-Ctrl+Alt+End: Ctrl+Alt+Delete in the window.";
+Ctrl+Alt+End: Ctrl+Alt+Delete in the window.
+
+The exit code is 0 when the window was closed, and 3 when the system has ended.";
 
 const DELETE: u8 = 0xD3;
 
@@ -104,7 +106,8 @@ fn follow(
     }
 }
 
-fn run(place: &str) -> Result<()> {
+/// Whether the system has ended, and not only the window was closed.
+fn run(place: &str) -> Result<bool> {
     let (from, picture, to) = Remote::connect(place).map_err(|e| format!("{place}: {e}"))?;
     let (w, h, line) = (picture.w, picture.h, picture.line());
     let (picture, to) = (Arc::new(Mutex::new(picture)), Arc::new(Mutex::new(to)));
@@ -147,7 +150,7 @@ fn run(place: &str) -> Result<()> {
         while let Some(e) = next {
             if e.is_user_event() {
                 if let Some(Ended(why)) = e.as_user_event_type() {
-                    return why.map_or(Ok(()), |e| Err(format!("{place}: {e}").into()));
+                    return why.map_or(Ok(true), |e| Err(format!("{place}: {e}").into()));
                 }
                 draw = true;
             }
@@ -160,7 +163,7 @@ fn run(place: &str) -> Result<()> {
             match e {
                 Event::Quit { .. } => {
                     input.let_go();
-                    return Ok(());
+                    return Ok(false);
                 }
                 Event::Window { win_event: WindowEvent::FocusLost, .. } => input.let_go(),
                 Event::Window { win_event: WindowEvent::Exposed | WindowEvent::SizeChanged(..), .. } => draw = true,
@@ -230,8 +233,12 @@ fn main() {
         eprintln!("{USE}");
         std::process::exit(2);
     };
-    if let Err(e) = run(&place) {
-        eprintln!("wkernel-window: {e}");
-        std::process::exit(1);
+    match run(&place) {
+        Ok(false) => {}
+        Ok(true) => std::process::exit(3),
+        Err(e) => {
+            eprintln!("wkernel-window: {e}");
+            std::process::exit(1);
+        }
     }
 }

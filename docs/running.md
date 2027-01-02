@@ -94,6 +94,10 @@ SIGTERM does not wait. Windows waits for each of them that does not answer: an e
 11 with a desktop took 36 s, 10 of them for its telemetry service, which can be left out with
 `--set 'SYSTEM\ControlSet001\Services\DiagTrack\Start=4'`.
 
+When Windows is shut down, `wkernel` ends with exit code 0. When it wants to start again, as its setup
+does and `shutdown /r`, the code is 75, and `boot.sh` starts `wkernel` once more with the same options,
+until Windows or the host ends it for good. `window.sh` then opens a new window.
+
 `boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`: it starts `wkernel --root DIR --changes
 STATE`, and paths in the options count from `STATE`. Several systems can have the same `DIR` at once, each
 with a `STATE` of its own. Nothing else may change either directory meanwhile. A `STATE` from when `boot.sh`
@@ -103,7 +107,13 @@ Sockets, also those of the loopback interface, need a network namespace. `wkerne
 host has to allow user namespaces; without them Windows starts, but has no network at all. `wkernel` without
 arguments lists all options.
 
-An image that was never started first runs its own setup. `--run` ends the system when its program
+An image that was never started first runs its own setup, which starts Windows again once or more. On
+Windows 11 it gives up when it finds no boot manager to enter itself in, unless it is told that others
+see to that:
+
+    --set 'SYSTEM\Setup\Image Based Setup\BcdHandledExternally=1'
+
+`--run` ends the system when its program
 ends; if the setup was not done by then, the next start shows only its message "Install Windows", and
 `--run` starts nothing. Let the setup end first, or begin with a new `STATE`.
 

@@ -115,10 +115,23 @@ fn accept<T: Stream + 'static>(mut next: impl FnMut() -> Result<T> + Send + 'sta
     });
 }
 
+/// The socket, if it is one with a path.
+static FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// To be called when the system ends: who waits for the next one sees by the file when it is there.
+pub fn end() {
+    if let Some(f) = FILE.get() {
+        _ = std::fs::remove_file(f);
+    }
+}
+
 /// Serves viewers for as long as the system runs.
 pub fn start(at: &str) {
     let r = place(at).and_then(|p| match p {
-        Place::File(f) => socket(f).map(|l| accept(move || l.accept().map(|a| a.0))),
+        Place::File(f) => socket(f).map(|l| {
+            _ = FILE.set(f.into());
+            accept(move || l.accept().map(|a| a.0))
+        }),
         Place::Port(a) => TcpListener::bind(a).map(|l| {
             accept(move || {
                 let s = l.accept()?.0;

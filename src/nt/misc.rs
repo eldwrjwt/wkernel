@@ -139,10 +139,19 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtShutdownSystem", |cx| {
-        note!("the system shuts down{}", if cx.d(0) == 1 { " to start again" } else { "" });
+        // Whether the power goes off too makes no difference here.
+        let again = match cx.d(0) {
+            0 | 2 => false,
+            1 => true,
+            a => {
+                gap!("NtShutdownSystem action {a}");
+                return Err(INVALID_PARAMETER);
+            }
+        };
+        note!("the system shuts down{}", if again { " to start again" } else { "" });
         super::registry::keep_all();
         crate::fs::end();
-        crate::kernel::halt();
+        crate::kernel::halt(again);
         Ok(SUCCESS)
     }),
     ("NtOpenDirectoryObject", |cx| sync::open(cx, "Directory")),
