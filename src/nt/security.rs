@@ -259,12 +259,23 @@ impl List<'_> {
             self.1.push(e);
         }
     }
+
+    /// Whether an entry for the same one gives all of `body` already: to the object itself, or if
+    /// `further` is not zero, to what is made in it in the same way.
+    fn covers(&self, ace: u8, further: u8, body: &[u8]) -> bool {
+        let mask = |b: &[u8]| b.first_chunk().map_or(0, |m| u32::from_le_bytes(*m));
+        self.1.iter().any(|(a, flags, b)| {
+            let fits = if further == 0 { flags & INHERIT_ONLY == 0 } else { flags & (OBJECT_INHERIT | CONTAINER_INHERIT) == further };
+            *a == ace && fits && b[4..] == body[4..] && mask(body) & !mask(b) == 0
+        })
+    }
 }
 
 /// The entries of a list that go to something made inside of the object. `mark` says whether they
-/// tell where they are from, which they do where the parent's list did so too.
+/// tell where they are from, which they do where the parent's list did so too; then those are left
+/// out that add nothing.
 fn inherited(list: &[u8], container: bool, kind: &str, mark: bool, owner: &Sid, group: &Sid) -> Option<Vec<u8>> {
-    let mark = if mark { INHERITED } else { 0 };
+    let (marked, mark) = (mark, if mark { INHERITED } else { 0 });
     let mut out = List(kind, vec![]);
     for (ace, flags, body) in entries(list) {
         let keep = flags & (OBJECT_INHERIT | CONTAINER_INHERIT);
@@ -279,6 +290,10 @@ fn inherited(list: &[u8], container: bool, kind: &str, mark: bool, owner: &Sid, 
                 b.extend(real);
             }
         }
+        // Seen for entries that allow or deny.
+        let marked = marked && ace < 2;
+        let effective = effective && !(marked && out.covers(ace, 0, &b));
+        let further = if marked && further != 0 && out.covers(ace, further, body) { 0 } else { further };
         if effective && further != 0 && b == body {
             out.add(ace, further | mark, b);
             continue;
@@ -944,6 +959,27 @@ mod tests {
         assert_eq!((d.control, lists(&d)), (0x800, (vec![(0, 0x12_0089)], vec![(0x10, 1)])));
         // Nothing to say.
         assert!(of_file(None, None, false, &t).is_none());
+    }
+
+    // So is this, with a key in one that SYSTEM made.
+    #[test]
+    fn what_an_earlier_entry_gives_is_inherited_once() {
+        let system = sid(5, &[18]);
+        let list = |text: &str| super::super::sddl::parse(&format!("D:AI{text}")).unwrap();
+        for (above, inside) in [
+            ("(A;CI;KA;;;SY)(A;CI;KA;;;CO)", "(A;CIID;KA;;;SY)(A;CIIOID;KA;;;CO)"),
+            ("(A;CI;KA;;;CO)(A;CI;KA;;;SY)", "(A;ID;KA;;;SY)(A;CIIOID;KA;;;CO)(A;CIIOID;KA;;;SY)"),
+            ("(A;CI;KA;;;SY)(A;CI;KR;;;CO)", "(A;CIID;KA;;;SY)(A;CIIOID;KR;;;CO)"),
+            ("(A;CI;KA;;;SY)(A;CI;KA;;;SY)", "(A;CIID;KA;;;SY)"),
+            ("(A;;KA;;;SY)(D;CI;KR;;;SY)(A;CI;KR;;;CO)", "(D;CIID;KR;;;SY)(A;ID;KR;;;SY)(A;CIIOID;KR;;;CO)"),
+            ("(A;CINP;KA;;;SY)(A;CI;KA;;;CO)", "(A;ID;KA;;;SY)(A;CIIOID;KA;;;CO)"),
+            ("(A;CIIO;GA;;;SY)(A;CI;KA;;;CO)(A;CI;KR;;;CG)(A;CI;KR;;;CG)", "(A;ID;KA;;;SY)(A;CIIOID;GA;;;SY)(A;CIIOID;KA;;;CO)(A;CIIOID;KR;;;CG)"),
+            ("(A;CI;KA;;;SY)(A;OICI;KA;;;SY)", "(A;CIID;KA;;;SY)(A;OICIIOID;KA;;;SY)"),
+        ] {
+            let given = Descriptor { owner: system.clone(), group: system.clone(), ..Default::default() };
+            let d = complete(given, "Key", true, Some(&list(above)), &Token::system(), 0);
+            assert_eq!(d.dacl, list(inside).dacl, "{above}");
+        }
     }
 
     // So is this.
