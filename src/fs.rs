@@ -83,16 +83,21 @@ fn walk(parts: &[&str]) -> Result<PathBuf> {
 /// The name of the volume that does not depend on drive letters.
 pub const VOLUME: &str = r"\??\Volume{1d00c0de-0000-0000-0000-100000000000}";
 
-/// Files go by the drive letter, whatever name of the volume or of Windows' directory they were
-/// opened by.
+/// Files go by the drive letter, a capital one, whatever name of the volume or of Windows'
+/// directory they were opened by.
 pub fn by_letter(nt: String) -> String {
+    const DRIVE: &str = r"\??\C:";
     const EVERYWHERE: &str = r"\??\GLOBALROOT";
+    if nt.starts_with(DRIVE) {
+        return nt;
+    }
     let nt = match nt.split_at_checked(EVERYWHERE.len()) {
         Some((p, rest)) if p.eq_ignore_ascii_case(EVERYWHERE) && rest.starts_with('\\') => rest.into(),
         _ => nt,
     };
-    let volume = [VOLUME].into_iter().chain(crate::nt::disk::VOLUME_NAMES).map(|n| (n, r"\??\C:"));
-    for (start, letter) in volume.chain([(r"\SystemRoot", r"\??\C:\Windows")]) {
+    let volume = [DRIVE, VOLUME, r"\GLOBAL??\C:", r"\DosDevices\C:", r"\Device\HarddiskVolume1"];
+    let drive = volume.into_iter().chain(crate::nt::disk::VOLUME_NAMES).map(|n| (n, DRIVE));
+    for (start, letter) in drive.chain([(r"\SystemRoot", r"\??\C:\Windows")]) {
         if let Some((p, rest)) = nt.split_at_checked(start.len())
             && p.eq_ignore_ascii_case(start)
             && (rest.is_empty() || rest.starts_with('\\'))
@@ -196,6 +201,9 @@ mod tests {
         let f = |s: &str| by_letter(s.into());
         assert_eq!(f(r"\systemroot\Prefetch"), r"\??\C:\Windows\Prefetch");
         assert_eq!(f(&format!(r"{}\a", VOLUME)), r"\??\C:\a");
+        assert_eq!(f(r"\??\c:\a"), r"\??\C:\a");
+        assert_eq!(f(r"\Device\HarddiskVolume1"), r"\??\C:");
+        assert_eq!(f(r"\Device\HarddiskVolume10\a"), r"\Device\HarddiskVolume10\a");
         assert_eq!(f(r"\SystemRootX\a"), r"\SystemRootX\a");
     }
 }
