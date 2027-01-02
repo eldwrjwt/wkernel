@@ -9,7 +9,8 @@
 use super::{
     Cx, access,
     filters::{self, Callout, Field, LAYERS, LOOPBACK, LOOPBACK_INTERFACE, Place, Policy, Traffic, Value},
-    io::{self, Device, Io, Request},
+    io::{self, Io},
+    firewall::{self, Reports},
     token::{self, Token, sid},
 };
 use crate::{
@@ -54,6 +55,8 @@ pub enum Kind {
     Engine,
     Programs,
     Ipsec,
+    /// That of the firewall's service: see `firewall`.
+    Firewall,
 }
 
 /// An open file of one of the devices.
@@ -62,12 +65,6 @@ pub struct Handle {
     kind: Kind,
     /// The filters are its: they go with it.
     gives: AtomicBool,
-}
-impl Device for Handle {
-    /// No request waits.
-    fn withdraw(&self, _r: &Arc<Request>, _status: Status) -> Vec<Arc<Request>> {
-        vec![]
-    }
 }
 
 #[derive(Default)]
@@ -92,16 +89,28 @@ pub struct Filters {
     layers: AtomicU64,
     /// Goes up with every change.
     changes: AtomicU64,
+    /// For the firewall's service, and whether there are some that it may not have got yet.
+    pub reports: Mutex<Reports>,
+    pub reported: AtomicBool,
 }
 
 /// The program that a socket belongs to.
 pub struct Owner {
     app: Vec<u8>,
     token: Arc<Token>,
+    pub pid: u32,
 }
 impl Owner {
     pub fn caller() -> Owner {
-        Owner { app: app(&me().path), token: token::effective() }
+        Owner { app: app(&me().path), token: token::effective(), pid: me().pid }
+    }
+    #[cfg(test)]
+    pub fn of(path: &str, pid: u32) -> Owner {
+        Owner { app: app(path), token: Token::system().into(), pid }
+    }
+    /// The name of the program, as UTF-16 without the zero.
+    pub fn path(&self) -> &[u8] {
+        &self.app[..self.app.len() - 2]
     }
     /// Whether it is an app in a container.
     pub fn is_app(&self) -> bool {
@@ -230,7 +239,12 @@ impl Filters {
             return false;
         }
         let v6 = q.far.or(q.near).is_some_and(|e| e.v6);
-        let r = live.policy.decide(q.place.layer(v6), q, |n| live.callout(n));
+        let mut told = false;
+        let r = live.policy.decide(q.place.layer(v6), q, |n| live.callout(n), &mut told);
+        if told {
+            self.reports.lock().push(firewall::report(q, q.place == Place::Connect));
+            self.reported.store(true, Release);
+        }
         if let Err(id) = r {
             note!("filter {id:#x} stops {:?} near {:?} far {:?} flags {:#x}", q.place, q.near, q.far, q.flags);
         }
@@ -315,26 +329,32 @@ impl Filters {
 
 /// Which device a path names.
 fn device(path: &str) -> Option<Kind> {
-    const ALL: [(&str, &str, Kind); 4] = [
+    const ALL: [(&str, &str, Kind); 5] = [
         (r"\device\wfp", r"\??\wfpdev", Kind::Engine),
         (r"\device\wfpale", r"\??\wfpale", Kind::Programs),
         (r"\device\nxtipsec", r"\??\nxtipsecdevice", Kind::Ipsec),
+        (r"\device\mps", r"\??\mpsdevice", Kind::Firewall),
         (r"\device\ipsecdosp", r"\??\ipsecdospdevice", Kind::Ipsec),
     ];
     ALL.iter().find(|d| path.eq_ignore_ascii_case(d.0) || path.eq_ignore_ascii_case(d.1)).map(|d| d.2)
 }
 
-/// Whether the caller is the filtering engine: the service BFE.
-fn is_engine() -> bool {
+/// Whether the caller may open one: the filtering engine is the service BFE, the firewall MpsSvc.
+fn may_open(kind: Kind) -> bool {
     const ENABLED: u32 = 4;
-    let engine = sid(5, &[80, 1383147646, 27650227, 2710666058, 1662982300, 1023958487]);
-    token::effective().state.lock().groups.iter().any(|(s, a)| a & ENABLED != 0 && *s == engine)
+    let service = match kind {
+        Kind::Engine | Kind::Programs => [80, 1383147646, 27650227, 2710666058, 1662982300, 1023958487],
+        Kind::Firewall => [80, 3088073201, 1464728630, 1879813800, 1107566885, 823218052],
+        Kind::Ipsec => return true,
+    };
+    let service = sid(5, &service);
+    token::effective().state.lock().groups.iter().any(|(s, a)| a & ENABLED != 0 && *s == service)
 }
 
 pub fn open(cx: &mut Cx, path: &str, options: u32) -> Result<Option<Status>> {
     let Some(kind) = device(path) else { return Ok(None) };
-    if kind != Kind::Ipsec && !is_engine() {
-        note!("only the filtering engine may open {path}");
+    if !may_open(kind) {
+        note!("only its service may open {path}");
         return Err(ACCESS_DENIED);
     }
     let h = Handle { io: Io::new(options), kind, gives: false.into() };
@@ -358,14 +378,18 @@ impl Handle {
             Kind::Engine => r"\Device\WFP",
             Kind::Programs => r"\Device\WfpAle",
             Kind::Ipsec => r"\Device\NXTIPSEC",
+            Kind::Firewall => r"\Device\MPS",
         }
     }
 }
 
 /// NtDeviceIoControlFile.
-pub fn control(cx: &mut Cx, h: &Handle) -> Result<Status> {
+pub fn control(cx: &mut Cx, h: &Arc<Handle>) -> Result<Status> {
     let c = io::begin(cx)?;
     let (code, out, room) = (cx.d(5), cx.a(8), cx.d(9) as usize);
+    if (h.kind, code) == (Kind::Firewall, firewall::LISTEN) {
+        return firewall::listen(cx, h, c, out, room);
+    }
     let b = if cx.a(6) == 0 { vec![] } else { unsafe { vm::bytes(cx.a(6), cx.d(7) as usize) } };
     let result = match (h.kind, code) {
         (Kind::Engine, _) => kernel().filters.request(h, code, &b),
@@ -407,7 +431,7 @@ mod tests {
 
     #[test]
     fn nobody_connects_from_outside_before_the_engine_runs() {
-        let owner = Owner { app: app(r"\??\C:\A.exe"), token: Token::system().into() };
+        let owner = Owner::of(r"\??\C:\A.exe", 8);
         let f = Filters::default();
         let ask = |f: &Filters, place, flags| {
             f.allow(&Question { place, owner: &owner, protocol: 6, near: None, far: Some(end("10.0.0.1", 9)), flags })
@@ -428,7 +452,7 @@ mod tests {
 
     #[test]
     fn what_a_socket_says_of_itself() {
-        let owner = Owner { app: app(r"\??\C:\Windows\A.exe"), token: Token::system().into() };
+        let owner = Owner::of(r"\??\C:\Windows\A.exe", 8);
         let (near, far) = (Some(end("127.0.0.1", 80)), Some(end("::1", 90)));
         let q = Question { place: Place::Connect, owner: &owner, protocol: 17, near, far, flags: LOOPBACK };
         let text = "\\device\\harddiskvolume1\\windows\\a.exe\0".encode_utf16().flat_map(u16::to_le_bytes).collect();

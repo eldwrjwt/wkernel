@@ -248,6 +248,9 @@ impl Request {
         ok
     }
 
+    pub fn pid(&self) -> u32 {
+        self.process.pid
+    }
     /// Whether the memory it is about is the current one.
     pub fn mine(&self) -> bool {
         self.process.is_me()

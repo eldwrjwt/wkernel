@@ -104,7 +104,11 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtDeviceIoControlFile", |cx| {
         match ob::get(cx.a(0))? {
             Object::Console(e) => condrv::control(cx, &e),
-            Object::Socket(s) => afd::control(cx, &s),
+            Object::Socket(s) => {
+                let r = afd::control(cx, &s);
+                super::firewall::deliver();
+                r
+            }
             Object::Input(_) => io::at_once(cx, input::control),
             Object::Query(q) => devquery::control(cx, &q),
             Object::Software(m) => super::swdevice::control(cx, &m),

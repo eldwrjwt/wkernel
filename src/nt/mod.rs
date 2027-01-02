@@ -23,6 +23,7 @@ mod message;
 pub mod licence;
 mod misc;
 pub mod mount;
+pub mod firewall;
 pub mod follow;
 pub mod wfp;
 pub mod wnf;
@@ -151,6 +152,10 @@ impl Blob {
     }
     pub fn zero(mut self, n: usize) -> Self {
         self.0.resize(self.0.len() + n, 0);
+        self
+    }
+    pub fn bytes(mut self, b: &[u8]) -> Self {
+        self.0.extend(b);
         self
     }
     pub fn wide(mut self, s: &str) -> Self {

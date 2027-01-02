@@ -1451,6 +1451,7 @@ pub fn prepare(reach: bool) {
                     s.go_on();
                 }
             }
+            super::firewall::deliver();
         }
     });
 }

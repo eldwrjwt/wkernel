@@ -192,7 +192,7 @@ pub struct Filter {
 pub enum Callout {
     /// It looks, tells somebody or sets something, and never stops anything.
     Bystander,
-    /// It is to tell the firewall that a program waits for connections, for the user to be asked.
+    /// It tells the firewall's service, which may ask the user.
     Notifier,
     /// It blocks.
     Drop,
@@ -297,7 +297,7 @@ impl Filter {
         let stops = match self.action {
             BLOCK => true,
             PERMIT | CALLOUT_LOOKS => false,
-            CALLOUT_DECIDES | CALLOUT => matches!(callout, Callout::Drop | Callout::Unknown),
+            CALLOUT_DECIDES | CALLOUT => callout != Callout::Bystander,
             _ => return false,
         };
         match self.layer & !2 {
@@ -355,8 +355,15 @@ impl Policy {
     /// Whether traffic may pass a layer; if not, which filter stops it.
     ///
     /// In each sublayer the first filter that decides ends the matter. One that blocks is final;
-    /// one that permits is so only if it says that it has the last word.
-    pub fn decide(&self, layer: u16, t: &dyn Traffic, callout: impl Fn(u32) -> Callout) -> std::result::Result<(), u64> {
+    /// one that permits is so only if it says that it has the last word. `told` becomes true if the
+    /// firewall's service is to hear of it.
+    pub fn decide(
+        &self,
+        layer: u16,
+        t: &dyn Traffic,
+        callout: impl Fn(u32) -> Callout,
+        told: &mut bool,
+    ) -> std::result::Result<(), u64> {
         let mut decided = None;
         for f in self.layers.get(&layer).into_iter().flatten() {
             if decided == Some(f.weight.0) {
@@ -372,14 +379,17 @@ impl Policy {
                 CALLOUT_LOOKS => continue,
                 CALLOUT_DECIDES | CALLOUT if what == Callout::Bystander => continue,
                 CALLOUT_DECIDES | CALLOUT if what == Callout::Notifier => {
-                    if !f.told.swap(true, Relaxed) {
-                        gap!("the firewall is not told that a program waits for connections");
+                    *told |= meant == Some(true);
+                    // The firewall's driver leaves it to others whether a program may wait for
+                    // connections, and stops what it is asked about else.
+                    if matches!(layer & !2, ASSIGNMENT | LISTEN) {
+                        continue;
                     }
-                    continue;
+                    true
                 }
                 _ => true,
             };
-            let certain = meant.is_some() && (f.action == BLOCK || f.action == PERMIT || what == Callout::Drop);
+            let certain = meant.is_some() && (f.action == BLOCK || f.action == PERMIT || matches!(what, Callout::Drop | Callout::Notifier));
             if !certain && !f.told.swap(true, Relaxed) {
                 let then = if blocks { "blocks" } else { "does not permit" };
                 gap!("whether filter {:#x} is meant cannot be told, so it {then}: {f:x?}", f.id);
@@ -907,7 +917,7 @@ mod tests {
     #[test]
     fn the_first_that_decides_in_a_sublayer_wins_and_blocking_is_final() {
         let port = |n| vec![(7, 0, 2, number(n))];
-        let ask = |p: &Policy, n| p.decide(CONNECT, &connect(n), kinds);
+        let ask = |p: &Policy, n| p.decide(CONNECT, &connect(n), kinds, &mut false);
         let p = policy(&[
             wanted(CONNECT, 1, (2, 0), BLOCK, vec![]),
             wanted(CONNECT, 2, (2, 9), PERMIT, port(80)),
@@ -916,7 +926,7 @@ mod tests {
         ]);
         assert_eq!((ask(&p, 80), ask(&p, 81), ask(&p, 82)), (Ok(()), Err(4), Err(1)));
         // Another layer has none of them.
-        assert_eq!(p.decide(ACCEPT, &connect(82), kinds), Ok(()));
+        assert_eq!(p.decide(ACCEPT, &connect(82), kinds, &mut false), Ok(()));
         // The last word.
         let last = Wanted { flags: LAST_WORD, ..wanted(CONNECT, 2, (2, 9), PERMIT, port(81)) };
         let p = policy(&[last, wanted(CONNECT, 4, (1, 0), BLOCK, port(81))]);
@@ -928,7 +938,7 @@ mod tests {
 
     #[test]
     fn what_cannot_be_told_blocks() {
-        let ask = |p: &Policy| p.decide(CONNECT, &connect(80), kinds);
+        let ask = |p: &Policy| p.decide(CONNECT, &connect(80), kinds, &mut false);
         // The user, and a field without a meaning here.
         let unknown = || vec![(2, 0, 3, number(1))];
         assert_eq!(ask(&policy(&[wanted(CONNECT, 1, (1, 1), BLOCK, unknown())])), Err(1));
@@ -946,10 +956,14 @@ mod tests {
     fn what_drivers_would_do() {
         let with = |action, callout| {
             let p = policy(&[Wanted { callout, ..wanted(CONNECT, 1, (1, 1), action, vec![]) }]);
-            p.decide(CONNECT, &connect(80), kinds)
+            p.decide(CONNECT, &connect(80), kinds, &mut false)
         };
-        assert_eq!((with(CALLOUT, 1), with(CALLOUT, 2), with(CALLOUT_DECIDES, 3)), (Ok(()), Ok(()), Err(1)));
+        assert_eq!((with(CALLOUT, 1), with(CALLOUT, 2), with(CALLOUT_DECIDES, 3)), (Ok(()), Err(1), Err(1)));
         // One that is not known may only look.
+        // Whether a program may wait for connections, others decide, but the firewall hears of it.
+        let p = policy(&[Wanted { callout: 2, ..wanted(LISTEN, 1, (1, 1), CALLOUT, vec![]) }]);
+        let mut told = false;
+        assert_eq!((p.decide(LISTEN, &connect(80), kinds, &mut told), told), (Ok(()), true));
         assert_eq!((with(CALLOUT_LOOKS, 9), with(CALLOUT_DECIDES, 9), with(CALLOUT, 9)), (Ok(()), Err(1), Err(1)));
     }
 
@@ -984,7 +998,7 @@ mod tests {
         assert_eq!((net(0), net(64), net(126), net(127), net(128)), (Some(true), Some(true), Some(true), Some(false), Some(false)));
         // One of several about the same field is enough.
         let twice = policy(&[wanted(CONNECT, 1, (1, 1), BLOCK, vec![(4, 0, 2, number(81)), (4, 0, 2, number(80))])]);
-        assert_eq!(twice.decide(CONNECT, &t, kinds), Err(1));
+        assert_eq!(twice.decide(CONNECT, &t, kinds, &mut false), Err(1));
     }
 
     #[test]
@@ -1036,7 +1050,7 @@ mod tests {
         assert_eq!(p.len(), 2);
         // One in the place of another with the same number.
         assert_eq!(change(&mut p, &[wanted(CONNECT, 1, (1, 1), PERMIT, vec![])], &[(48, 1)]), Ok(()));
-        assert_eq!((p.decide(CONNECT, &connect(1), kinds), p.len()), (Ok(()), 2));
+        assert_eq!((p.decide(CONNECT, &connect(1), kinds, &mut false), p.len()), (Ok(()), 2));
         assert_eq!(change(&mut p, &[], &[(48, 1), (44, 2)]), Ok(()));
         assert_eq!(p.layers(), 0);
     }
