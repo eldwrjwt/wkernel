@@ -43,6 +43,17 @@ fn writes_code(kernel: bool, addr: u64) -> bool {
     allowed && kernel::in_guest() && super::hybrid::translates() && !kernel::me().vm.is_mine() && kernel::vm().writes_code(addr, true)
 }
 
+/// What the processor would have done itself on Windows. What follows has to hear of writes to code.
+#[cfg(target_arch = "aarch64")]
+fn ordered(f: &mut Frame) -> Option<std::result::Result<(), (Status, u64)>> {
+    let told = super::hybrid::MAY_WRITE_CODE.get();
+    f.finish_ordered(|at| (!told && kernel::vm().notices(at)).then_some(IN_PAGE_ERROR))
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn ordered(_: &mut Frame) -> Option<std::result::Result<(), (Status, u64)>> {
+    None
+}
+
 /// A host signal raised by guest code becomes an NT exception.
 pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
     if sig == libc::SIGTRAP && code == libc::TRAP_TRACE && super::follow::step(f) {
@@ -102,11 +113,23 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) {
                 ACCESS_VIOLATION
             }
         }
-        // Atomic accesses want their alignment. A translator uses them for all that x64 has in order,
-        // and finds another way where this tells it to.
+        // Atomic accesses want their alignment. Without FEAT_LSE2 so do those that a translator uses for all
+        // that x64 has in order, and it finds another way where this tells it to.
         libc::SIGBUS if code == libc::BUS_ADRALN => {
-            info = vec![f.fault_kind(), addr];
-            DATATYPE_MISALIGNMENT
+            match ordered(f) {
+                Some(Ok(())) => return,
+                Some(Err((status, addr))) => {
+                    info = vec![f.fault_kind(), addr];
+                    if status == IN_PAGE_ERROR {
+                        info.push(EXECUTABLE_MEMORY_WRITE as i32 as u64);
+                    }
+                    status
+                }
+                None => {
+                    info = vec![f.fault_kind(), addr];
+                    DATATYPE_MISALIGNMENT
+                }
+            }
         }
         libc::SIGSEGV | libc::SIGBUS => {
             if kernel::vm().take_guard(addr) {

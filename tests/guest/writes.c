@@ -71,13 +71,26 @@ static void across(void) {
   }
   IS(wrong, 0);
 }
+// Ordinary reads and writes across such a boundary, in code that has others next to it changed.
+static void often(void) {
+  // mov ecx, [r8]; mov [r8 + 32], ecx; add eax, ecx; ret
+  static const unsigned char f[] = { 0x41, 0x8B, 0x08, 0x41, 0x89, 0x48, 0x20, 1, 0xC8, 0xC3 }; U32 wrong = 0;
+  volatile unsigned char *at = VirtualAlloc(0, 8192, 0x3000, 0x40), *v = code + 1024;
+  for (int k = 0; k < 128; k++) for (U32 i = 0; i < sizeof f; i++) at[64 * k + i] = f[i];
+  for (U32 i = 0; i < 40000; i++) {
+    U32 n = i % 600, k = i / 600 % 64 + (n < 240 ? 0 : 64), sum = 1; volatile U32 *from = (volatile U32 *)(v + 13 + i % 3); *from = i;
+    __asm__ volatile("movq %1, %%r8\n\tcall *%2" : "+a"(sum) : "r"(from), "r"(at + 64 * k) : "rcx", "r8", "cc", "memory");
+    wrong += sum != i + 1 || from[8] != i; if (n < 240 && n % 80 == 79) at[64 * k + 40] = i;
+  }
+  IS(wrong, 0);
+}
 static U32 runs(int f) { return ((U32 (*)(void))(code + 16 * f))(); }
 static U32 runner(void *x) { U32 wrong = 0; while (!over) wrong += runs(7) != 7; return wrong; }
 static void changes(void) {
   U32 wrong = 0, old; code = VirtualAlloc(0, 8192, 0x3000, 0x40);
   for (int f = 0; f < 8; f++) code[16 * f] = 0xB8, code[16 * f + 5] = 0xC3, put(f, f);
   for (U32 i = 0; i < 3000; i++) { put(0, i); wrong += runs(0) != i; put(i & 3, i + 1); wrong += runs(i & 3) != i + 1; }
-  IS(wrong, 0); across();
+  IS(wrong, 0); across(); often();
   // Somebody runs other code of that page meanwhile.
   over = 0; H t = CreateThread(0, 0, runner, 0, 0, 0);
   for (U32 i = 0; i < 3000; i++) { put(1, i); wrong += runs(1) != i; }

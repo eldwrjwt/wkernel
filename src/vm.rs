@@ -707,6 +707,12 @@ impl Vm {
         host_protect(page, PAGE, PAGE_EXECUTE_READWRITE).is_ok()
     }
 
+    /// Whether a write would be refused for that.
+    pub fn notices(&mut self, addr: u64) -> bool {
+        let page = addr & !(PAGE - 1);
+        self.open_code.as_ref().is_some_and(|o| !o.contains(&page)) && self.writes_code(addr, false)
+    }
+
     /// Notes that a page is written to whose writes are watched, and lets that be done. False if
     /// this is not why it could not be.
     pub fn wrote(&mut self, addr: u64) -> bool {
