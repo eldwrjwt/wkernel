@@ -12,6 +12,7 @@ use crate::{
     vm::{self, *},
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{Arc, OnceLock, atomic::Ordering::*},
 };
@@ -79,10 +80,22 @@ pub fn begin(pe: &Pe) -> Result<()> {
     Ok(())
 }
 
-/// To be called for registers that the guest gave a thread, before it goes on with them: if they
-/// lead to code that the processor does not run, the translator takes over from there.
+thread_local! {
+    /// Whether the calling thread goes on with registers that the guest gave it.
+    static GIVEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// To be called for such registers: if they lead to code that the processor does not run, the
+/// translator takes over from there. Before that, in `resume`, a call for the thread can come,
+/// which finds them as they are.
+pub fn given() {
+    GIVEN.set(here());
+}
 pub fn resume(f: &mut arch::Frame) {
-    if !here() || kernel::vm().is_native(f.pc()) {
+    if !GIVEN.replace(false) {
+        return;
+    }
+    if kernel::vm().is_native(f.pc()) {
         return;
     }
     let Some(entry) = boot::ntdll_export("KiUserEmulationDispatcher") else { return };
@@ -94,6 +107,41 @@ pub fn resume(f: &mut arch::Frame) {
         vm::store(at, &c);
     }
     f.redirect(entry, at);
+}
+
+/// Where the TEB has the address of what ntdll keeps for the translator, and where that has the
+/// address of the number whose lowest bit asks the thread to come back.
+const STATE: u64 = 0x1788;
+const DOORBELL: u64 = 0x20;
+
+/// Whether the calling thread is in the translator, or ntdll works for that, so that its registers
+/// are not the program's. Then it is asked to come back where they are, which it does with an
+/// NtContinue that changes nothing.
+pub fn is_busy() -> bool {
+    let t = kernel::thread();
+    if !here() || t.teb == 0 {
+        return false;
+    }
+    let look = || unsafe {
+        let area: u64 = vm::read(t.teb + STATE);
+        // In the translator, in a call of it about memory, and in something that must not be left.
+        let busy = vm::read::<[u8; 3]>(area) != [0; 3];
+        let doorbell: u64 = vm::read(area + DOORBELL);
+        if doorbell != 0 {
+            let old: u32 = vm::read(doorbell);
+            vm::write(doorbell, old & !1 | u32::from(busy));
+        }
+        busy && doorbell != 0
+    };
+    crate::guard::guarded(look).unwrap_or(false)
+}
+
+/// Whether the calling thread can run its program's code: at its very start the translator does
+/// not know of it yet, and at its end no longer.
+pub fn is_ready() -> bool {
+    let t = kernel::thread();
+    let look = || unsafe { vm::read::<u64>(vm::read::<u64>(t.teb + STATE) + DOORBELL) != 0 };
+    !here() || t.teb != 0 && crate::guard::guarded(look).unwrap_or(false)
 }
 
 /// Tells ntdll of the bitmap, and where it can put what concerns all threads of the translator.
@@ -115,7 +163,7 @@ const REGISTERS: u64 = 0x100;
 const FULL: u32 = 0x10_000B;
 pub fn fill_teb(teb: u64, area: u64) {
     unsafe {
-        vm::write(teb + 0x1788, area);
+        vm::write(teb + STATE, area);
         vm::write(area + 0x18, area + REGISTERS);
         vm::write(area + REGISTERS + 0x30, FULL);
     }

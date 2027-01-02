@@ -59,7 +59,8 @@ static void sums(U64 *bad) {
   }
   RtlExitUserThread(0);
 }
-static void muddle(U64 *n) { volatile double x = *n; for (int i = 0; i < 20; i++) x = x * 1.5 + i; ++*n; }
+// Another may interrupt it, too.
+static void muddle(U64 *n) { volatile double x = *n; for (int i = 0; i < 20; i++) x = x * 1.5 + i; __atomic_fetch_add(n, 1, __ATOMIC_RELAXED); }
 static H thread(void *f, void *arg, int suspended) {
   H h; in = stop = 0; IS(NtCreateThreadEx(&h, 0x1FFFFF, 0, (H)-1, f, arg, suspended, 0, 0, 0, 0), 0);
   while (!suspended && !in) waits(0, 1);

@@ -192,7 +192,7 @@ pub fn nt_continue(cx: &mut Cx) -> Result<Status> {
     if test && kernel::thread().has_apc() {
         super::thread::deliver_apc(cx.frame);
     }
-    super::hybrid::resume(cx.frame);
+    super::hybrid::given();
     Ok(SUCCESS)
 }
 

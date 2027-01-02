@@ -88,7 +88,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let t = target(cx.a(0), right::SET_CONTEXT)?;
         if t.tid == kernel::tid() {
             super::exception::load(cx.frame, cx.a(1));
-            hybrid::resume(cx.frame);
+            hybrid::given();
             cx.replaced = true;
             return Ok(SUCCESS);
         }
@@ -494,14 +494,21 @@ fn deliver(f: &mut arch::Frame, apc: &Apc) -> bool {
 
 /// To be called before guest code runs again.
 pub fn check(f: &mut arch::Frame) {
-    if thread().flagged() {
+    if thread().flagged() && (thread().dying() || !hybrid::is_busy()) {
         pause(f);
-        while let Some(apc) = thread().next_apc(true) {
+        // Those for a thread that cannot run them yet wait for a later call of its.
+        while hybrid::is_ready()
+            && let Some(apc) = thread().next_apc(true)
+        {
             if let Err(s) = crate::guard::guarded(|| deliver(f, &apc)) {
                 say!("wkernel: the stack at {:#x} cannot take an APC", f.sp());
                 super::process::exit(s);
             }
         }
+    }
+    if let Err(s) = crate::guard::guarded(|| hybrid::resume(f)) {
+        say!("wkernel: the stack at {:#x} cannot take the registers", f.sp());
+        super::process::exit(s);
     }
 }
 /// The same where the guest does not run next, in the middle of a call.
@@ -522,7 +529,7 @@ pub fn stop(f: &mut arch::Frame) {
                 // Whatever was set before the thread was resumed is seen here.
                 if let Some((c, true)) = c.take() {
                     unsafe { f.load_context(c.as_ptr()) };
-                    hybrid::resume(f);
+                    hybrid::given();
                 }
                 break;
             }
