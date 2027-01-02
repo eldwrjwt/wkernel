@@ -8,7 +8,7 @@ use super::{
 };
 use crate::vm;
 use libc::*;
-use std::{arch::global_asm, mem::offset_of};
+use std::{arch::global_asm, collections::HashMap, mem::offset_of};
 
 /// A CONTEXT record.
 #[repr(C, align(16))]
@@ -398,6 +398,39 @@ pub fn functions(m: &[u8], (rva, size): (u32, u32)) -> Vec<Part> {
     parts.filter(|p| p.start < p.end && p.end as usize <= m.len()).collect()
 }
 
+/// The function that has most to do with others that have a number in their code, and with how
+/// many. Here that is the one with the number most often.
+pub fn centre(m: &[u8], parts: &[Part], tag: [u8; 4]) -> Option<(u32, usize)> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for p in parts {
+        let n = m[p.start as usize..p.end as usize].windows(tag.len()).filter(|w| *w == tag).count();
+        if n > 0 {
+            *counts.entry(p.function).or_default() += n;
+        }
+    }
+    counts.into_iter().max_by_key(|c| c.1)
+}
+/// Where a function stores the address of one thing and, 24 bytes further on, what is in another.
+/// All are offsets in the image, as is where the function is.
+pub fn stored_together(code: &[u8], at: u32, thing: u32, variable: u32) -> Option<u32> {
+    const LEA: [u8; 3] = [0x48, 0x8D, 0x05];
+    const LOAD: [u8; 3] = [0x48, 0x8B, 0x05];
+    const STORE: [u8; 3] = [0x48, 0x89, 0x05];
+    // What an instruction of these, which have 7 bytes, concerns.
+    let target = |i: usize, opcode: [u8; 3]| {
+        let c = code.get(i..i + 7).filter(|c| c[..3] == opcode)?;
+        Some((at + i as u32 + 7).wrapping_add_signed(i32::from_le_bytes(c[3..].try_into().unwrap())))
+    };
+    (0..code.len()).filter(|i| target(*i, LEA) == Some(thing)).find_map(|i| {
+        (i + 7..i + 7 + 24).find_map(|j| {
+            let to = target(j, STORE)?;
+            let loads = |p: &usize| target(*p, LOAD) == Some(variable);
+            let stores = |p: usize| (p + 7..p + 7 + 16).any(|q| target(q, STORE) == Some(to.wrapping_add(0x18)));
+            (j + 7..j + 7 + 80).filter(loads).any(stores).then_some(to)
+        })
+    })
+}
+
 /// A function that makes system call `n` for the kernel.
 pub fn call_stub(n: u32) -> Vec<u8> {
     numbered(n, wk_zw as *const () as u64)
@@ -564,6 +597,34 @@ const _: () = assert!(CTX_FLAGS == 0x30 && CTX_FLTSAVE == 0x100 && REGS[4].0 == 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_what_functions_have_in_common() {
+        let m = b"..Tag Tag ..Tag ....Tag Tag ....".to_vec();
+        let part = |start, end, function| Part { start, end, function };
+        // The second has less in each part, but more in both.
+        let parts = [part(2, 10, 0), part(10, 16, 10), part(18, 30, 10)];
+        assert_eq!(centre(&m, &parts, *b"Tag "), Some((10, 3)));
+        assert_eq!(centre(&m, &parts, *b"None"), None);
+    }
+
+    #[test]
+    fn finds_what_is_stored_together() {
+        // lea rax, [thing]; mov [table], rax; mov rax, [variable]; mov [table+0x18], rax
+        let code = |thing: u32, second: u32| {
+            let (mut c, at) = (vec![0x90], 0x1000u32);
+            for (op, to) in [(0x8D, thing), (0x89, 0x8000), (0x8B, 0x9000), (0x89, second)] {
+                let next = at + c.len() as u32 + 7;
+                c.extend([0x48, op, 5]);
+                c.extend(to.wrapping_sub(next).to_le_bytes());
+            }
+            c
+        };
+        let find = |c: &[u8]| stored_together(c, 0x1000, 0x500, 0x9000);
+        assert_eq!(find(&code(0x500, 0x8018)), Some(0x8000));
+        assert_eq!((find(&code(0x500, 0x8010)), find(&code(0x501, 0x8018))), (None, None));
+        assert_eq!(stored_together(&code(0x500, 0x8018), 0x1000, 0x500, 0x9008), None);
+    }
 
     #[test]
     fn parts_of_functions() {

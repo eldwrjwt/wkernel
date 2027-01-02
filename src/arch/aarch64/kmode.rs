@@ -10,6 +10,7 @@ use libc::*;
 use std::{
     arch::{asm, global_asm},
     cell::RefCell,
+    collections::HashSet,
     mem::{offset_of, zeroed},
 };
 
@@ -584,9 +585,79 @@ fn instructions(code: &[u8]) -> impl Iterator<Item = u32> {
     code.as_chunks().0.iter().map(|c| u32::from_le_bytes(*c))
 }
 
-/// For what searches code for constants, which this processor's instructions do not have in one piece.
-pub fn functions(_: &[u8], _: (u32, u32)) -> Vec<Part> {
-    vec![]
+/// The functions in an image's table of them.
+pub fn functions(m: &[u8], (rva, size): (u32, u32)) -> Vec<Part> {
+    let word = |at: u32| m.get(at as usize..at as usize + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    let parts = (rva..rva + size).step_by(8).filter_map(|at| {
+        let (start, data) = (word(at), word(at + 4));
+        // See `function`. Entries of the last kind are for a few instructions that lead to the
+        // function of another entry.
+        let len = match data & 3 {
+            0 => word(data) & 0x3_FFFF,
+            3 => return None,
+            _ => data >> 2 & 0x7FF,
+        };
+        Some(Part { start, end: start + 4 * len, function: start })
+    });
+    parts.filter(|p| p.start < p.end && p.end as usize <= m.len()).collect()
+}
+/// The function that has most to do with others that have a number in their code, and with how
+/// many. Here each has it once at most, behind its instructions; so it is who calls most of them.
+pub fn centre(m: &[u8], parts: &[Part], tag: [u8; 4]) -> Option<(u32, usize)> {
+    let code = |p: &Part| &m[p.start as usize..p.end as usize];
+    let tagged: Vec<&Part> = parts.iter().filter(|p| code(p).as_chunks().0.contains(&tag)).collect();
+    let calls = |p: &Part| {
+        let bl = instructions(code(p)).enumerate().filter(|(_, c)| c >> 26 == 0x25);
+        let to: HashSet<u32> = bl.map(|(i, c)| (p.start + 4 * i as u32).wrapping_add_signed((c << 6) as i32 >> 4)).collect();
+        tagged.iter().filter(|t| t.start != p.start && to.contains(&t.start)).count()
+    };
+    tagged.iter().map(|p| (p.start, calls(p))).max_by_key(|c| c.1)
+}
+/// Where a function stores the address of one thing and, 24 bytes further on, what is in another.
+/// All are offsets in the image, as is where the function is.
+pub fn stored_together(code: &[u8], at: u32, thing: u32, variable: u32) -> Option<u32> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Known {
+        Address(u32),
+        Contents(u32),
+    }
+    use Known::*;
+    let (mut x, mut stored) = ([None; 32], vec![]);
+    for (i, c) in instructions(code).enumerate() {
+        let (d, n, second) = (c as usize & 31, c as usize >> 5 & 31, c as usize >> 10 & 31);
+        let plus = |by: u32| match x[n] {
+            Some(Address(a)) => Some(a.wrapping_add(by)),
+            _ => None,
+        };
+        let scaled = 8 * (c >> 10 & 0xFFF);
+        x[d] = match c {
+            // adrp; add xD, xN, #; ldr xD, [xN, #]
+            _ if c & 0x9F00_0000 == 0x9000_0000 => {
+                let pages = ((c >> 5 & 0x7_FFFF) << 2 | c >> 29 & 3) << 11;
+                Some(Address((at + 4 * i as u32 & !0xFFF).wrapping_add_signed((pages as i32 >> 11) << 12)))
+            }
+            _ if c & 0xFFC0_0000 == 0x9100_0000 => plus(c >> 10 & 0xFFF).map(Address),
+            _ if c & 0xFFC0_0000 == 0xF940_0000 => plus(scaled).map(Contents),
+            // str xD, [xN, #]; stp xD, xS, [xN, #]
+            _ if c & 0xFFC0_0000 == 0xF900_0000 => {
+                stored.extend(plus(scaled).map(|a| (a, x[d])));
+                x[d]
+            }
+            _ if c & 0xFFC0_0000 == 0xA900_0000 => {
+                let a = plus(((c << 10) as i32 >> 25 << 3) as u32);
+                stored.extend(a.into_iter().flat_map(|a| [(a, x[d]), (a.wrapping_add(8), x[second])]));
+                x[d]
+            }
+            // blr and bl: nothing is known of what comes back.
+            _ if c & !0x3E0 == 0xD63F_0000 || c >> 26 == 0x25 => {
+                x = [None; 32];
+                None
+            }
+            _ => None,
+        };
+    }
+    let first = stored.iter().find(|s| s.1 == Some(Address(thing)))?.0;
+    stored.contains(&(first.wrapping_add(0x18), Some(Contents(variable)))).then_some(first)
 }
 
 /// The state in which a driver called a function of ours, from what an unwinder knows:
@@ -891,5 +962,41 @@ mod tests {
         let c = code(&[0xF0FF_FFE8, 0x913E_0100]);
         assert_eq!(first_variable(&c, 0x1402E_C7B8), Some(0x1402E_BF80));
         assert_eq!(first_variable(&code(&[0xF0FF_FFE8, 0x913E_0120]), 0x1000), None);
+    }
+
+    #[test]
+    fn finds_what_functions_have_in_common() {
+        // Three with the number behind them, of which the first calls the others, and then itself.
+        // The fourth calls two as well, and does not have it.
+        let bl = |from: u32, to: u32| 0x9400_0000 | to.wrapping_sub(from) >> 2 & 0x3FF_FFFF;
+        let tag = u32::from_le_bytes(*b"Tag ");
+        let mut m = code(&[bl(0, 0x10), bl(4, 0x18), bl(8, 0), tag, 0xD65F_03C0, tag, bl(0x18, 0x10), tag, bl(0x20, 0), bl(0x24, 0x10)]);
+        m.resize(0x40, 0);
+        // The lengths in the entries, but for one.
+        m.extend(code(&[0, 4 << 2 | 1, 0x10, 2 << 2 | 1, 0x18, 0x60, 0x20, 2 << 2 | 2]));
+        m.extend(code(&[2 | 1 << 20, 0]));
+        m.extend(code(&[0x10, 3]));
+        let parts = functions(&m, (0x40, 0x20));
+        assert_eq!(parts.iter().map(|p| (p.start, p.end, p.function)).collect::<Vec<_>>(), [(0, 0x10, 0), (0x10, 0x18, 0x10), (0x18, 0x20, 0x18), (0x20, 0x28, 0x20)]);
+        assert!(functions(&m, (0x68, 8)).is_empty());
+        assert_eq!(centre(&m, &parts, *b"Tag "), Some((0, 2)));
+        assert_eq!(centre(&m, &parts, *b"None"), None);
+    }
+
+    #[test]
+    fn finds_what_is_stored_together() {
+        // adrp x8, 1 page; add x9, x8, #0x760; adrp x8, 2 pages; add x1, x8, #0x2f0; stp x9, x8, [x1, #0x120];
+        // adrp x8, 3 pages; ldr x8, [x8, #0xb00]; stp x9, x8, [x1, #0x130]
+        let all = [0xB000_0008, 0x911D_8109, 0xD000_0008, 0x910B_C101, 0xA912_2029, 0xF000_0008, 0xF945_8108, 0xA913_2029];
+        let find = |c: &[u32]| stored_together(&code(c), 0x5000, 0x6760, 0x8B00);
+        assert_eq!(find(&all), Some(0x7410));
+        // Not if it is another variable, its address, or if a call comes between.
+        assert_eq!(stored_together(&code(&all), 0x5000, 0x6760, 0x8B08), None);
+        let mut other = all;
+        other[6] = 0x912C_0108;
+        assert_eq!(find(&other), None);
+        let mut other = all.to_vec();
+        other.insert(4, 0xD63F_0100);
+        assert_eq!(find(&other), None);
     }
 }
