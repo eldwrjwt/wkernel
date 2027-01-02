@@ -43,7 +43,7 @@ like NT; to Linux it is a handful of ordinary processes.
 - 🪟 **Bring up the desktop**: taskbar, Start menu with search, File Explorer, Settings and signing out
 - 📦 **Run programs as they come**, with their own installers: Firefox, Visual Studio Code, 7-Zip,
   SumatraPDF, Notepad++ and PuTTY, the .NET program ILSpy, and Chrome, whose sandbox does not protect here yet
-- 💪 **Start Windows 11 on ARM64 too**, up to its desktop
+- 💪 **Run Windows 11 on ARM64 too**: the desktop, Start, Explorer, Notepad
 - 🖥️ **Draw real windows**: the original `win32k`, `dxgkrnl` and `dwm` run unmodified, with
   rounded corners, shadows and all
 - ⌨️ **Give you a real `cmd.exe`** in your Linux terminal, through Windows' own console host
@@ -62,7 +62,7 @@ like NT; to Linux it is a handful of ordinary processes.
 | Server Core x64 | 🟡 | starts to the logon screen |
 | Windows 11 x64 | 🟡 | setup completes, a user is signed in and has a desktop; rough edges remain |
 | Nano Server ARM64 | 🟡 | starts, and passes our tests for it on a real machine |
-| Windows 11 ARM64 | 🧪 | setup completes and the desktop appears; only started a few times so far |
+| Windows 11 ARM64 | 🟡 | setup completes; the desktop came up in 20 of 20 starts; Start, Explorer and Notepad work |
 
 | Feature | |
 |---|:---:|
