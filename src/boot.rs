@@ -661,6 +661,9 @@ pub fn start(o: &Options) -> Result<Infallible> {
     if net {
         nt::adapter::find();
     }
+    if let Err(e) = nt::afd::user_namespace() {
+        gap!("the host gives no user namespace: {e}");
+    }
     let program = o.program.clone();
     kernel::run(move || {
         crate::nt::afd::prepare(net);

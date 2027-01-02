@@ -425,8 +425,6 @@ impl Layer {
             #[cfg(test)]
             steps: i32::MAX.into(),
         };
-        // The directory that Linux makes there. Nobody may read it.
-        let theirs = layer.work.join("work");
         // After a loss of power a copy may have only a part of the contents. What the image has counts then.
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
         let before = fs::read_to_string(&layer.running).ok();
@@ -440,9 +438,7 @@ impl Layer {
         layer.spares.store(fs::read_dir(&layer.work)?.filter_map(number).max().map_or(0, |n| n + 1), Relaxed);
         layer.join_names(&mut t)?;
         *layer.tree.write() = t;
-        if theirs.exists() {
-            fs::set_permissions(&theirs, Permissions::from_mode(0o700))?;
-        }
+        unlock_dirs(&layer.work)?;
         fs::remove_dir_all(&layer.work)?;
         fs::create_dir(&layer.work)?;
         wk_registry::write_file_atomic(&layer.running, boot.as_bytes())?;
@@ -789,6 +785,7 @@ impl Layer {
         if whole && done.is_ok() {
             self.follow_copies();
         }
+        note!("a copy of {image:?} with {} names: {done:?}", names.len());
         // If it has a name already, the next start goes on with it.
         if done.is_err() && fs::symlink_metadata(&new).is_ok_and(|m| m.nlink() == 1) {
             _ = self.step(|| fs::remove_file(&new));
@@ -809,12 +806,24 @@ impl Layer {
                 return Ok(all);
             }
         }
+        Ok(self.look_for_linked()?.of(id.1))
+    }
+
+    fn look_for_linked(&self) -> io::Result<Arc<Linked>> {
         let l = Arc::new(self.find_linked()?);
         if let Err(e) = l.write(&self.links) {
             gap!("the names of the image's files are not kept: {e}");
         }
         *self.linked.lock() = Some(l.clone());
-        Ok(l.of(id.1))
+        Ok(l)
+    }
+
+    /// Looks for files with several names before somebody needs to know them. Who cannot wait for the end of it
+    /// looks himself, and finds in the host's memory what was read until then.
+    pub fn look_ahead(&self) {
+        if self.linked.lock().is_none() && !self.links.exists() && let Err(e) = self.look_for_linked() {
+            gap!("the names of the image's files: {e}");
+        }
     }
 
     /// Takes a look at all files of the image. Their numbers are in the directories, so the host need not
@@ -1215,6 +1224,18 @@ impl Layer {
     }
 }
 
+/// An overlay of Linux leaves directories that nobody may read.
+fn unlock_dirs(dir: &Path) -> io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            fs::set_permissions(e.path(), Permissions::from_mode(0o700))?;
+            unlock_dirs(&e.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Has a name of the image not seen in a directory of `up`.
 fn mark(dir: &Path, name: &OsStr) -> io::Result<()> {
     let mark = with_mark(name);
@@ -1573,22 +1594,26 @@ mod tests {
 
     #[test]
     fn what_an_overlay_left_is_read() {
-        // In a directory that is on an overlay itself such a device cannot be made.
-        let place = Place::new_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target").as_ref(), "overlay");
-        let (up, work) = (place.0.join("changes/up"), place.0.join("changes/work/work"));
+        // In a directory that is on an overlay itself such a device cannot be made. This one is where cargo builds.
+        let place = Place::new_in(std::env::current_exe().unwrap().parent().unwrap(), "overlay");
+        let (up, work) = (place.0.join("changes/up"), place.0.join("changes/work/work/incompat/volatile"));
         fs::create_dir_all(up.join("dir")).unwrap();
         fs::create_dir_all(&work).unwrap();
-        fs::set_permissions(&work, Permissions::from_mode(0)).unwrap();
+        for dir in work.ancestors().take(3) {
+            fs::set_permissions(dir, Permissions::from_mode(0)).unwrap();
+        }
         fs::write(up.join("dir/new"), "").unwrap();
         fs::write(up.join("b"), "changed").unwrap();
         Host::named(up.join("dir")).set_attribute(c"user.overlay.opaque", b"y").unwrap();
         let gone = CString::new(up.join("a").as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mknod(gone.as_ptr(), libc::S_IFCHR, 0) }, 0);
+        if unsafe { libc::mknod(gone.as_ptr(), libc::S_IFCHR, 0) } != 0 {
+            return eprintln!("skipped: no such device can be made in {:?}: {}", place.0, io::Error::last_os_error());
+        }
         for _ in 0..2 {
             let l = place.layer();
             assert_eq!((names(&l, ""), names(&l, "dir")), (["b", "dir", "empty", "other"].map(String::from).into(), vec!["new".into()]));
         }
-        assert!(!work.exists());
+        assert_eq!(fs::read_dir(place.0.join("changes/work")).unwrap().count(), 0);
     }
 
     #[test]

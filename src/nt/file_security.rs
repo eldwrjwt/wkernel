@@ -251,7 +251,13 @@ pub fn get(f: &File) -> Option<Arc<Descriptor>> {
 /// Keeps a descriptor with the file. False if it is none that can have one.
 pub fn set(f: &File, d: &Descriptor) -> Result<bool> {
     let Some((at, m)) = place(f) else { return Ok(false) };
-    catalog::set_security(&at, &m, &d.write(ALL)).map_err(file::from_host)?;
+    let new = d.write(ALL);
+    let now = look(&at, || file::current(f).unwrap_or_default(), m.is_dir());
+    if now.get().and_then(Descriptor::parse).is_some_and(|d| d.write(ALL) == new) {
+        // To write it again would cost a copy of the file, if it is the image's.
+        return Ok(true);
+    }
+    catalog::set_security(&at, &m, &new).map_err(file::from_host)?;
     kernel().descriptors.forget();
     Ok(true)
 }

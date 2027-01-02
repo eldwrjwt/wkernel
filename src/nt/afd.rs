@@ -1570,6 +1570,37 @@ fn follow(net: &Net) {
     }
 }
 
+/// Has the right to make a network namespace, which the host gives to who is in a user namespace of his own.
+/// Its only user is the one there was. To be called before there is another thread.
+pub fn user_namespace() -> std::io::Result<()> {
+    let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if user == 0 {
+        // He has it, or it is no help.
+        return Ok(());
+    }
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write("/proc/self/uid_map", format!("{user} {user} 1"))?;
+    std::fs::write("/proc/self/gid_map", format!("{group} {group} 1"))
+}
+/// Gives up all that a user namespace allows but what has to do with the network, such as to write to files
+/// that are read-only.
+fn keep_network_only() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    const VERSION_3: u32 = 0x2008_0522;
+    // Ports below 1024, interfaces, and raw sockets.
+    let all = 1u32 << 10 | 1 << 12 | 1 << 13;
+    // What counts, what may count, and what programs started get; then the same for the numbers from 32.
+    let (head, sets) = ([VERSION_3, 0], [all, all, 0, 0, 0, 0]);
+    if unsafe { libc::syscall(libc::SYS_capset, head.as_ptr(), sets.as_ptr()) } != 0 {
+        gap!("the rights of the user namespace stay: {}", std::io::Error::last_os_error());
+    }
+}
+
 /// To be called by the first thread before there are others, whose namespace it decides.
 /// `reach`: guests may speak to other machines.
 pub fn prepare(reach: bool) {
@@ -1585,6 +1616,7 @@ pub fn prepare(reach: bool) {
             adapter::again();
         }
         let made = host_thread(1 << 20, || {
+            keep_network_only();
             let net = &kernel().net;
             let mut due = None;
             loop {
@@ -1639,7 +1671,9 @@ pub fn prepare(reach: bool) {
         net.nothing.store(nothing()?, Release);
         checked(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })
     };
-    match up() {
+    let up = up();
+    keep_network_only();
+    match up {
         Ok(fd) => {
             net.epoll.store(fd, Release);
             let host = net.host.load(Acquire);

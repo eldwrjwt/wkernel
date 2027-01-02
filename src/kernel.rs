@@ -1083,6 +1083,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
     let followed = main()?;
     end_when_asked();
     host_thread(1 << 20, crate::fs::settle_copies);
+    host_thread(1 << 20, crate::fs::look_ahead);
     host_thread(1 << 20, move || {
         loop {
             let mut status = 0;

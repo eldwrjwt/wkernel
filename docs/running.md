@@ -94,12 +94,14 @@ SIGTERM does not wait. Windows waits for each of them that does not answer: an e
 11 with a desktop took 36 s, 10 of them for its telemetry service, which can be left out with
 `--set 'SYSTEM\ControlSet001\Services\DiagTrack\Start=4'`.
 
-`boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`; it needs user namespaces. Paths
-in the options count from `STATE`. `wkernel` without arguments lists all options.
+`boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`: it starts `wkernel --root DIR --changes
+STATE`, and paths in the options count from `STATE`. Several systems can have the same `DIR` at once, each
+with a `STATE` of its own. Nothing else may change either directory meanwhile. A `STATE` from when `boot.sh`
+mounted an overlay of Linux can be used further.
 
-Without user namespaces `wkernel --root DIR --changes STATE` does the same itself. It can go on with what
-`boot.sh` left in `STATE`, but not the other way round. Nothing else may change either
-directory meanwhile.
+Sockets, also those of the loopback interface, need a network namespace. `wkernel` makes one, for which the
+host has to allow user namespaces; without them Windows starts, but has no network at all. `wkernel` without
+arguments lists all options.
 
 An image that was never started first runs its own setup. `--run` ends the system when its program
 ends; if the setup was not done by then, the next start shows only its message "Install Windows", and

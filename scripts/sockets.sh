@@ -12,16 +12,14 @@ for l in ws2_32 KernelBase ntdll; do
 done
 clang --target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe -c "$here/tests/guest/sockets.c" -o sockets.obj
 lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:sockets.exe sockets.obj ws2_32.lib KernelBase.lib ntdll.lib
-chmod -R u+rwX up work 2> /dev/null || :; rm -rf up work root; mkdir -p up work root
+rm -rf up; mkdir -p up/Windows/System32; cp "$terminal" up/Windows/System32/
+cp sockets.exe up/
 # The system libraries need a session, so the system starts and runs it on its terminal.
 run() {
-  sleep 90 | timeout -k 5 80 "$exe" ${OPTS:-} "$@" --root root 'C:\Windows\System32\smss.exe' 2>&1 | cat
+  sleep 90 | timeout -k 5 80 "$exe" ${OPTS:-} "$@" --root "$win/.." --changes . 'C:\Windows\System32\smss.exe' 2>&1 | cat
 }
-export -f run; export exe out win terminal
-# A working directory is good for one such mount only.
-start='rm -rf work && mkdir work && mount -t overlay overlay -o lowerdir="$win/..",upperdir=up,workdir=work,userxattr,volatile root &&
-  cp sockets.exe root/ && cp "$terminal" root/Windows/System32/'
-unshare -Urm bash -c "$start && run --run 'C:\\sockets.exe'" || true
+export -f run; export exe win
+run --run 'C:\sockets.exe' || true
 # The other machine is a namespace, connected to one that stands for this machine.
 cat > machines.py <<'E'
 import ctypes, fcntl, os, socket, ssl, struct, sys, threading, time
@@ -114,4 +112,5 @@ echo   %~3: %got% instead of %1
 set bad=1
 E
 sed -i 's/$/\r/' tls.cmd
-unshare -Urmn --kill-child bash -c "$start"' && cp tls.cmd good.pem old.pem root/ && mount --bind resolv.conf /etc/resolv.conf && { python3 -I machines.py & sleep 4; run --net --run "C:\\Windows\\System32\\cmd.exe /c C:\\sockets.exe net& C:\\tls.cmd"; kill %1; }' || true
+cp tls.cmd good.pem old.pem up/
+unshare -Urmn --kill-child bash -c 'mount --bind resolv.conf /etc/resolv.conf && { python3 -I machines.py & sleep 4; run --net --run "C:\\Windows\\System32\\cmd.exe /c C:\\sockets.exe net& C:\\tls.cmd"; kill %1; }' || true

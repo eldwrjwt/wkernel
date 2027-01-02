@@ -68,6 +68,19 @@ pub fn settle_copies() {
     }
 }
 
+/// Gets ready for changes to files with several names, when the host has nothing better to do.
+pub fn look_ahead() {
+    const IDLE: i32 = 3 << 13;
+    unsafe {
+        // Both are for the calling thread only.
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::syscall(libc::SYS_ioprio_set, 1, 0, IDLE);
+    }
+    if let Some(l) = LAYER.get() {
+        l.look_ahead();
+    }
+}
+
 /// To be called when the system ends and nothing more is written.
 pub fn end() {
     if let Some(l) = LAYER.get() {
@@ -106,8 +119,9 @@ fn in_index(all: &mut HashMap<Host, Index>, dir: &Host, name: &str) -> std::io::
         all.insert(dir.clone(), Index { stamp, sure, names });
     }
     let names = &all[dir].names;
-    let is_short = |p: &Host| name.contains('~') && catalog::short(p).eq_ignore_ascii_case(name);
-    Ok(names.get(&name.to_lowercase()).or_else(|| names.values().find(|n| is_short(&dir.join(n)))).cloned())
+    let is_short = |n: &&String| catalog::short(&dir.join(n)).eq_ignore_ascii_case(name);
+    let found = names.get(&name.to_lowercase());
+    Ok(found.or_else(|| name.contains('~').then(|| names.values().find(is_short))?).cloned())
 }
 
 /// The directory at the end of a path on the drive.
