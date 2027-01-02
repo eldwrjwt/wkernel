@@ -524,7 +524,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         // This reference is the running process's own; the first process drops it.
         let mut t = tables();
         let id = t.add(Object::Process(p.clone()), None);
-        let level = plan.token.state.lock().integrity;
+        let level = plan.token.state.lock().integrity();
         *t.security(id) = Some(crate::nt::security::of_subject("Process", 0, &plan.token, level));
         t.hold(id);
         let _ = p.id.set(id);
@@ -613,7 +613,7 @@ fn register(start: arch::Start, entry: u64, suspended: bool) -> Arc<Thread> {
         ..Default::default()
     });
     let token = me().token.lock().clone();
-    let level = token.state.lock().integrity;
+    let level = token.state.lock().integrity();
     let descriptor = crate::nt::security::of_subject("Thread", 0, &token, level);
     let mut g = tables();
     t.suspended.fetch_add(me().frozen.load(Acquire) * crate::nt::thread::FROZEN, AcqRel);

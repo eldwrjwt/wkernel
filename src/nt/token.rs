@@ -67,6 +67,8 @@ const SE_IMPERSONATE: u32 = 29;
 /// The level from which on a token is good for more than to look at it.
 const IMPERSONATION: u32 = 2;
 const DENY_ONLY: u32 = 0x10;
+/// The marks of the group that is the label.
+const LABEL: u32 = 0x60;
 /// The privileges that make a token an elevated one, by number.
 const ELEVATING: u64 = 0x11_2016_0684;
 
@@ -83,11 +85,10 @@ fn is_elevated((sid, attributes): &(Sid, u32)) -> bool {
         0x200, 0x204, 0x209, 0x1F2, 0x205, 0x206, 0x207, 0x208, 0x220, 0x223, 0x224, 0x225, 0x226, 0x227, 0x229, 0x22A,
         0x22C, 0x239, 0x72,
     ];
-    const INTEGRITY: u32 = 0x20;
     let subs = sid.get(8..).unwrap_or_default().as_chunks::<4>().0;
     let (Some(first), Some(last)) = (subs.first(), subs.last()) else { return false };
     // The SIDs of services and virtual accounts end in hashes.
-    attributes & (DENY_ONLY | INTEGRITY) == 0
+    attributes & (DENY_ONLY | LABEL) == 0
         && !(80..=111).contains(&u32::from_le_bytes(*first))
         && RIDS.contains(&u32::from_le_bytes(*last))
 }
@@ -101,11 +102,10 @@ pub struct Package {
 }
 #[derive(Clone)]
 pub struct State {
-    /// Groups with their attributes.
+    /// Groups with their attributes, and among them the label with the integrity.
     pub groups: Vec<(Sid, u32)>,
     /// Privileges by number, with their attributes.
     pub privileges: Vec<(u32, u32)>,
-    pub integrity: u32,
     pub session: u32,
     pub owner: Sid,
     pub group: Sid,
@@ -113,6 +113,42 @@ pub struct State {
     pub claims: Vec<Claim>,
     /// May drive the windows of processes with more integrity: screen readers, input methods.
     pub ui_access: bool,
+}
+
+fn is_label(g: &(Sid, u32)) -> bool {
+    g.1 & LABEL == LABEL
+}
+
+impl State {
+    /// Who has no label is trusted with nothing.
+    pub fn integrity(&self) -> u32 {
+        let label = self.groups.iter().find(|g| is_label(g));
+        label.and_then(|g| g.0.last_chunk::<4>()).map_or(0, |v| u32::from_le_bytes(*v))
+    }
+    pub fn set_integrity(&mut self, level: u32) {
+        let label = (sid(16, &[level]), LABEL);
+        match self.groups.iter_mut().find(|g| is_label(g)) {
+            Some(g) => *g = label,
+            None => self.groups.push(label),
+        }
+    }
+}
+
+/// The groups of a new token of `user`: nobody is in there twice or next to himself. The last one
+/// takes the place of one that goes.
+fn distinct(mut groups: Vec<(Sid, u32)>, user: &Sid) -> Result<Vec<(Sid, u32)>> {
+    if groups.iter().filter(|g| is_label(g)).count() > 1 {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut i = 0;
+    while i < groups.len() {
+        if groups[i].0 == *user || groups[..i].iter().any(|g| g.0 == groups[i].0) {
+            groups.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    Ok(groups)
 }
 
 impl Token {
@@ -132,7 +168,7 @@ impl Token {
     /// Whether threads of a process with the token `own` may act as this one.
     fn suits(&self, own: &Token) -> bool {
         const ANONYMOUS: u64 = 0x3E6;
-        let integrity = |t: &Token| t.state.lock().integrity;
+        let integrity = |t: &Token| t.state.lock().integrity();
         let confined = |t: &Token| t.package.as_ref().map(|p| p.sid.clone());
         self.level < IMPERSONATION
             || self.logon == ANONYMOUS
@@ -197,7 +233,7 @@ impl Token {
         for g in &mut s.groups {
             let admin = flags & LIMITED_USER != 0 && is_elevated(g);
             elevated |= admin;
-            if admin || off.contains(&g.0) {
+            if admin || off.contains(&g.0) && !is_label(g) {
                 g.1 = g.1 & !0xF | DENY_ONLY;
                 new.marks |= FILTERED;
                 if s.owner == g.0 {
@@ -334,9 +370,8 @@ impl Token {
             id: new_luid(),
             logon: 0x3E7,
             state: Mutex::new(State {
-                groups: vec![(admins.clone(), OWNER), (sid(1, &[0]), DEFAULT), (sid(5, &[11]), DEFAULT)],
+                groups: vec![(admins.clone(), OWNER), (sid(1, &[0]), DEFAULT), (sid(5, &[11]), DEFAULT), (sid(16, &[0x4000]), LABEL)],
                 privileges,
-                integrity: 0x4000,
                 session: 0,
                 dacl: acl(&[(&user, 0x1000_0000), (&admins, 0xA002_0000)]),
                 owner: admins,
@@ -363,7 +398,6 @@ impl Token {
         let state = State {
             groups: vec![],
             privileges: vec![],
-            integrity: 0,
             session,
             dacl: acl(&[(&user, 0x1000_0000)]),
             owner: user.clone(),
@@ -549,7 +583,7 @@ fn query_linked(t: &Token, buf: u64, len: u32, ret: u64) -> Result<Status> {
 pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
     let s = t.state.lock().clone();
     let b = Blob::default();
-    let level = sid(16, &[s.integrity]);
+    let level = sid(16, &[s.integrity()]);
     let pointed = |sid: &[u8]| {
         let mut b = Blob::default().q(buf + 8);
         b.0.extend(sid);
@@ -591,7 +625,7 @@ pub fn information(t: &Token, class: u32, buf: u64) -> Result<Vec<u8>> {
         18 => b.d(t.linked().map_or(1, |(_, full)| if full { 3 } else { 2 })),
         20 => b.d(t.is_elevated().into()),
         21 => b.d((t.marks & FILTERED != 0).into()),
-        25 => groups(b, buf, &[(level, 0x60)]),
+        25 => groups(b, buf, &[(level, LABEL)]),
         27 => b.d(1),
         // The SID of the logon, which only tokens of those who have logged on hold.
         28 => {
@@ -674,19 +708,13 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
             vm::bytes(p, vm::read::<u16>(p + 2) as usize)
         },
     };
-    let mut groups = read_groups(cx.a(7));
-    let integrity = groups
-        .iter()
-        .find(|g| g.1 & 0x20 != 0)
-        .and_then(|g| g.0.last_chunk::<4>())
-        .map_or(0x4000, |v| u32::from_le_bytes(*v));
-    groups.retain(|g| g.1 & 0x20 == 0);
+    let groups = distinct(read_groups(cx.a(7)), &user)?;
     let group = unsafe { read_sid(vm::read(cx.a(last + 1))) };
     let t = Token {
         id: new_luid(),
         logon: cx.at(4)?,
         user,
-        state: Mutex::new(State { groups, privileges, integrity, session: 0, owner, group, dacl, claims: vec![], ui_access: false }),
+        state: Mutex::new(State { groups, privileges, session: 0, owner, group, dacl, claims: vec![], ui_access: false }),
         kind: cx.d(3),
         level: 2,
         source: cx.at(last + 3)?,
@@ -737,7 +765,7 @@ fn confine(cx: &mut Cx) -> Result<Status> {
     {
         // What the app makes is the app's too, such as its own process.
         let mut s = new.state.lock();
-        s.integrity = LOW;
+        s.set_integrity(LOW);
         s.dacl = super::security::with(&s.dacl, &sid, 1 << 28);
     }
     cx.put(0, publish(new, cx.d(2), &Attributes::read(cx.a(3)))?);
@@ -776,10 +804,10 @@ pub const TABLE: &[(&str, Handler)] = &[
             25 => {
                 let s = read_sid(v);
                 let level = u32::from_le_bytes(*s.last_chunk::<4>().ok_or(INVALID_PARAMETER)?);
-                if level > t.state.lock().integrity {
+                if level > t.state.lock().integrity() {
                     demand_system()?;
                 }
-                t.state.lock().integrity = level;
+                t.state.lock().set_integrity(level);
             }
             17 => t.origin.store(v, Relaxed),
             26 if cx.d(3) != 4 => return Err(INFO_LENGTH_MISMATCH),
@@ -869,7 +897,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         }
         for (sid, a) in changes {
             match s.groups.iter_mut().find(|g| g.0 == sid) {
-                Some(g) if (g.1 ^ a) & ENABLED != 0 && g.1 & MANDATORY == 0 => {
+                Some(g) if (g.1 ^ a) & ENABLED != 0 && g.1 & MANDATORY == 0 && !is_label(g) => {
                     old.push(g.clone());
                     g.1 ^= ENABLED;
                 }
@@ -992,9 +1020,9 @@ mod tests {
         let s = new.state.lock().clone();
         assert_eq!(s.groups, [(admins, 0x10), (users.clone(), 7)]);
         assert_eq!(s.privileges.iter().map(|p| p.0).collect::<Vec<_>>(), [19, 23, 25, 33, 34]);
-        assert_eq!((s.owner, new.marks & FILTERED), (user, FILTERED));
         // Who asks for the token sets its level.
-        assert_eq!(s.integrity, t.state.lock().integrity);
+        assert_eq!(s.integrity(), t.state.lock().integrity());
+        assert_eq!((s.owner, new.marks & FILTERED), (user, FILTERED));
         assert!(!new.is_elevated() && !t.equals(&new) && new.equals(&new.copy(2, 1)));
         // Without such a group only the strongest privileges go.
         t.state.lock().groups = vec![(users, 7)];
@@ -1002,10 +1030,31 @@ mod tests {
         assert!(s.privileges.iter().all(|p| !among(ELEVATING, p.0)) && s.privileges.len() == 21);
     }
 
+    #[test]
+    fn groups_of_a_new_token_are_distinct() {
+        // As Windows 11 answers.
+        let (user, users, all) = (sid(5, &[21, 1, 2, 3, 1000]), sid(5, &[32, 545]), sid(1, &[0]));
+        let label = (sid(16, &[0x2000]), LABEL);
+        let of = |g: &[(&Sid, u32)]| distinct(g.iter().map(|g| (g.0.clone(), g.1)).collect(), &user);
+        let all_of_it = [(&user, 7), (&users, 7), (&label.0, LABEL), (&users, 0xF), (&all, 7)];
+        assert_eq!(of(&all_of_it), Ok(vec![(all.clone(), 7), (users.clone(), 7), label.clone()]));
+        assert_eq!(of(&[(&users, 0), (&all, 7), (&users, 0xF)]), Ok(vec![(users.clone(), 0), (all.clone(), 7)]));
+        assert_eq!(of(&[(&label.0, LABEL), (&users, 7), (&label.0, LABEL)]), Err(INVALID_PARAMETER));
+        // A label without all of its marks is none, and a level that is set goes where the label is.
+        let mut s = Token::system().state.lock().clone();
+        s.groups = vec![(sid(16, &[0x3000]), 0x20), (users.clone(), 7)];
+        assert_eq!(s.integrity(), 0);
+        s.groups = vec![label, (users, 7)];
+        s.set_integrity(0x3000);
+        assert_eq!((s.integrity(), &s.groups[0], s.groups.len()), (0x3000, &(sid(16, &[0x3000]), LABEL), 2));
+    }
+
     fn of_user(logon: u64, integrity: u32) -> Token {
         let t = Token { user: sid(5, &[21, 1, 2, 3, 1001]), logon, ..Token::system() };
-        let state = t.state.lock().clone();
-        *t.state.lock() = State { integrity, privileges: vec![(23, 3)], ..state };
+        let mut s = t.state.lock();
+        s.set_integrity(integrity);
+        s.privileges = vec![(23, 3)];
+        drop(s);
         t
     }
     #[test]

@@ -59,7 +59,7 @@ static void say(const char *f, U64 a, U64 b, U64 c) {
 static void check(int line, U64 got, U64 want) { if (got != want) { bad++; say("line %llu: %llx, not %llx\n", line, got, want); } }
 #define IS(a, b) check(__LINE__, (U32)(a), (U32)(b))
 
-static U32 system[] = {0x101, 0x05000000, 18}, user[] = {0x501, 0x05000000, 21, 1, 2, 3, 1001}, everyone[] = {0x101, 0x01000000, 0};
+static U32 system[] = {0x101, 0x05000000, 18}, user[] = {0x501, 0x05000000, 21, 1, 2, 3, 1001}, everyone[] = {0x101, 0x01000000, 0}, users[] = {0x201, 0x05000000, 32, 545};
 static U32 medium[] = {0x101, 0x10000000, 0x2000}, high[] = {0x101, 0x10000000, 0x3000}, low[] = {0x101, 0x10000000, 0x1000};
 static QOS full = {12, 2, 0, 0}; static OA plain = {48, 0, 0, 0, 0, &full};
 
@@ -68,6 +68,25 @@ static NT make(H *token, U32 kind, U32 *sid, U64 logon) {
   static RIGHTS rights = {1, {{23, 0, 3}}}; static char source[16] = "test";
   WHO who = {sid, 0}; void *owner = sid, *acl = 0; U64 never = ~0ull >> 1;
   return NtCreateToken(token, ALL, &plain, kind, &logon, &never, &who, &groups, &rights, &owner, &owner, &acl, source);
+}
+// The groups of a token made with these, by what each begins and ends with.
+typedef struct { U32 *sid; U32 marks; } GROUP;
+static NT groups(GROUP *of, U32 count, GROUP *then, U32 left) {
+  static U64 in[20], b[100]; static RIGHTS none; static char source[16] = "test"; H t; U32 n;
+  WHO who = {user, 0}; void *owner = user, *acl = 0; U64 logon = 77, never = ~0ull >> 1;
+  in[0] = count; for (U32 i = 0; i < count; i++) { in[1 + 2 * i] = (U64)of[i].sid; in[2 + 2 * i] = of[i].marks; }
+  NT e = NtCreateToken(&t, ALL, &plain, 1, &logon, &never, &who, in, &none, &owner, &owner, &acl, source); if (e) return e;
+  IS(NtQueryInformationToken(t, 2, b, sizeof b, &n), 0); IS(b[0], left);
+  for (U32 i = 0; i < left && i < b[0]; i++) { U32 *sid = (U32 *)b[1 + 2 * i], last = *(unsigned char *)((char *)then[i].sid + 1) + 1; IS(sid[1], then[i].sid[1]); IS(sid[last], then[i].sid[last]); IS(b[2 + 2 * i], then[i].marks); }
+  NtClose(t); return 0;
+}
+#define GROUPS(...) (GROUP[]){__VA_ARGS__}, sizeof (GROUP[]){__VA_ARGS__} / sizeof(GROUP)
+static void distinct(void) {
+  // Nobody is in there twice, where the first counts, or is a group of himself. The last fills the gap.
+  IS(groups(GROUPS({users, 0}, {everyone, 7}, {users, 15}), GROUPS({users, 0}, {everyone, 7})), 0);
+  IS(groups(GROUPS({user, 7}, {users, 7}, {medium, 0x60}, {users, 7}, {everyone, 7}), GROUPS({everyone, 7}, {users, 7}, {medium, 0x60})), 0);
+  // The label is one of them, and only one.
+  IS(groups(GROUPS({medium, 0x60}, {users, 7}, {high, 0x60}), GROUPS({users, 7})), 0xC000000D);
 }
 static NT act(H token) { return NtSetInformationThread(HERE, 5, &token, 8); }
 static NT integrity(H token, U32 *sid) { WHO w = {sid, 0x60}; return NtSetInformationToken(token, INTEGRITY, &w, 16); }
@@ -165,6 +184,7 @@ void start(void) {
   char was; IS(make(&as, 2, user, 77), 0xC0000061);
   IS(RtlAdjustPrivilege(2, 1, 0, &was), 0); IS(was, 0);
   IS(make(&as, 3, user, 77), BAD_TYPE);
+  distinct();
   IS(make(&as, 2, user, 77), 0); IS(make(&primary, 1, user, 77), 0);
   IS(act(primary), BAD_TYPE); IS(act(as), 0); IS(level(), 2);
   plainly(as);

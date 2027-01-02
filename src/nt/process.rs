@@ -660,7 +660,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         let given = Attributes::read(cx.a(i)).security;
         if given != 0 {
             let token = p.token.lock().clone();
-            let level = token.state.lock().integrity;
+            let level = token.state.lock().integrity();
             let d = super::security::of_subject(kind, given, &token, level);
             *tables().security(*id.unwrap()) = Some(d);
         }

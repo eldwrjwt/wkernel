@@ -282,7 +282,7 @@ fn label(kind: &str, token: &Token, level: u32) -> Option<Vec<u8>> {
     const LABEL: u8 = 0x11;
     const NO_WRITE_UP: u32 = 1;
     const NO_READ_UP: u32 = 2;
-    let own = token.state.lock().integrity;
+    let own = token.state.lock().integrity();
     let (level, policy) = match kind {
         "Process" | "Thread" => (level, NO_WRITE_UP | NO_READ_UP),
         "Token" => (own, NO_WRITE_UP),
@@ -542,7 +542,7 @@ fn judge(t: &mut Tables, id: ObjId, want: u32, token: &Token) -> Result<u32> {
     let subject = matches!(kind, "Process" | "Thread");
     let mut r = match of_any(t, id) {
         // The privilege is of no use to who is below high integrity.
-        Some(_) if subject && token.has(SE_DEBUG) && token.state.lock().integrity >= HIGH => all,
+        Some(_) if subject && token.has(SE_DEBUG) && token.state.lock().integrity() >= HIGH => all,
         Some(d) => super::access::granted(&d, token, want, &map)?,
         None => all,
     };
@@ -769,7 +769,7 @@ mod tests {
         let other = Token { user: sid(5, &[21, 1, 2, 3, 1001]), ..Token::system() };
         other.state.lock().groups.clear();
         assert_eq!(may(&other, 0x1000), Err(ACCESS_DENIED));
-        user.state.lock().integrity = 0x1000;
+        user.state.lock().set_integrity(0x1000);
         assert_eq!((may(&user, 0x1000), may(&user, 0x10), may(&user, 0x20)), (Ok(0x1000), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
     }
 
@@ -882,7 +882,7 @@ mod tests {
     fn what_low_ones_make_is_low() {
         let t = Token::system();
         assert!(complete(Descriptor::default(), "Event", false, None, &t, 0).sacl.is_none());
-        t.state.lock().integrity = 0x1000;
+        t.state.lock().set_integrity(0x1000);
         let d = complete(Descriptor::default(), "Event", false, None, &t, 0);
         assert_eq!(entries(d.sacl.as_ref().unwrap())[0].2[12..], 0x1000u32.to_le_bytes());
         // A label that is given stays alone.

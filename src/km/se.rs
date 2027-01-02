@@ -219,7 +219,7 @@ exports! { TABLE:
             return SUCCESS;
         }
         if class == 25 {
-            unsafe { out.cast::<u32>().write(t.state.lock().integrity) };
+            unsafe { out.cast::<u32>().write(t.state.lock().integrity()) };
             return SUCCESS;
         }
         let p = super::ex::zeroed(b.len() as u64);

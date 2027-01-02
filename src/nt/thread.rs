@@ -804,7 +804,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         }
     }
     let a = Attributes::read(cx.a(2));
-    let (own, level) = (super::token::effective(), p.token.lock().state.lock().integrity);
+    let (own, level) = (super::token::effective(), p.token.lock().state.lock().integrity());
     let descriptor = super::security::of_subject("Thread", a.security, &own, level);
     let h = {
         let mut g = tables();

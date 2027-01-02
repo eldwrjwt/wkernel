@@ -120,10 +120,10 @@ unsafe fn check((owner, sacl, dacl): Parts, me: Option<&[u8]>, t: &Token, want: 
     }
     let relabels = if privileged(SE_RELABEL) { WRITE_OWNER } else { 0 };
     // What an app container may do is for the entries of its own to say, so that it counts as medium.
-    let integrity = if t.package.is_some() { s.integrity.max(MEDIUM) } else { s.integrity };
+    let integrity = if t.package.is_some() { s.integrity().max(MEDIUM) } else { s.integrity() };
     let left = unsafe { left_by_label(sacl, integrity, map) } | relabels | granted;
     if want & !left != 0 {
-        note!("refused: integrity {:#x} leaves {left:#x} of {want:#x}", s.integrity);
+        note!("refused: integrity {:#x} leaves {left:#x} of {want:#x}", s.integrity());
         return Err(ACCESS_DENIED);
     }
     if dacl == 0 && t.package.is_some() {
@@ -323,7 +323,7 @@ mod tests {
         let map = [1, 2, 4, 0xF_0007];
         let at = |integrity| {
             let t = Token::system();
-            t.state.lock().integrity = integrity;
+            t.state.lock().set_integrity(integrity);
             t
         };
         let (low, medium, high) = (at(0x1000), at(0x2000), at(0x3000));
@@ -349,7 +349,7 @@ mod tests {
         let map = [0x2_0001, 0x2_0002, 0x2_0004, all];
         let token = |package| {
             let t = Token { package, ..Token::system() };
-            t.state.lock().integrity = 0x1000;
+            t.state.lock().set_integrity(0x1000);
             t.state.lock().privileges.clear();
             t
         };
