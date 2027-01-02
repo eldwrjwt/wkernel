@@ -9,6 +9,7 @@ use super::{
     sync, thread, usage,
 };
 use crate::{
+    km,
     kernel::{Process, host_thread, kernel, me, new_id},
     ob::{self, ObjId, Object, Tables, tables},
     status::*,
@@ -159,6 +160,13 @@ impl State {
     }
 }
 
+impl Job {
+    /// What its processes may not do with windows, as JOB_OBJECT_UILIMIT numbers it.
+    pub fn restricts(&self) -> u32 {
+        self.0.lock().ui
+    }
+}
+
 fn of(t: &mut Tables, id: ObjId) -> Arc<Job> {
     match t.object(id) {
         Object::Job(j) => j.clone(),
@@ -175,6 +183,23 @@ fn chain(t: &mut Tables, id: ObjId) -> Vec<(ObjId, Arc<Job>)> {
         all.push((id, j));
     }
     all
+}
+/// The jobs that a process is in, from the inside, and what each does not let it do with windows.
+pub fn restricting(t: &mut Tables, p: &Process) -> Vec<(ObjId, u32)> {
+    let Some(id) = *p.job.lock() else { return vec![] };
+    chain(t, id).iter().map(|(id, j)| (*id, j.restricts())).collect()
+}
+/// Has a job restrict from now on what its processes do with windows.
+pub fn restrict(id: ObjId, ui: u32) -> Result<()> {
+    if ui & !0x1FF != 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let (old, body) = {
+        let mut t = tables();
+        let old = std::mem::replace(&mut of(&mut t, id).0.lock().ui, ui);
+        (old, t.body(id))
+    };
+    if old | ui != 0 { km::tell_job(body, km::RESTRICTS, ui.into()) } else { Ok(()) }
 }
 fn tell(t: &mut Tables, j: &Job, what: u64, pid: u32) {
     let (port, told) = {
@@ -535,8 +560,14 @@ fn set(cx: &mut Cx) -> Result<Status> {
     }
     match class {
         4 => {
-            let ui = cx.at(2)?;
-            j.0.lock().ui = ui;
+            let ui: u32 = cx.at(2)?;
+            let held = {
+                let mut t = tables();
+                let id = target(&mut t, cx.a(0), rights::NONE)?;
+                t.hold(id);
+                Held(id)
+            };
+            restrict(held.0, ui)?;
         }
         21 => {
             let on = cx.at::<u8>(2)? != 0;
@@ -668,6 +699,13 @@ pub const TABLE: &[(&str, Handler)] = &[
         let mut t = tables();
         let id = target(&mut t, cx.a(0), right::ASSIGN_PROCESS)?;
         join(&mut t, &p, id)?;
+        if let Some((id, _)) = restricting(&mut t, &p).into_iter().find(|j| j.1 != 0) {
+            t.hold(id);
+            let (job, process) = (t.body(id), t.body(*p.id.get().unwrap()));
+            drop(t);
+            let _held = Held(id);
+            km::tell_job(job, km::JOINED, process)?;
+        }
         Ok(SUCCESS)
     }),
     ("NtTerminateJobObject", |cx| {

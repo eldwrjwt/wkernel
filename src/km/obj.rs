@@ -3,7 +3,10 @@
 use super::{Out as _, exports, image, ps::callout, state};
 use crate::{
     kernel::me,
-    nt::{Attributes, put},
+    nt::{
+        Attributes, put,
+        security::{self, Descriptor},
+    },
     ob::{self, Handle, News, ObjId, Object, Why, tables},
     status::*,
     vm,
@@ -53,18 +56,47 @@ fn kind(t: u64) -> Option<&'static str> {
     types.iter().find(|e| *e.1 == t).map(|e| *e.0)
 }
 
+/// GENERIC_MAPPING in the OBJECT_TYPE_INITIALIZER of a driver's type.
+pub fn mapping(kind: &str) -> Option<[u32; 4]> {
+    let t = state().types.lock().get(kind).copied()?;
+    Some(unsafe { vm::read::<[u32; 4]>(t + INFO + 0xC) }).filter(|m| m[3] != 0)
+}
+
 /// The rights that a handle gets, with the generic ones and MAXIMUM_ALLOWED spelled out as the
-/// driver that made the type wants it. Access is not restricted yet.
+/// driver that made the type wants it.
 fn granted(kind: &str, access: u32) -> u32 {
     const MAXIMUM: u32 = 1 << 25;
-    let Some(t) = state().types.lock().get(kind).copied() else { return access };
-    // GENERIC_MAPPING in the OBJECT_TYPE_INITIALIZER
-    let map: [u32; 4] = unsafe { vm::read(t + INFO + 0xC) };
-    if map[3] == 0 {
-        return access;
-    }
+    let Some(map) = mapping(kind) else { return access };
     let all = if access & MAXIMUM != 0 { 1 << 28 } else { 0 };
     crate::nt::access::specific(access & !MAXIMUM | all, &map)
+}
+
+/// What the caller may do with an object that he opens, if a driver does not open it for itself.
+fn admitted(p: u64, access: u32, mode: u8) -> Result<u32> {
+    if mode == 0 {
+        return Ok(access);
+    }
+    let mut t = tables();
+    let id = t.by_body(p).ok_or(INVALID_PARAMETER)?;
+    security::admit(&mut t, id, access)
+}
+
+/// The same for what an ACCESS_STATE still wants besides what was granted, as which it then counts.
+unsafe fn admitted_by(p: u64, s: *mut [u64; 20], mode: u8) -> Result<u32> {
+    let [left, before] = unsafe { vm::read::<[u32; 2]>(&raw const (*s)[2] as u64) };
+    let more = if left == 0 && before != 0 { 0 } else { admitted(p, left, mode)? };
+    unsafe { vm::write(&raw mut (*s)[2] as u64, [0, before | more]) };
+    Ok(before | more)
+}
+
+/// A descriptor as drivers see it, in memory of its own. 0 for none.
+fn shown(d: Option<&Descriptor>) -> u64 {
+    d.map_or(0, |d| {
+        let b = d.write(0x1FF);
+        let p = super::ex::allocate(b.len() as u64, false);
+        unsafe { vm::store(p, &b) };
+        p
+    })
 }
 
 /// Who calls in the name of a program must have the rights `access`.
@@ -115,22 +147,22 @@ fn release(p: u64) -> u64 {
 
 /// Gives an object its name and makes a handle to it, which takes over the reference of whoever
 /// created it. Without a handle that reference stays with the creator.
-fn insert(p: u64, access: u32, handle: *mut u64) -> Status {
+fn insert(p: u64, access: u32, handle: *mut u64) -> Result<Status> {
     let of = |p| {
         let mut t = tables();
         t.by_body(p).map(|id| (id, t.object(id).kind()))
     };
-    let Some((id, kind)) = of(p) else { return INVALID_PARAMETER };
+    let Some((id, kind)) = of(p) else { return Err(INVALID_PARAMETER) };
     let access = granted(kind, access);
     let mut t = tables();
-    let flags = t.inserting(id);
+    let flags = t.inserting(id, kind)?;
     if handle.is_null() {
-        return SUCCESS;
+        return Ok(SUCCESS);
     }
     let made = ob::hand(t, ob::holder(), Handle { id, access, flags }, Why::Create);
     tables().unref(id);
     super::tidy(false);
-    handed(made, handle)
+    Ok(handed(made, handle))
 }
 
 fn handed(made: Result<u64>, out: *mut u64) -> Status {
@@ -194,14 +226,15 @@ exports! { TABLE:
         r
     }
 
-    ObCreateObject(_probe: u8, ty: u64, oa: u64, _mode: u8, _parse: u64, size: u32, _paged: u32, _nonpaged: u32, out: *mut u64) -> Status {
+    ObCreateObject(_probe: u8, ty: u64, oa: u64, mode: u8, _parse: u64, size: u32, _paged: u32, _nonpaged: u32, out: *mut u64) -> Status {
         let Some(kind) = kind(ty) else { return INVALID_PARAMETER };
         let a = Attributes::read(oa);
         let name = match a.full() { Ok(n) => n, Err(e) => return e };
         note!("new {kind} {name:?} of {size:#x} bytes, attributes {:#x}", a.flags);
         let mut t = tables();
         let id = t.add(Object::Driver(kind), None);
-        t.prepare(id, size.into(), name, a.flags);
+        t.prepare(id, size.into(), name, a.flags, mode == 0);
+        *t.security(id) = (a.security != 0).then(|| unsafe { Descriptor::read(a.security) }.into());
         let b = t.body(id);
         unsafe { out.put(b) };
         SUCCESS
@@ -210,12 +243,12 @@ exports! { TABLE:
         // References for the caller besides the handle's, and the object they are to.
         for _ in 0..refs { hold(p); }
         if refs != 0 { put(new as u64, p); }
-        let r = insert(p, access, handle);
+        let r = insert(p, access, handle).unwrap_or_else(|e| e);
         if r != SUCCESS { for _ in 0..refs { release(p); } }
         r
     }
-    ObOpenObjectByPointer(p: u64, flags: u32, _state: u64, access: u32, ty: u64, _mode: u8, out: *mut u64) -> Status {
-        let access = granted(kind(ty).unwrap_or_default(), access);
+    ObOpenObjectByPointer(p: u64, flags: u32, _state: u64, access: u32, ty: u64, mode: u8, out: *mut u64) -> Status {
+        let access = match admitted(p, access, mode) { Ok(a) => granted(kind(ty).unwrap_or_default(), a), Err(e) => return e };
         let t = tables();
         let Some(id) = t.by_body(p) else { return INVALID_PARAMETER };
         let made = ob::hand(t, ob::holder(), Handle { id, access, flags: flags & (ob::INHERIT | ob::KERNEL) }, Why::Open);
@@ -295,13 +328,15 @@ exports! { TABLE:
             Err(e) => { note!("no object {name}: {e:#x}"); e }
         }
     }
-    ObReferenceObjectByName(name: u64, _flags: u32, _state: u64, _access: u32, ty: u64, _mode: u8, _parse: u64, out: *mut u64) -> Status {
+    ObReferenceObjectByName(name: u64, _flags: u32, _state: u64, access: u32, ty: u64, mode: u8, _parse: u64, out: *mut u64) -> Status {
         let name = crate::nt::ustr(name);
         let mut t = tables();
         let Some(id) = t.lookup(&t.follow(&name, true)) else { note!("no object {name}"); return OBJECT_NAME_NOT_FOUND };
         if kind(ty).is_some_and(|k| k != t.object(id).kind()) { return OBJECT_TYPE_MISMATCH }
         t.hold(id);
         let b = t.body(id);
+        drop(t);
+        if let Err(e) = admitted(b, access, mode) { release(b); return e }
         unsafe { out.put(b) };
         SUCCESS
     }
@@ -324,11 +359,59 @@ exports! { TABLE:
     ObIsKernelHandle(h: u64, _mode: u8) -> u8 { (h as i64 >> 31 == -1 && (h as i64) < -2).into() }
     ObQueryNameInfo(p: u64) -> u64 { label(p) }
 
-    // Access is not restricted yet.
-    ObCheckObjectAccess(_p: u64, _state: u64, _held: u8, _mode: u8, status: *mut Status) -> u8 { unsafe { status.put(0) }; 1 }
-    ObCheckCreateObjectAccess(_p: u64, _access: u32, _state: u64, _name: u64, _held: u8, _mode: u8, status: *mut Status) -> u8 {
-        unsafe { status.put(0) };
-        1
+    ObCheckObjectAccess(p: u64, state: *mut [u64; 20], _held: u8, mode: u8, status: *mut Status) -> u8 {
+        let r = unsafe { admitted_by(p, state, mode) };
+        unsafe { status.put(r.err().unwrap_or(SUCCESS)) };
+        r.is_ok().into()
+    }
+    // What is opened may be made in `p`.
+    ObCheckCreateObjectAccess(p: u64, access: u32, _state: u64, _name: u64, _held: u8, mode: u8, status: *mut Status) -> u8 {
+        let r = admitted(p, access, mode);
+        unsafe { status.put(r.err().unwrap_or(SUCCESS)) };
+        r.is_ok().into()
+    }
+    ObGetObjectSecurity(p: u64, sd: *mut u64, allocated: *mut u8) -> Status {
+        let d = {
+            let mut t = tables();
+            t.by_body(p).and_then(|id| security::of_id(&mut t, id))
+        };
+        unsafe { sd.put(shown(d.as_deref())); allocated.put(d.is_some().into()) };
+        SUCCESS
+    }
+    ObReleaseObjectSecurity(sd: u64, allocated: u8) { if allocated != 0 { super::ex::free(sd) } }
+    ObAssignSecurity(state: *const [u64; 20], parent: u64, p: u64, ty: u64) -> Status {
+        let s = unsafe { &*state };
+        let Some(t) = super::se::subject(&raw const s[4] as u64) else { return NO_TOKEN };
+        let parent = (parent != 0).then(|| unsafe { Descriptor::read(parent) });
+        let d = security::of_child(kind(ty).unwrap_or_default(), s[8], parent.as_ref(), false, &t);
+        let mut t = tables();
+        let Some(id) = t.by_body(p) else { return INVALID_PARAMETER };
+        *t.security(id) = Some(d.into());
+        SUCCESS
+    }
+    // Only win32k asks for it, for its window stations. The caller frees what it gets.
+    SeAssignSecurity(parent: u64, sd: u64, out: *mut u64, container: u8, context: u64, _mapping: u64, _pool: u32) -> Status {
+        let Some(t) = super::se::subject(context) else { return NO_TOKEN };
+        let parent = (parent != 0).then(|| unsafe { Descriptor::read(parent) });
+        let d = security::of_child("WindowStation", sd, parent.as_ref(), container != 0, &t);
+        unsafe { out.put(shown(Some(&d))) };
+        SUCCESS
+    }
+    SeDeassignSecurity(p: *mut u64) -> Status {
+        unsafe { super::ex::free(p.read()); p.put(0) };
+        SUCCESS
+    }
+    // `_at` is where Windows keeps the pointer to it, in front of the object.
+    ObSetSecurityDescriptorInfo(p: u64, info: *const u32, sd: u64, _at: u64, _pool: u32, _mapping: u64) -> Status {
+        ObSetSecurityObjectByPointer(p, unsafe { info.read() }, sd)
+    }
+    ObSetSecurityObjectByPointer(p: u64, info: u32, sd: u64) -> Status {
+        let mut t = tables();
+        let Some(id) = t.by_body(p) else { return INVALID_PARAMETER };
+        let mut d = security::of_id(&mut t, id).map_or_else(Descriptor::default, |d| (*d).clone());
+        d.change(unsafe { Descriptor::read(sd) }, info, t.object(id).kind());
+        *t.security(id) = Some(d.into());
+        SUCCESS
     }
     ObDeleteCapturedInsertInfo(_p: u64) {}
 }
@@ -382,6 +465,7 @@ pub fn tell(n: News, behalf: Option<ObjId>) {
                 Some(k) => {
                     callout(k[3], &mut [0, 0, body, 0, 0, 0, 0, 0]);
                 }
+                None if kind == "Job" => _ = super::ps::job(body, super::ps::DELETED, 0),
                 None => {
                     if let Some(f) = routine(kind, DELETE) {
                         super::enter(f, [body, 0, 0, 0]);
@@ -435,21 +519,38 @@ fn parse(name: &str, a: &Attributes, ty: u64, access: u32, mode: u8, context: u6
         let ends = path.match_indices('\\').map(|m| m.0).skip(1).chain([path.len()]);
         let found = ends.filter_map(|e| Some((t.lookup(path.get(..e)?)?, path[e..].to_string()))).collect::<Vec<_>>();
         let (id, rest) = found.into_iter().find(|f| t.object(f.0).kind() == "WindowStation")?;
+        if let Err(e) = security::pass(&mut t, &path[..path.len() - rest.len()], "", None) {
+            return Some(Err(e));
+        }
         (t.body(id), rest)
     };
     let w: Vec<u16> = rest.encode_utf16().chain([0]).collect();
     let n = 2 * (w.len() - 1) as u64;
     let left = [n | (n + 2) << 16, w.as_ptr() as u64];
     let mut state = super::se::access_state(access);
+    state[8] = a.security;
     let mut found = 0u64;
     let r = callout(15, &mut [
         0, 0, station, ty, state.as_ptr() as u64, mode as u64 | (a.flags as u64) << 32, left.as_ptr() as u64,
         left.as_ptr() as u64, context, a.quality, &raw mut found as u64, 0,
     ]);
+    // With what to make one the answer for one that was there is OBJECT_NAME_EXISTS. Who makes it may do all with it.
+    let made = context != 0 && r == SUCCESS;
+    let may = match found {
+        0 => Ok(0),
+        _ if made => Ok(access),
+        _ => unsafe { admitted_by(found, state.as_mut_ptr().cast(), mode) },
+    };
     super::se::SeDeleteAccessState(state.as_mut_ptr().cast());
     note!("{rest:?} in the window station: {r:#x} {found:#x}");
     if r as i32 >= 0 && found != 0 {
-        let access = granted(kind(ty).unwrap_or_default(), access);
+        let access = match may {
+            Ok(a) => granted(kind(ty).unwrap_or_default(), a),
+            Err(e) => {
+                release(found);
+                return Some(Err(e));
+            }
+        };
         let t = tables();
         let Some(id) = t.by_body(found) else { return Some(Err(OBJECT_TYPE_MISMATCH)) };
         let h = ob::hand(t, ob::holder(), Handle { id, access, flags: a.handle() }, Why::Open);

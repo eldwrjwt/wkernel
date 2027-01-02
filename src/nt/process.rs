@@ -228,6 +228,10 @@ pub const TABLE: &[(&str, Handler)] = &[
                 crate::km::session_changed(&p);
             }
             0x53 if cx.a(0) as i64 == -1 && super::hybrid::translates() => super::hybrid::code_writes(cx.a(2), cx.d(3), false)?,
+            52 => {
+                let [policy, flags]: [u32; 2] = cx.at(2)?;
+                gap!("policy {policy} with {flags:#x} does not hold in {}", p.path);
+            }
             c => note!("process information class {c:#x} is ignored"),
         }
         Ok(SUCCESS)
@@ -350,7 +354,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // Priorities of I/O and memory.
         33 => b.d(2),
         39 => b.d(5),
-        // Mitigation policy: none is on.
+        // Mitigation policy: none is on, whatever was set.
         52 => {
             let p: u32 = unsafe { read(buf) };
             b.d(p).d(0)
@@ -605,6 +609,9 @@ fn create(cx: &mut Cx) -> Result<Status> {
                 17 => protection = value as u8,
                 19 => jobs = (0..size / 8).map(|i| unsafe { read(value + 8 * i) }).collect(),
                 28 => machine = Some(value as u16),
+                // Policies, whether it may start others, what all apps may have, which calls for windows
+                // it may make, and names of its own.
+                a @ (16 | 20..=22 | 24) => gap!("limit {a} for a new process, {value:#x}+{size:#x}, does not hold"),
                 a => note!("process attribute {a} {value:#x}+{size:#x}"),
             }
             at += 32;

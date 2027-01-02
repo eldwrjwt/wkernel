@@ -755,6 +755,7 @@ pub fn guest_thread(t: Arc<Thread>, start: arch::Start) {
     crate::stack::run(move || begin(t, start))
 }
 fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
+    crate::trap::take_stack();
     become_thread(&t);
     // Drivers hear of its end, even if it ends before the guest sees it.
     arch::set_teb(start.teb);

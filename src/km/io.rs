@@ -329,7 +329,7 @@ exports! { TABLE:
         let mut t = tables();
         if path.as_ref().is_some_and(|n| t.lookup(n).is_some()) { return OBJECT_NAME_COLLISION }
         let id = t.add(Object::Driver("Device"), path.as_deref());
-        t.prepare(id, device::LENGTH + u64::from(extra), None, 0);
+        t.prepare(id, device::LENGTH + u64::from(extra), None, 0, true);
         let d = t.body(id);
         drop(t);
         set(d, 0, [3u16, (device::LENGTH + u64::from(extra)) as u16]);
@@ -384,7 +384,7 @@ exports! { TABLE:
         // A FILE_OBJECT that knows its device.
         let mut t = tables();
         let id = t.add(Object::Driver("File"), None);
-        t.prepare(id, 0x100, None, 0);
+        t.prepare(id, 0x100, None, 0, true);
         let f = t.body(id);
         drop(t);
         set(f, 0, [5u16, 0xD8]);

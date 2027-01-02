@@ -205,7 +205,9 @@ exports! { TABLE:
         note!("API set {name}: {there}");
         if there { SUCCESS } else { NOT_FOUND }
     }
-    RtlQueryElevationFlags(out: *mut u32) -> Status { unsafe { out.put(0) }; SUCCESS }
+    // Whether administrators start with fewer rights, writes of old programs are redirected, and
+    // installers are found.
+    RtlQueryElevationFlags(out: *mut u32) -> Status { unsafe { out.put(crate::nt::registry::approval() >> 1) }; SUCCESS }
     RtlCaptureStackBackTrace() -> u16 { 0 }
     RtlWalkFrameChain() -> u32 { 0 }
     RtlNtStatusToDosError(s: Status) -> u32 {

@@ -1,10 +1,10 @@
 //! Processes and threads as drivers see them: by pointers to memory whose contents only we
 //! know.
-use super::{Out as _, exports, ke, state};
+use super::{Out as _, exports, image, ke, state};
 use crate::{
     arch, boot,
     kernel::{self, Process, Thread, kernel, me, thread},
-    nt::{hybrid, narrow},
+    nt::{hybrid, job::restricting, narrow},
     ob::{ObjId, Object, Tables, tables},
     status::*,
     vm,
@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, atomic::Ordering::*},
 };
 
-/// Fields of the memory that stands for a thread or a process.
+/// Fields of the memory that stands for a thread, a process or a job.
 mod field {
     /// The driver's own data.
     pub const WIN32: u64 = 0;
@@ -213,6 +213,12 @@ const STARTS: u64 = 1;
 const WINDOWS: u64 = 2;
 /// A thread, and 0 when it starts, else 1.
 const THREAD: u32 = 1;
+/// A job, and what of it: that what it restricts about windows is set to the number that follows, that
+/// a process is in it, or that it is gone.
+pub const JOB: u32 = 6;
+pub const RESTRICTS: u64 = 0;
+pub const JOINED: u64 = 1;
+pub const DELETED: u64 = 2;
 /// Asks for the atoms of the calling thread's window station.
 pub const GLOBAL_ATOMS: u32 = 2;
 /// Draws what the calling thread's gdi32 has collected in its TEB.
@@ -271,6 +277,54 @@ pub fn make_graphical() -> Status {
         thread().graphical.store(0, Release);
     }
     r
+}
+
+/// Tells win32k of a job that restricts what its processes do with windows. A process that has none
+/// is told of when it gets the first.
+pub fn job(of: u64, how: u64, what: u64) -> Result<()> {
+    if !super::loaded() {
+        return Ok(());
+    }
+    if how == RESTRICTS {
+        set(of, field::SESSION, me().session.load(Relaxed).into());
+    }
+    let own = |name| image::export("win32k.sys", name);
+    if own("IsWin32kJobNotifyCallOutPresent").is_some_and(|f| super::enter(f, [0; 4]) as u8 != 0) {
+        // Newer ones have functions for this, and no more than return from the callout.
+        let name = ["Win32kJobUpdateUIRestrictionsNotify", "Win32kJobAddProcessNotify", "Win32kJobTerminateNotify"][how as usize];
+        let r = own(name).map(|f| super::enter(f, [of, what, 0, 0]) as u32);
+        note!("{name} of the job {of:#x}: {r:x?}");
+        return Ok(());
+    }
+    let r = callout(JOB, &mut [0, 0, of, how, what, 0, 0, 0]);
+    note!("win32k hears {how} {what:#x} of the job {of:#x}: {r:#x}");
+    if r >> 30 == 3 { Err(r) } else { Ok(()) }
+}
+
+/// What newer ones of win32k want to know of jobs, in the order of version 2 of their list. A job's
+/// number is the low half of where its memory is, as win32k makes it itself.
+pub fn of_jobs() -> [u64; 5] {
+    extern "efiapi" fn is_frozen(_process: u64) -> u8 {
+        0
+    }
+    extern "efiapi" fn limits(p: u64) -> u32 {
+        let Some(p) = process(p) else { return 0 };
+        restricting(&mut tables(), &p).iter().fold(0, |all, j| all | j.1)
+    }
+    extern "efiapi" fn number(job: u64) -> u32 {
+        job as u32
+    }
+    extern "efiapi" fn restricting_by(p: u64, limit: u32) -> u32 {
+        let Some(p) = process(p) else { return 0 };
+        let mut t = tables();
+        let all = restricting(&mut t, &p);
+        all.iter().find(|j| j.1 & limit == limit).map_or(0, |j| number(t.body(j.0)))
+    }
+    extern "efiapi" fn restrict(job: u64, ui: u32) -> Status {
+        let id = tables().by_body(job);
+        id.map_or(Err(INVALID_PARAMETER), |id| crate::nt::job::restrict(id, ui)).err().unwrap_or(SUCCESS)
+    }
+    [is_frozen as *const (), limits as *const (), number as *const (), restricting_by as *const (), restrict as *const ()].map(image::callable)
 }
 
 /// Tells win32k that the calling thread ends.
@@ -412,7 +466,13 @@ exports! { TABLE:
     }
     PsGetProcessExitProcessCalled(p: u64) -> u8 { process(p).is_none_or(|p| p.ending.load(Acquire) != kernel::RUNNING || !p.alive()).into() }
     PsGetProcessDebugPort(_p: u64) -> u64 { 0 }
-    PsGetProcessJob(_p: u64) -> u64 { 0 }
+    // Of several win32k wants the one that keeps it from windows.
+    PsGetProcessJob(p: u64) -> u64 {
+        let Some(p) = process(p) else { return 0 };
+        let mut t = tables();
+        let all = restricting(&mut t, &p);
+        all.iter().find(|j| j.1 != 0).or(all.first()).map_or(0, |j| t.body(j.0))
+    }
     PsGetProcessCommonJob(_p: u64) -> u64 { 0 }
     PsGetProcessPriorityClass(_p: u64) -> u8 { 2 }
     PsSetProcessPriorityByClass(_p: u64, _c: u32) {}
@@ -463,8 +523,12 @@ exports! { TABLE:
             if !p.is_null() { unsafe { p.put(super::se::has(token, &name).into()) } }
         }
     }
-    PsGetJobSessionId(_job: u64) -> u32 { 1 }
-    PsGetJobUIRestrictionsClass(_job: u64) -> u32 { 0 }
+    // win32k knows only of those that restrict something.
+    PsGetJobSessionId(job: u64) -> u32 { get(job, field::SESSION) as u32 }
+    PsGetJobUIRestrictionsClass(job: u64) -> u32 {
+        let mut t = tables();
+        match t.by_body(job).map(|i| t.object(i)) { Some(Object::Job(j)) => j.restricts(), _ => 0 }
+    }
     // An ERESOURCE in the memory of the job.
     PsGetJobLock(job: u64) -> u64 { job + 0x300 }
     PsSetProcessFaultInformation(_p: u64, _info: u64) -> Status { SUCCESS }

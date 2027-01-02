@@ -456,11 +456,7 @@ pub fn start(path: &str) -> Result<Status> {
         state().started.lock().push("input");
         pnp::add_input();
     }
-    // Functions about jobs, which restrict nothing yet: version 2 of the list has five.
-    extern "efiapi" fn none() -> u64 {
-        0
-    }
-    let functions = [image::callable(none as *const ()); 5];
+    let functions = ps::of_jobs();
     let version = [1u32, 2];
     if let Some(f) = image::export("win32k.sys", "Win32kKernelExportsSet") {
         enter(f, [&raw const version as u64, functions.as_ptr() as u64, 5, 0]);
@@ -527,6 +523,16 @@ fn service(n: u32) -> Option<u64> {
     Some(state().base.load(Acquire) + u64::from(v))
 }
 
+/// What a system call of win32k answers a thread that cannot have graphics. A byte for each call
+/// follows the table: 0 or -1 as what the call says when it fails, 1 if it returns a status.
+fn unserved(n: u32) -> u32 {
+    let end = state().services.load(Acquire) + 4 * u64::from(state().count.load(Acquire));
+    match unsafe { vm::read::<i8>(end + u64::from(n)) } {
+        v @ ..=0 => v as u32,
+        _ => INVALID_SYSTEM_SERVICE,
+    }
+}
+
 /// Serves a system call of win32k, whose functions get the caller's arguments as they are.
 pub fn dispatch(cx: &mut Cx, n: u32) -> bool {
     let Some(f) = service(n & 0xFFF) else { return false };
@@ -534,7 +540,7 @@ pub fn dispatch(cx: &mut Cx, n: u32) -> bool {
         let r = ps::make_graphical();
         if r != SUCCESS {
             note!("no graphics for this thread: {r:#x}");
-            cx.frame.set_ret(r.into());
+            cx.frame.set_ret(unserved(n & 0xFFF).into());
             return true;
         }
     }
@@ -595,10 +601,10 @@ fn forget_label(p: u64) {
 pub use apc::{later as call_later, run as run_calls};
 pub use io::compatibility;
 pub use ke::open_to_calls;
-pub use obj::{may_close, opens};
+pub use obj::{mapping, may_close, opens};
 pub use apc::rundown as end_calls;
 pub use ex::Held;
-pub use ps::{adopt, end_callback, fill as fill_body, process_leaves, session_changed, thread_leaves};
+pub use ps::{JOINED, RESTRICTS, adopt, end_callback, fill as fill_body, job as tell_job, process_leaves, session_changed, thread_leaves};
 
 #[cfg(test)]
 mod tests {

@@ -42,7 +42,8 @@ like NT; to Linux it is a handful of ordinary processes.
 - 🚀 **Start Windows 11 in about four seconds**, up to the logon screen, and run its setup to the end
 - 🪟 **Bring up the desktop**: taskbar, Start menu with search, File Explorer, Settings and signing out
 - 📦 **Run programs as they come**, with their own installers: Firefox, Visual Studio Code, 7-Zip,
-  SumatraPDF, Notepad++ and PuTTY, the .NET program ILSpy, and Chrome, whose sandbox does not protect here yet
+  SumatraPDF, Notepad++ and PuTTY, the .NET program ILSpy, and Chrome, whose sandbox keeps
+  Windows' rules here but is no protection against hostile native code
 - 💪 **Run Windows 11 on ARM64 too**: the desktop, Start, Explorer, Notepad
 - 🖥️ **Draw real windows**: the original `win32k`, `dxgkrnl` and `dwm` run unmodified, with
   rounded corners, shadows and all

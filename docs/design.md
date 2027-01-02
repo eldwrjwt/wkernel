@@ -49,14 +49,21 @@ counts too, as on NTFS: who may list a directory may read the attributes of what
 Devices have those that Windows 11 shows. They count for the device itself, and for a few also for the names in
 it; behind the others is who decides alone, as for sockets, and only who gave up the privilege to pass through
 directories is asked. All instances of a named pipe have the one that the first was made with.
-What a driver opens by name for a program, as win32k does with window stations and desktops, is not looked at yet.
+Window stations and desktops have what win32k and the logon give them: a new desktop inherits from its station. Which
+messages and hooks a window takes from a program with less integrity is for win32k to say, which asks the token.
 
 What is refused can be switched off by kind while it is young (`--refuse`); then it is only logged.
-Windows and desktops are still opened for everybody, so the sandbox of a browser runs, but does not protect yet.
+
+So the processes that a browser makes for web pages get from the calls of Windows what their token, job and desktop
+leave them. Some of what a browser asks for besides does not hold yet, and is logged as a gap or noted:
+
+- policies of a process: no calls for windows, no code made while it runs, only signed libraries, no further programs,
+  names of its own;
+- limits of a job on memory and time. That on the number of processes holds, and so do those on windows.
 
 Our kernel lives in the address space of each guest process. A sandboxed process that runs its own
-machine code to call Linux, or to change the kernel's shared memory, is not stopped by this. So "the
-sandbox protects" will mean against the calls of Windows only, until that border is closed separately.
+machine code to call Linux, or to change the kernel's shared memory, is not stopped by this. So a sandbox
+keeps the rules of Windows here, but is no protection against hostile native code, until that border is closed separately.
 A system call instruction in the guest's own code is caught by seccomp and taken for one of Windows; but
 code of the guest can jump into ours, and write to the shared memory, with `--pku` once it has opened
 that lock.

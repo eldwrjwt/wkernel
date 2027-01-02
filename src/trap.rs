@@ -119,13 +119,17 @@ pub fn new_stack() -> *mut c_void {
     }
 }
 
+/// Gives the calling host thread a stack for signals. The one that the first thread of a process
+/// has from the standard library is too small for a signal during another.
+pub fn take_stack() {
+    let ss = stack_t { ss_sp: new_stack(), ss_flags: 0, ss_size: STACK };
+    assert_eq!(unsafe { sigaltstack(&ss, null_mut()) }, 0);
+}
+
 /// Lets the calling host thread run drivers, but no guest code.
 pub fn enter_kernel(teb: u64) {
-    unsafe {
-        let ss = stack_t { ss_sp: new_stack(), ss_flags: 0, ss_size: STACK };
-        assert_eq!(sigaltstack(&ss, null_mut()), 0);
-        arch::set_teb(teb);
-    }
+    take_stack();
+    arch::set_teb(teb);
 }
 
 /// Gives up the stack for signals, before the host thread ends.
@@ -139,13 +143,11 @@ pub fn leave() {
     }
 }
 
-/// Turns the calling host thread into a guest thread. The host stack is left behind; the
-/// kernel runs on one stack for direct calls and on another for signals, which may arrive
-/// during a direct call.
+/// Turns the calling host thread, which has a stack for signals, into a guest thread. The host
+/// stack is left behind; the kernel runs on one stack for direct calls and on the other for
+/// signals, which may arrive during a direct call.
 pub fn enter(start: arch::Start) -> ! {
     unsafe {
-        let ss = stack_t { ss_sp: new_stack(), ss_flags: 0, ss_size: STACK };
-        assert_eq!(sigaltstack(&ss, null_mut()), 0);
         // What it has done so far on this stack is over.
         arch::set_stack(crate::stack::top().expect("a stack of the kernel's"));
         START.set(Some(start));

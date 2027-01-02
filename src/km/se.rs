@@ -162,17 +162,6 @@ exports! { TABLE:
         unsafe { out.put(sd) };
         SUCCESS
     }
-    SeAssignSecurity(_parent: u64, sd: u64, out: *mut u64, _dir: u8, _ctx: u64, _mapping: u64, _pool: u32) -> Status {
-        // Always one of its own, which the caller frees.
-        let copy = super::ex::zeroed(0x400);
-        if sd != 0 { unsafe { vm::write(copy, vm::read::<[u8; 0x28]>(sd)) } }
-        unsafe { out.put(copy) };
-        SUCCESS
-    }
-    SeDeassignSecurity(p: *mut u64) -> Status {
-        unsafe { super::ex::free(p.read()); p.put(0) };
-        SUCCESS
-    }
     SeQueryAuthenticationIdToken(token: u64, luid: *mut u64) -> Status {
         let t = token_of(token).unwrap_or_else(|| me().token.lock().clone());
         unsafe { luid.put(t.logon) };
@@ -192,7 +181,7 @@ exports! { TABLE:
         }
         SUCCESS
     }
-    SeTokenIsRestricted(_t: u64) -> u8 { 0 }
+    SeTokenIsRestricted(t: u64) -> u8 { token_of(t).is_some_and(|t| t.is_restricted()).into() }
     SeAccessCheck(sd: u64, context: u64, _locked: u8, wanted: u32, held: u32, _set: *mut u64, mapping: *const access::Mapping, mode: u8,
                   granted: *mut u32, status: *mut Status) -> u8 {
         let map = if mapping.is_null() { [0; 4] } else { unsafe { mapping.read() } };
@@ -204,7 +193,7 @@ exports! { TABLE:
             }
             _ if sd == 0 => Err(ACCESS_DENIED),
             _ if wanted == 0 => if held == 0 { Err(ACCESS_DENIED) } else { Ok(0) },
-            Some(t) => unsafe { access::ask(sd, &t, wanted, &map) },
+            Some(t) => crate::nt::security::may_act(&t).and_then(|()| unsafe { access::ask(sd, &t, wanted, &map) }),
             None => Err(ACCESS_DENIED),
         };
         unsafe { granted.put(r.map_or(0, |a| a | held)); status.put(r.err().unwrap_or(SUCCESS)) };
@@ -260,15 +249,14 @@ exports! { TABLE:
         unsafe { is.put(is_one.into()) };
         SUCCESS
     }
-    ObGetObjectSecurity(_p: u64, sd: *mut u64, allocated: *mut u8) -> Status { unsafe { sd.put(0); allocated.put(0) }; SUCCESS }
-    ObReleaseObjectSecurity(_sd: u64, _allocated: u8) {}
-    ObAssignSecurity() -> Status { SUCCESS }
-    ObSetSecurityObjectByPointer() -> Status { SUCCESS }
-    ObSetSecurityDescriptorInfo() -> Status { SUCCESS }
     PsReferencePrimaryToken(p: u64) -> u64 { token(p) }
     PsDereferencePrimaryToken(p: u64) { super::obj::ObfDereferenceObject(p); }
-    PsReferenceImpersonationToken() -> u64 { 0 }
-    PsDereferenceImpersonationToken(_p: u64) {}
+    PsReferenceImpersonationToken(thread: u64, copies: *mut u8, effective: *mut u8, level: *mut u32) -> u64 {
+        let Some(t) = super::ps::thread_of(thread).and_then(|t| t.token.lock().clone()) else { return 0 };
+        unsafe { copies.put(0); effective.put(0); level.put(t.level) };
+        object(t)
+    }
+    PsDereferenceImpersonationToken(p: u64) { if p != 0 { super::obj::ObfDereferenceObject(p); } }
 }
 
 
@@ -285,7 +273,7 @@ fn object(token: std::sync::Arc<Token>) -> u64 {
 }
 
 /// Who a SECURITY_SUBJECT_CONTEXT is about: the client, if there is one.
-fn subject(context: u64) -> Option<std::sync::Arc<Token>> {
+pub fn subject(context: u64) -> Option<std::sync::Arc<Token>> {
     let [client, _, primary]: [u64; 3] = unsafe { vm::read(context) };
     token_of(if client != 0 { client } else { primary })
 }

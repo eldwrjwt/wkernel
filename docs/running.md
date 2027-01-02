@@ -163,11 +163,12 @@ the path of the host's `libvulkan.so.1`.
 For finding out what goes wrong there are `--trace` (every system call; slow), `--trace-in` (those of
 some programs), `--clock` (where the time goes) and breakpoints in the drivers, which `src/km/debug.rs` describes.
 
-Who opens a process, a thread, a token, a named object, a registry key, a file, a device or a pipe needs the rights that its
-descriptor and label give, and a handle is good only for what it was opened with. If a program fails with
-"access denied", `--refuse none` shows whether that is why: then nothing of this is refused, and each case
+Who opens a process, a thread, a token, a named object, a registry key, a file, a device, a pipe, a window station or a
+desktop needs the rights that its descriptor and label give, and a handle is good only for what it was opened
+with. If a program fails with "access denied", `--refuse none` shows whether that is why: then nothing of this is refused, and each case
 is logged once per process, with who wanted what.
-`--refuse processes,rights,tokens,objects,keys,files` refuses all but devices and pipes, which are then only logged.
+`--refuse processes,rights,tokens,objects,keys,files,devices` refuses all but window stations and desktops, which are then
+only logged.
 With `told` in the list, what is refused is logged in the same way.
 
 When a service or program of Windows itself crashes, let Windows Error Reporting write a dump:

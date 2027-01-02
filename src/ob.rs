@@ -246,8 +246,8 @@ struct Slot {
     security: Option<Arc<Descriptor>>,
     /// Memory that stands for the object where drivers use pointers, or 0.
     body: u64,
-    /// Name and attributes for a handle that is yet to be made.
-    pending: Option<(Option<String>, u32)>,
+    /// Name and attributes for a handle that is yet to be made, and whether its maker may give any name.
+    pending: Option<(Option<String>, u32, bool)>,
 }
 
 impl Slot {
@@ -447,22 +447,28 @@ impl Tables {
         self.bodies.get(&p).copied()
     }
     /// Gives a driver's object its memory, and keeps what is needed when it is inserted.
-    pub fn prepare(&mut self, id: ObjId, size: u64, name: Option<String>, flags: u32) {
+    pub fn prepare(&mut self, id: ObjId, size: u64, name: Option<String>, flags: u32, free: bool) {
         let b = crate::km::new_body(size);
         self.bodies.insert(b, id);
         let s = self.slot(id);
         s.body = b;
-        s.pending = Some((name, flags));
+        s.pending = Some((name, flags, free));
     }
-    /// Names an object that was prepared; the attributes of its first handle.
-    pub fn inserting(&mut self, id: ObjId) -> u32 {
-        let Some((name, flags)) = self.slot(id).pending.take() else { return 0 };
+    /// Names an object of this kind that was prepared, if its maker may do that; the attributes of its
+    /// first handle.
+    pub fn inserting(&mut self, id: ObjId, kind: &str) -> Result<u32> {
+        let Some((name, flags, free)) = self.slot(id).pending.take() else { return Ok(0) };
+        let name = name.map(|n| self.follow(&n, false));
+        if let Some(n) = name.as_ref().filter(|_| !free) {
+            security::pass(self, n, "", Some(kind))?;
+        }
+        let given = self.security(id).take().map(|d| (*d).clone());
+        *self.security(id) = security::of_object(self, kind, name.as_deref(), given);
         if let Some(n) = name {
-            let n = self.follow(&n, false);
             self.slot(id).name = Some(n.to_lowercase());
             self.names.insert(n.to_lowercase(), (id, n));
         }
-        flags
+        Ok(flags)
     }
     /// The full name of an object.
     pub fn name_of(&mut self, id: ObjId) -> String {
@@ -487,7 +493,7 @@ impl Tables {
     pub fn label(&mut self, id: ObjId) -> Option<(String, Option<ObjId>)> {
         let last = |n: &str| n.rsplit('\\').next().unwrap_or_default().to_string();
         let s = self.slot(id);
-        if let Some((Some(n), _)) = &s.pending {
+        if let Some((Some(n), ..)) = &s.pending {
             return Some((last(n), None));
         }
         let key = s.name.clone()?;
@@ -548,6 +554,7 @@ impl Tables {
         if s.body != 0 {
             self.bodies.remove(&s.body);
             match s.object {
+                Object::Job(ref j) if j.restricts() != 0 && crate::km::loaded() => self.announce(News::Gone("Job", s.body)),
                 Object::Driver(kind) => {
                     self.announce(News::Gone(kind, s.body));
                 }

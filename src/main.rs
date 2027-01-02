@@ -40,8 +40,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               processes (who opens processes and threads), rights (calls by a handle that was
               opened without the right), tokens (who opens them), objects (named ones such as
               events, sections and ports, and what is made in a directory), keys (of the
-              registry), files, devices (and named pipes), or none of it. With told, what is refused
-              is logged too, once by each process.
+              registry), files, devices (and named pipes), windows (stations and desktops), or none of
+              it. With told, what is refused is logged too, once by each process.
               All of these, if the option is not given
   --trace     log every system call
   --trace-from SECONDS
@@ -137,6 +137,8 @@ fn main() {
         eprintln!("wkernel: {why}");
         std::process::exit(1);
     }
+    // What is shared takes the host minutes to write, and a dead process keeps its locks until then.
+    let _ = std::fs::write("/proc/self/coredump_filter", "0x1");
     let mut o = Options { root: "/".into(), files: None, bare: false, kill: None, net: false, input: None, vnc: None, program: String::new(), args: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {

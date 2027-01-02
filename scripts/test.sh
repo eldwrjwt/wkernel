@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds everything and runs the tests: $1 is a directory with Nano Server for this processor as drive C:, $2 a new
-# directory for what is built, and $3, if given, one with Server Core, for devices, sessions, states, keys and
-# 32-bit programs.
+# directory for what is built, and $3, if given, one with Server Core, for devices, sessions, states, keys,
+# windows and 32-bit programs.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); nano=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); core=${3:+$(realpath "$3")}
 cd "$here"; exe=target/debug/wkernel; arch=x64; [ "$(uname -m)" != aarch64 ] || arch=arm64
@@ -13,14 +13,14 @@ for t in tokens unwind access names sandbox files ends; do scripts/pipes.sh $exe
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
   for t in jobs queries calls devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks rest alerts ending hives firmware disk sums sockets; do echo "$t $nano"; done
-  [ -z "$core" ] || for t in devices sessions states keys; do echo "$t $core"; done
+  [ -z "$core" ] || for t in devices sessions states keys windows; do echo "$t $core"; done
   # Nano Server has no 32-bit part, and Server Core may be without.
   if [ -e "$core/Windows/SysWOW64/ntdll.dll" ]; then echo "narrow $core"
   else echo "narrow: skipped, no Server Core with SysWOW64 was given" >&2; fi
 }
 all | while read -r t root; do
   # They start a whole system and tell on its console how it went.
-  case $t in queries|calls|devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|descriptors|handles|locks|rest|alerts|ending|hives|firmware|disk|sums) script=jobs;; sessions|states) script=devices;; *) script=$t;; esac
+  case $t in queries|calls|devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|descriptors|handles|locks|rest|alerts|ending|hives|firmware|disk|sums) script=jobs;; sessions|states|windows) script=devices;; *) script=$t;; esac
   # That one moves a system call to another place, where the jump that we make of it on ARM64 misses.
   opts=; [ $t$arch != restarm64 ] || opts=--slow
   OPTS="${OPTS:-} $opts" TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :

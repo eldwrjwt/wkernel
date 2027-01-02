@@ -811,9 +811,9 @@ fn not_made(t: &Thread) -> Status {
 /// Makes the calling host thread carry a thread of a driver, until that ends.
 pub fn run_kernel(t: Arc<Thread>, teb: u64, f: impl FnOnce() + 'static) {
     crate::stack::run(move || {
+        crate::trap::enter_kernel(teb);
         kernel::become_thread(&t);
         crate::km::adopt();
-        crate::trap::enter_kernel(teb);
         f();
         exit(0)
     })

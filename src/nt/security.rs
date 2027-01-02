@@ -132,7 +132,7 @@ pub fn mapping(kind: &str) -> Mapping {
         "EtwRegistration" | "EtwConsumer" => [0x2_000D, 0x2_0062, 0x2_1E90, 0x2_1EFF],
         "PcwObject" => [1, 2, 0, 0xF_0003],
         "ActivityReference" | "PowerRequest" => [0x2_0000, 0x2_0000, 0x2_0000, 0x1F_0000],
-        _ => [0x2_0000, 0x2_0000, 0x2_0000, 0x1F_FFFF],
+        kind => crate::km::mapping(kind).unwrap_or([0x2_0000, 0x2_0000, 0x2_0000, 0x1F_FFFF]),
     }
 }
 /// The rights that `access` stands for, without generic ones. Who may ask or set everything about
@@ -418,6 +418,17 @@ pub fn of_object(t: &mut Tables, kind: &str, name: Option<&str>, given: Option<D
     Some(complete(given.unwrap_or_default(), kind, kind == "Directory", parent.as_deref(), &effective(), 0).into())
 }
 
+/// The descriptor of something new that a driver puts into `parent`, and for which `given` was asked.
+pub fn of_child(kind: &str, given: u64, parent: Option<&Descriptor>, container: bool, token: &Token) -> Descriptor {
+    let given = if given == 0 { Descriptor::default() } else { unsafe { Descriptor::read(given) } };
+    complete(given, kind, container, parent, token, 0)
+}
+
+/// The descriptor of an object, if it has one.
+pub fn of_id(t: &mut Tables, id: ObjId) -> Option<Arc<Descriptor>> {
+    of_any(t, id)
+}
+
 /// The descriptor of a named object that the kernel makes itself.
 pub fn of_kernel(path: &str, kind: &str) -> Arc<Descriptor> {
     const ALL: u32 = 1 << 28;
@@ -506,7 +517,7 @@ fn directory(t: &Tables, path: &str) -> Option<ObjId> {
 }
 
 /// What is refused; of the rest it is only told.
-static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS | TOKENS | OBJECTS | KEYS | FILES | DEVICES);
+static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS | TOKENS | OBJECTS | KEYS | FILES | DEVICES | WINDOWS);
 const PROCESSES: u32 = 1;
 const RIGHTS: u32 = 2;
 const TOKENS: u32 = 4;
@@ -515,11 +526,14 @@ const KEYS: u32 = 16;
 pub const FILES: u32 = 64;
 /// With the named pipes.
 pub const DEVICES: u32 = 128;
+/// Window stations and desktops.
+const WINDOWS: u32 = 256;
 /// Each refusal is told once by each process.
 const TOLD: u32 = 32;
 
 /// `--refuse`: a list of what is refused to who may not have it: processes and threads, tokens, named
-/// objects, keys, files, devices with pipes, and calls by handles without the right.
+/// objects, keys, files, devices with pipes, window stations with desktops, and calls by handles
+/// without the right.
 pub fn set_held(list: &str) {
     let bit = |k: &str| match k {
         "processes" => PROCESSES,
@@ -529,6 +543,7 @@ pub fn set_held(list: &str) {
         "keys" => KEYS,
         "files" => FILES,
         "devices" => DEVICES,
+        "windows" => WINDOWS,
         "told" => TOLD,
         "none" => 0,
         k => {
@@ -627,6 +642,9 @@ fn judge(t: &mut Tables, id: ObjId, want: u32, token: &Token) -> Result<u32> {
     let map = mapping(kind);
     let all = spelled(kind, want);
     let subject = matches!(kind, "Process" | "Thread");
+    if want == 0 && matches!(kind, "WindowStation" | "Desktop") {
+        return Err(ACCESS_DENIED);
+    }
     let mut r = match of_any(t, id) {
         // The privilege is of no use to who is below high integrity.
         Some(_) if subject && token.has(SE_DEBUG) && token.state.lock().integrity() >= HIGH => all,
@@ -651,6 +669,10 @@ pub fn admit(t: &mut Tables, id: ObjId, want: u32) -> Result<u32> {
         let (bit, what) = match t.object(id) {
             Object::Process(p) => (PROCESSES, format!("process {} {}", p.pid, p.path)),
             Object::Thread(x) => (PROCESSES, format!("thread {} of {}", x.tid, x.pid)),
+            Object::Driver(kind @ ("WindowStation" | "Desktop")) => {
+                let kind: &'static str = kind;
+                (WINDOWS, format!("{kind} {}", t.label(id).unwrap_or_default().0))
+            }
             o => (OBJECTS, format!("{} {}", o.kind(), t.name_of(id))),
         };
         settle(bit, format_args!("{what} for {want:#x}"), want, e)
@@ -815,6 +837,25 @@ fn file_of(t: &mut Tables, id: ObjId) -> Option<Arc<File>> {
     }
 }
 
+impl Descriptor {
+    /// Takes over those parts of another that `info` names, for an object of this kind.
+    pub fn change(&mut self, new: Descriptor, info: u32, kind: &str) {
+        if info & 1 != 0 {
+            self.owner = new.owner;
+        }
+        if info & 2 != 0 {
+            self.group = new.group;
+        }
+        if info & 4 != 0 {
+            self.dacl = new.dacl.map(|l| mapped(&l, kind));
+        }
+        if info & 0x1F8 != 0 {
+            self.sacl = new.sacl;
+        }
+        self.control = controls(self.control, new.control, info);
+    }
+}
+
 /// The control bits after some lists are set: whether each is protected from what the parent has, and
 /// whether it takes after that by itself, which only counts if the caller asks for it. What `info`
 /// says of protection is for others.
@@ -891,19 +932,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let new = unsafe { Descriptor::read(cx.a(2)) };
         let (old, kind) = of(h, to_set(info))?;
         let mut d = (*old).clone();
-        if info & 1 != 0 {
-            d.owner = new.owner;
-        }
-        if info & 2 != 0 {
-            d.group = new.group;
-        }
-        if info & 4 != 0 {
-            d.dacl = new.dacl.map(|l| mapped(&l, kind));
-        }
-        if info & 0x1F8 != 0 {
-            d.sacl = new.sacl;
-        }
-        d.control = controls(d.control, new.control, info);
+        d.change(new, info, kind);
         if kind == "Key" {
             let k = super::registry::key(h, rights::NONE)?;
             return super::registry::registry().set_security(k, &d.write(0x1FF)).map(|()| SUCCESS).map_err(super::registry::status);
