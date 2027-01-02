@@ -23,7 +23,7 @@ static void log_line(const char *line) {
   if (strstr(line, "copied once more")) copied_by_processor++;
   if (getenv("VERBOSE")) puts(line);
 }
-System host = {log_line, dxvk_level, dxvk_create, &dxvk_surfaces};
+System host = {log_line, dxvk_level, dxvk_feature, dxvk_create, &dxvk_surfaces};
 
 // --- The kernel: contexts do their work in order, and stop where they have to wait
 

@@ -28,6 +28,33 @@ static void discarding() {
   v->Release(), t->Release(), c1->Release(), c->Release(), d->Release();
 }
 
+// What is for the GPU may be mapped as well. The runtime says so of every driver of our version.
+static void mapping() {
+  ID3D11DeviceContext *c;
+  ID3D11Buffer *b, *from;
+  ID3D11Device *d = new_device(LEVEL, &c);
+  D3D11_FEATURE_DATA_D3D11_OPTIONS1 o = {};
+  DO(d->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &o, sizeof o));
+  EXPECT(o.MapOnDefaultBuffers);
+  D3D11_BUFFER_DESC desc = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+  DO(d->CreateBuffer(&desc, nullptr, &b));
+  uint32_t data[16];
+  for (int i = 0; i < 16; i++) data[i] = i * 77;
+  D3D11_BUFFER_DESC plain = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+  D3D11_SUBRESOURCE_DATA s = {data, 0, 0};
+  DO(d->CreateBuffer(&plain, &s, &from));
+  c->CopyResource(b, from);
+  D3D11_MAPPED_SUBRESOURCE m;
+  DO(c->Map(b, 0, D3D11_MAP_READ_WRITE, 0, &m));
+  EXPECT(!memcmp(m.pData, data, sizeof data));
+  static_cast<uint32_t *>(m.pData)[3] = 5;
+  c->Unmap(b, 0);
+  DO(c->Map(b, 0, D3D11_MAP_READ, 0, &m));
+  EXPECT(static_cast<uint32_t *>(m.pData)[3] == 5);
+  c->Unmap(b, 0);
+  b->Release(), from->Release(), c->Release(), d->Release();
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) return 2;
@@ -47,6 +74,7 @@ int main(int argc, char **argv) {
   COMPARE(stages);
   COMPARE(computing);
   COMPARE(lines);
-  with(windows, [] { return discarding(), 0; });
+  COMPARE(options);
+  with(windows, [] { return discarding(), mapping(), 0; });
   puts("ok");
 }

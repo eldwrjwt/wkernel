@@ -47,6 +47,13 @@ static DxgiAdapter *adapter() {
 
 uint32_t dxvk_level() { return adapter() ? level_of(adapter()) : 0; }
 
+int32_t dxvk_feature(uint32_t what, uint32_t size, void *data) {
+  DxgiAdapter *a = adapter();
+  if (!a) return E_FAIL;
+  static const D3D11DeviceFeatures of(a->GetDXVKInstance(), a->GetDXVKAdapter(), D3D11Options(a->GetDXVKInstance()->config()), level_of(a));
+  return of.GetFeatureData(D3D11_FEATURE(what), size, data);
+}
+
 int32_t dxvk_create(uint32_t level, ID3D11Device **out) {
   DxgiAdapter *a = adapter();
   if (!a || level > uint32_t(level_of(a))) return E_FAIL;

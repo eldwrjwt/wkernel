@@ -58,6 +58,7 @@ struct Element {
 
 static PFN_D3D11_CREATE_DEVICE create_device; // of the library to draw with
 
+constexpr uint32_t LEVEL = D3D_FEATURE_LEVEL_11_1; // of the scenes
 static ID3D11Device *new_device(uint32_t level, ID3D11DeviceContext **c) {
   auto l = D3D_FEATURE_LEVEL(level);
   ID3D11Device *d;
@@ -90,7 +91,7 @@ struct Api {
 
   Api() {
     ID3D11DeviceContext *c0;
-    ID3D11Device *d0 = new_device(D3D_FEATURE_LEVEL_11_0, &c0);
+    ID3D11Device *d0 = new_device(LEVEL, &c0);
     DO(d0->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void **>(&d)));
     DO(c0->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void **>(&c)));
     d0->Release(), c0->Release();
@@ -209,8 +210,8 @@ struct Api {
   void set_hs(Hs s) { c->HSSetShader(s, nullptr, 0); }
   void set_ds(Ds s) { c->DSSetShader(s, nullptr, 0); }
   void set_cs(Cs s) { c->CSSetShader(s, nullptr, 0); }
-  void set_cs_write_view(Uav v, uint32_t counter = ~0u) { c->CSSetUnorderedAccessViews(0, 1, &v, &counter); }
-  void set_targets_and_views(Rtv r, Uav v) { c->OMSetRenderTargetsAndUnorderedAccessViews(1, &r, nullptr, 1, 1, &v, nullptr); }
+  void set_cs_write_view(Uav v, uint32_t counter = ~0u, uint32_t slot = 0) { c->CSSetUnorderedAccessViews(slot, 1, &v, &counter); }
+  void set_targets_and_views(Rtv r, Uav v, uint32_t slot = 1) { c->OMSetRenderTargetsAndUnorderedAccessViews(1, &r, nullptr, slot, 1, &v, nullptr); }
   void set_stream_target(Resource r) { ID3D11Buffer *x = b(r); UINT zero = 0; c->SOSetTargets(r ? 1 : 0, &x, &zero); }
   void clear_uint(Uav v, std::array<uint32_t, 4> x) { c->ClearUnorderedAccessViewUint(v, x.data()); }
   void clear_float(Uav v, std::array<float, 4> x) { c->ClearUnorderedAccessViewFloat(v, x.data()); }
@@ -312,7 +313,7 @@ static_assert(sizeof(Quad) == 24);
 static const Registers place_in = {{"CORNER", 0, NONE, XY, F32}, {"PLACE", 0, NONE, XYZW, F32}, {"VALUE", 0, NONE, XYZW, U32},
                                    {"DEPTH", 0, NONE, X, S32}, {"SV_InstanceID", 0, INSTANCE_ID, X, U32}};
 static const Registers place_out = {{"SV_Position", 0, POSITION, XYZW, F32}, {"UV", 0, NONE, XY, F32}, {"VALUE", 0, NONE, XYZW, U32}};
-static const Shader place = shader(VERTEX, place_in, place_out, {
+static const std::vector<Words> placing = {
     ins(DCL_TEMPS, {{1}}),
     ins(MAD, {to(OUTPUTS, 0, XY), from(INPUTS, 0), from(INPUTS, 1, swizzle(2, 3, 2, 3)), from(INPUTS, 1)}),
     ins(ITOF, {to(TEMP, 0, X), one(INPUTS, 3, 0)}),
@@ -320,12 +321,13 @@ static const Shader place = shader(VERTEX, place_in, place_out, {
     ins(MOV, {to(OUTPUTS, 0, W), number(1)}),
     ins(MOV, {to(OUTPUTS, 1, XY), from(INPUTS, 0)}),
     ins(MOV, {to(OUTPUTS, 2, XYZ), from(INPUTS, 2)}),
-    ins(IADD, {to(OUTPUTS, 2, W), one(INPUTS, 2, 3), one(INPUTS, 4, 0)})});
+    ins(IADD, {to(OUTPUTS, 2, W), one(INPUTS, 2, 3), one(INPUTS, 4, 0)})};
+static const Shader place = shader(VERTEX, place_in, place_out, placing);
 
-static Shader pixel(const std::vector<Words> &body, const Registers &out = {{"SV_Target", 0, NONE, XYZW, F32}}) {
+static Shader pixel(const std::vector<Words> &body, const Registers &out = {{"SV_Target", 0, NONE, XYZW, F32}}, uint32_t needs = NOTHING) {
   std::vector<Words> b = {ins(DCL_TEMPS, {{1}})};
   b.insert(b.end(), body.begin(), body.end());
-  return shader(PIXEL, place_out, out, b);
+  return shader(PIXEL, place_out, out, b, needs);
 }
 static const Words uv = from(INPUTS, 1), r0 = from(TEMP, 0), o0 = to(OUTPUTS, 0, XYZW), t0 = from(RESOURCE, 0), index0 = one(INPUTS, 2, 0);
 static const Words index_to_z = ins(UTOF, {to(TEMP, 0, Z), index0}), uv_to_xy = ins(MOV, {to(TEMP, 0, XY), uv});
@@ -1016,6 +1018,123 @@ template <class T> struct Triangle {
     return p;
   }
 };
+// What level 11.1 and options add, all of which lavapipe has: another GPU may refuse a shader here.
+template <class A, class B> static std::vector<Words> joined(A a, B b) { return a.insert(a.end(), b.begin(), b.end()), a; }
+static const Words dcl_view8 = ins(DCL_UAV_TYPED | OF_2D << 11, {whole(UNORDERED, 8), {0x5555}}), place8 = one(INPUTS, 4, 0);
+static const Registers sliced_out = {place_out[0], place_out[1], place_out[2], {"SV_RenderTargetArrayIndex", 0, SLICE, X, U32}};
+// Each rectangle into its own slice.
+static const Shader slices = shader(VERTEX, place_in, sliced_out, joined(placing, std::vector<Words>{ins(MOV, {to(OUTPUTS, 3, X), one(INPUTS, 4, 0)})}), SLICE_ANYWHERE);
+// Each rectangle leaves its value in a texture, from the vertex shader.
+static const Shader leaving = shader(VERTEX, place_in, place_out, joined(std::vector<Words>{dcl_view8}, joined(placing, std::vector<Words>{
+    ins(UTOF, {to(TEMP, 0, XYZW), from(INPUTS, 2)}), ins(MUL, {to(TEMP, 0, XYZW), r0, number(1 / 255.f)}), ins(STORE_TYPED, {to(UNORDERED, 8, XYZW), place8, r0})})),
+    VIEWS_EVERYWHERE | MORE_VIEWS);
+// Reads each pixel of RGBA8 and writes it back turned over.
+static const Shader turning = program(COMPUTE, {}, {}, {dcl_view8, ins(DCL_INPUT, {only_to(THREAD_ID, XY)}), ins(DCL_TEMPS, {{1}}), ins(DCL_GROUP, {{8, 1, 1}}),
+    ins(LD_TYPED, {to(TEMP, 0, XYZW), thread, from(UNORDERED, 8)}), ins(MAD, {to(TEMP, 0, XYZW), r0, number(-1, -1, -1, 0), number(1)}),
+    ins(STORE_TYPED, {to(UNORDERED, 8, XYZW), thread, r0})}, {}, MORE_VIEWS | TYPED_LOADS);
+// The first part of the value becomes what goes to the stencil.
+static const Shader writing_only = shader(PIXEL, place_out, {}, {ins(DCL_UAV_TYPED | OF_2D << 11, {whole(UNORDERED, 1), {0x5555}}),
+                                     ins(STORE_TYPED, {to(UNORDERED, 1, XYZW), from(INPUTS, 2, swizzle(0, 1, 1, 1)), number(1, .2f, 0, 1)})});
+static const Words stencil_out = {0x00029001};
+static const Shader marking = pixel({ins(DCL_OUTPUT, {stencil_out}), ins(MOV, {o0, number(1)}), ins(MOV, {stencil_out, index0})}, {{"SV_Target", 0, NONE, XYZW, F32}}, STENCIL_REFERENCE);
+// uv + 2^30 - 2^30, which is uv only with more digits than a float has.
+static const Shader exact = pixel({ins(DCL_FLAGS | 1 << 12), ins(FTOD, {to(TEMP, 0, XY), one(INPUTS, 1, 0)}), ins(FTOD, {to(TEMP, 0, Z | W), number(1 << 30)}),
+    ins(DADD, {to(TEMP, 0, XY), from(TEMP, 0, swizzle(0, 1, 0, 1)), from(TEMP, 0, swizzle(2, 3, 2, 3))}), ins(FTOD, {to(TEMP, 0, Z | W), number(-(1 << 30))}),
+    ins(DADD, {to(TEMP, 0, XY), from(TEMP, 0, swizzle(0, 1, 0, 1)), from(TEMP, 0, swizzle(2, 3, 2, 3))}), ins(DTOF, {to(TEMP, 0, X), from(TEMP, 0, swizzle(0, 1, 0, 1))}),
+    ins(MOV, {o0, one(TEMP, 0, 0)})}, {{"SV_Target", 0, NONE, XYZW, F32}}, DOUBLE_NUMBERS);
+
+template <class T> Picture options() {
+  Canvas<T> c;
+  T &t = c.t;
+  const std::array<uint8_t, 4> RED = {255, 0, 0, 255}, GREEN = {0, 255, 0, 255};
+  D3D11_BOX all = {0, 0, 0, 256, 256, 1}, part = {0, 0, 0, 128, 256, 1};
+  auto next = [&] { c.read(), t.set_targets({c.view}), t.clear(c.view, {0, 0, 1, 1}); };
+
+  // Picture 0: bits that are turned over in a target of integers.
+  auto uints = Canvas<T>::target_desc(DXGI_FORMAT_R8G8B8A8_UINT);
+  auto numbers = t.texture(uints);
+  auto into = t.target(numbers, uints, {DXGI_FORMAT_R8G8B8A8_UINT});
+  t.set_targets({into}), t.clear(into, {240, 15, 170, 255});
+  D3D11_BLEND_DESC1 b = {};
+  for (auto &x : b.RenderTarget) x = {FALSE, TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_LOGIC_OP_XOR, 15};
+  t.set_blend(t.blend(b)), t.set_ps(t.pixel_shader(value_uint));
+  c.draw({Quad::at(10, 10, 100, 100, {255, 255, 255, 0})});
+  t.set_blend(nullptr), t.set_targets({c.view});
+  t.copy_region(c.target, 0, 0, 0, 0, numbers, 0, &all);
+  next();
+
+  // Picture 1: two slices, chosen by the vertex shader.
+  auto pair = Canvas<T>::target_desc();
+  pair.array = 2;
+  auto layers = t.texture(pair);
+  auto both = t.target(layers, pair, {RGBA, 0, 0, 2});
+  t.set_targets({both}), t.clear(both, {0, 0, 0, 1});
+  auto colors = t.pixel_shader(value);
+  t.set_vs(t.vertex_shader(slices)), t.set_ps(colors);
+  c.draw({Quad::at(0, 0, 100, 100, RED), Quad::at(0, 0, 100, 200, GREEN)});
+  t.set_targets({c.view}), t.set_vs(c.vs);
+  t.copy_region(c.target, 0, 0, 0, 0, layers, 0, &part), t.copy_region(c.target, 0, 128, 0, 0, layers, 1, &part);
+  next();
+
+  // Picture 2: the ninth view, written by the vertex shader, then read and written by a compute shader.
+  Texture d;
+  d.width = d.height = 8, d.bind = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+  auto small = t.texture(d);
+  D3D11_UNORDERED_ACCESS_VIEW_DESC w = {};
+  w.Format = RGBA, w.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+  auto written = t.write_view(small, w);
+  t.clear_float(written, {0, 0, 0, 1});
+  t.set_targets_and_views(c.view, written, 8);
+  t.set_vs(t.vertex_shader(leaving));
+  c.draw({Quad::at(0, 0, 8, 8, {255, 51, 0, 255}), Quad::at(0, 0, 8, 8, {0, 102, 255, 255})});
+  t.set_targets({c.view}), t.set_vs(c.vs);
+  D3D11_BOX row = {0, 0, 0, 8, 8, 1};
+  t.copy_region(c.target, 0, 0, 0, 0, small, 0, &row);
+  t.set_cs(t.compute_shader(turning)), t.set_cs_write_view(written, ~0u, 8), t.dispatch(1, 1, 1), t.set_cs_write_view(nullptr, ~0u, 8);
+  t.copy_region(c.target, 0, 16, 0, 0, small, 0, &row);
+  // And from pixels of four samples without any target.
+  D3D11_RASTERIZER_DESC1 r = {D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, FALSE, 4};
+  t.set_targets_and_views(nullptr, written), t.set_raster(t.raster(r)), t.set_ps(t.pixel_shader(writing_only));
+  c.draw({Quad::at(0, 0, 64, 64, {5, 5, 0, 0})});
+  t.set_targets({c.view}), t.set_raster(nullptr);
+  t.copy_region(c.target, 0, 32, 0, 0, small, 0, &row);
+  // A copy onto itself.
+  D3D11_BOX square = {0, 0, 0, 48, 48, 1};
+  t.set_ps(colors), c.draw({Quad::at(0, 64, 32, 32, RED), Quad::at(32, 96, 32, 32, GREEN)});
+  square = {0, 64, 0, 64, 128, 1};
+  t.copy_region(c.target, 0, 16, 80, 0, c.target, 0, &square);
+  next();
+
+  // Picture 3: the pixel shader says what goes to the stencil. Then only where that is 7.
+  Texture z;
+  z.format = DXGI_FORMAT_R24G8_TYPELESS, z.bind = D3D11_BIND_DEPTH_STENCIL;
+  auto depths = t.depth_target(t.texture(z), {DXGI_FORMAT_D24_UNORM_S8_UINT, 0, 0, 1, 0});
+  t.clear_depth(depths, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
+  t.set_targets({c.view}, depths);
+  auto s = depth_state(false, false, D3D11_COMPARISON_ALWAYS);
+  s.StencilEnable = TRUE;
+  s.FrontFace = s.BackFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS};
+  t.set_depth(t.depth(s), 1), t.set_ps(t.pixel_shader(marking));
+  c.draw({Quad::at(0, 0, 64, 64, {7}), Quad::at(64, 0, 64, 64, {8})});
+  s.FrontFace = s.BackFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_EQUAL};
+  t.set_depth(t.depth(s), 7), t.set_ps(colors);
+  c.draw({Quad::at(0, 0, 256, 256, GREEN)});
+  t.set_targets({c.view}), t.set_depth(nullptr);
+  // Doubles.
+  t.set_ps(t.pixel_shader(exact)), c.draw({Quad::at(0, 128, 256, 128, {})});
+  next();
+
+  auto &p = c.p;
+  PIXEL(0, 50, 50, {15, 240, 85, 255}), PIXEL(0, 200, 200, {240, 15, 170, 255});
+  PIXEL(1, 50, 50, {255, 0, 0, 255}), PIXEL(1, 50, 150, {0, 0, 0, 255}), PIXEL(1, 178, 50, {0, 255, 0, 255}), PIXEL(1, 178, 150, {0, 255, 0, 255});
+  PIXEL(2, 0, 0, {255, 51, 0, 255}), PIXEL(2, 1, 1, {0, 102, 255, 255});
+  PIXEL(2, 16, 0, {0, 204, 255, 255}), PIXEL(2, 17, 0, {255, 255, 255, 255});
+  PIXEL(2, 32 + 5, 5, {255, 51, 0, 255});
+  PIXEL(2, 8, 72, {255, 0, 0, 255}), PIXEL(2, 20, 84, {255, 0, 0, 255}), PIXEL(2, 40, 108, {255, 0, 0, 255}), PIXEL(2, 72, 136, {0, 255, 0, 255});
+  PIXEL(3, 32, 32, {0, 255, 0, 255}), PIXEL(3, 96, 32, {255, 255, 255, 255}), PIXEL(3, 200, 32, {0, 0, 255, 255});
+  PIXEL(3, 63, 200, {63, 63, 63, 63}), PIXEL(3, 191, 200, {191, 191, 191, 191});
+  return p;
+}
 // Lines of one pixel, plain and smooth, some of which pass behind the viewer; and a number that is made of the last
 // bits of a sine, as programs make random ones.
 template <class T> Picture lines() {

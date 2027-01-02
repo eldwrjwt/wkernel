@@ -27,14 +27,18 @@ enum Caps : uint32_t {
   ARCHITECTURE = 132,   // BOOL: draws in tiles
   MIN_PRECISION = 134,  // 2 UINTs: fewer bits in pixel shaders, in the others
   TILED_RESOURCES = 136, // 4: how far they are supported
-  // Their names are not known. All may be 0, for no, but the one of them that must not.
-  MARKER_OR_LATER = 137,
-  NOT_ZERO = 153, // 4: WARP has 32
-  LAST = 156
+  // What these mean is observed: one answer changed, and what CheckFeatureSupport says then. Of 151 and 155
+  // nothing was seen. All may be 0, for no, but ADDRESS_BITS.
+  MARKERS = 137,       // 4: 2 for yes
+  MEMORY = 145,        // 2 UINTs: shared with the processor, not known
+  LAYER_ANYWHERE = 152, // BOOL: every stage before the pixels chooses slice and viewport
+  ADDRESS_BITS = 153,  // 4: of the largest resource
+  LAST = 156           // 4 UINTs, the third for the standard swizzle
 };
 constexpr uint32_t FREE_THREADED = 1;     // D3D11DDICAPS_FREETHREADED
-constexpr uint32_t COMPUTE_AND_RAW = 2;   // what level 11.0 must have
-enum Level : uint32_t { LEVEL_10_0, LEVEL_10_1, LEVEL_11_0 };
+// For SHADER. The second is what level 11.0 must have; the last three are observed.
+constexpr uint32_t DOUBLES = 1, COMPUTE_AND_RAW = 2, STENCIL_FROM_PIXELS = 0x10, LOAD_MORE_FORMATS = 0x20, ORDERED_VIEWS = 0x40;
+enum Level : uint32_t { LEVEL_10_0, LEVEL_10_1, LEVEL_11_0, LEVEL_11_1 };
 
 struct GetCaps {
   Caps type;
@@ -509,7 +513,7 @@ using Flush = int32_t(Device *, uint32_t flags);
 using CheckFormatSupport = void(Device *, uint32_t format, uint32_t *support);
 constexpr uint32_t FORMAT_SAMPLE = 1, FORMAT_TARGET = 2, FORMAT_BLEND = 4, FORMAT_MULTISAMPLED_TARGET = 8,
                    FORMAT_MULTISAMPLED_LOAD = 0x10, FORMAT_VERTICES = 0x100, FORMAT_UNORDERED_ACCESS = 0x200,
-                   FORMAT_BUFFER = 0x400, FORMAT_GATHER = 0x4000;
+                   FORMAT_BUFFER = 0x400, FORMAT_GATHER = 0x4000, FORMAT_TYPED_LOAD = 0x20000; // the last is observed
 using CheckMultisample = void(Device *, uint32_t format, uint32_t samples, uint32_t flags, uint32_t *levels);
 struct CounterInfo {
   uint32_t last, at_once;

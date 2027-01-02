@@ -7,7 +7,7 @@
 
 #include "shader.h"
 
-System host = {nullptr, [] { return 0xb100u; }, nullptr, nullptr}; // D3D_FEATURE_LEVEL_11_1
+System host = {nullptr, [] { return 0xb100u; }, nullptr, nullptr, nullptr}; // D3D_FEATURE_LEVEL_11_1
 #define EXPECT(x) ((x) ? (void)0 : (printf("FAILED, line %d: %s\n", __LINE__, #x), exit(1)))
 
 // What a picture does not show: every field of a signature is where DXVK reads it.

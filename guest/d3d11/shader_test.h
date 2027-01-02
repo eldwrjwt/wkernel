@@ -45,7 +45,7 @@ inline Words integer(uint32_t a) { return {0x00004001, a}; }
 // --- Instructions
 
 enum Op {
-  ADD = 0, DP3 = 0x10, CUT_STREAM = 0x76, EMIT_STREAM = 0x75, ITOF = 0x2B, IADD = 0x1E, LD = 0x2D, MAD = 0x32, MOV = 0x36, MUL = 0x38, FRC = 0x1A, SINCOS = 0x4D, RET = 0x3E, SAMPLE = 0x45,
+  ADD = 0, DP3 = 0x10, CUT_STREAM = 0x76, EMIT_STREAM = 0x75, ITOF = 0x2B, IADD = 0x1E, LD = 0x2D, MAD = 0x32, MOV = 0x36, MUL = 0x38, FRC = 0x1A, SINCOS = 0x4D, DADD = 191, DTOF = 201, FTOD = 202, LD_TYPED = 0xA3, DCL_FLAGS = 0x6A, RET = 0x3E, SAMPLE = 0x45,
   SAMPLE_L = 0x48, UTOF = 0x56, LD_RAW = 0xA5, LD_STRUCTURED = 0xA7,
   DCL_RESOURCE = 0x58, DCL_CONSTANTS, DCL_SAMPLER, DCL_INPUT = 0x5F, DCL_INPUT_SGV, DCL_INPUT_PS = 0x62,
   DCL_OUTPUT = 0x65, DCL_OUTPUT_SIV = 0x67, DCL_TEMPS, DCL_RAW = 0xA1, DCL_STRUCTURED = 0xA2,
@@ -103,7 +103,9 @@ inline void sign(Words &file) {
 // --- Signatures
 
 enum Type : uint32_t { U32 = 1, S32, F32 };
-enum Value : uint32_t { NONE, POSITION, INSTANCE_ID = 8 };
+enum Value : uint32_t { NONE, POSITION, SLICE = 4, INSTANCE_ID = 8 };
+// What a shader needs beyond level 11.0, as its file says it (D3D_SHADER_REQUIRES_*).
+enum Needs : uint32_t { NOTHING, DOUBLE_NUMBERS = 1, VIEWS_EVERYWHERE = 4, MORE_VIEWS = 8, STENCIL_REFERENCE = 0x200, TYPED_LOADS = 0x800, SLICE_ANYWHERE = 0x2000 };
 struct Register {
   const char *name; // only the file has it
   uint32_t index, system_value, mask;
@@ -120,7 +122,7 @@ struct Shader {
 enum Stage : uint32_t { PIXEL = 0x00000050, VERTEX = 0x00010050, GEOMETRY = 0x00020050, HULL = 0x00030050, DOMAIN = 0x00040050, COMPUTE = 0x00050050 }; // model 5.0
 
 // `body` is all there is. `patch`: what is constant for a patch, in hull and domain shaders.
-inline Shader program(Stage stage, const Registers &in, const Registers &out, const std::vector<Words> &body, const Registers &patch = {}) {
+inline Shader program(Stage stage, const Registers &in, const Registers &out, const std::vector<Words> &body, const Registers &patch = {}, uint32_t needs = NOTHING) {
   Shader s;
   Words &t = s.tokens;
   t = {stage, 0};
@@ -156,6 +158,10 @@ inline Shader program(Stage stage, const Registers &in, const Registers &out, co
   chunks.push_back("SHEX");
   word(chunks.back(), t[1] * 4);
   chunks.back().append(reinterpret_cast<char *>(t.data()), t[1] * 4);
+  if (needs) {
+    chunks.push_back("SFI0");
+    for (uint32_t v : {8u, needs, 0u}) word(chunks.back(), v);
+  }
   std::string body_of_file;
   for (int i = 0; i < 4; i++) word(f, 0);
   word(f, 1);
@@ -173,7 +179,7 @@ inline Shader program(Stage stage, const Registers &in, const Registers &out, co
 }
 
 // The same without the declarations of inputs and outputs in `body`, for a vertex or pixel shader.
-inline Shader shader(Stage stage, const Registers &in, const Registers &out, const std::vector<Words> &body) {
+inline Shader shader(Stage stage, const Registers &in, const Registers &out, const std::vector<Words> &body, uint32_t needs = NOTHING) {
   std::vector<Words> all;
   uint32_t n = 0;
   for (auto &r : in) {
@@ -189,7 +195,7 @@ inline Shader shader(Stage stage, const Registers &in, const Registers &out, con
     all.push_back(r.system_value ? ins(DCL_OUTPUT_SIV, {o, {r.system_value}}) : ins(DCL_OUTPUT, {o}));
   }
   all.insert(all.end(), body.begin(), body.end());
-  return program(stage, in, out, all);
+  return program(stage, in, out, all, {}, needs);
 }
 
 } // namespace test

@@ -46,7 +46,7 @@ struct Ddi {
     ddi::CreateDevice c = {};
     c.table = &t;
     c.core_callbacks = &callbacks;
-    c.flags = ddi::LEVEL_11_0 << ddi::LEVEL_SHIFT;
+    c.flags = ddi::LEVEL_11_1 << ddi::LEVEL_SHIFT;
     ddi::CalcPrivateDeviceSize size = {};
     c.device = d = static_cast<ddi::Device *>(malloc(adapter.calc_private_device_size(o.adapter, &size)));
     DO(adapter.create_device(o.adapter, &c));
@@ -192,8 +192,8 @@ struct Ddi {
   void set_hs(ddi::Shader *s) { t.hs_set_shader(d, s); }
   void set_ds(ddi::Shader *s) { t.ds_set_shader(d, s); }
   void set_cs(ddi::Shader *s) { t.cs_set_shader(d, s); }
-  void set_cs_write_view(Uav v, uint32_t counter = ~0u) { t.cs_set_unordered_access_views(d, 0, 1, &v, &counter); }
-  void set_targets_and_views(Rtv r, Uav v) { uint32_t keep = ~0u; t.set_render_targets(d, &r, 1, 0, nullptr, &v, &keep, 1, 1, 1, 1); }
+  void set_cs_write_view(Uav v, uint32_t counter = ~0u, uint32_t slot = 0) { t.cs_set_unordered_access_views(d, slot, 1, &v, &counter); }
+  void set_targets_and_views(Rtv r, Uav v, uint32_t slot = 1) { uint32_t keep = ~0u; t.set_render_targets(d, &r, 1, 0, nullptr, &v, &keep, slot, 1, slot, 1); }
   void set_stream_target(Resource r) { uint32_t zero = 0; t.so_set_targets(d, r ? 1 : 0, r ? 0 : 1, &r, &zero); }
   void clear_uint(Uav v, std::array<uint32_t, 4> x) { t.clear_unordered_access_view_uint(d, v, x.data()); }
   void clear_float(Uav v, std::array<float, 4> x) { t.clear_unordered_access_view_float(d, v, x.data()); }
@@ -299,6 +299,7 @@ int main(int argc, char **argv) {
   COMPARE(stages);
   COMPARE(computing);
   COMPARE(lines);
+  COMPARE(options);
   long_run();
   puts("ok");
 }

@@ -356,6 +356,8 @@ void check_format_support(Device *d, uint32_t format, uint32_t *out) {
   if (only_reads_depth(format)) have &= ~D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
   *out = 0;
   for (auto b : BITS) if (have & b.api) *out |= b.ddi;
+  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 more = {DXGI_FORMAT(format), 0};
+  if (d->device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &more, sizeof more) >= 0 && more.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) *out |= FORMAT_TYPED_LOAD;
 }
 void check_multisample(Device *d, uint32_t format, uint32_t samples, uint32_t flags, uint32_t *levels) {
   *levels = 0;
@@ -848,7 +850,7 @@ void fill(DeviceTable *t) {
 
 // --- The adapter
 
-constexpr uint32_t LEVELS[] = {D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0}; // by Level
+constexpr uint32_t LEVELS[] = {D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1}; // by Level
 
 size_t calc_private_device_size(Adapter *, const CalcPrivateDeviceSize *c) {
   log("size of a device: version %08x, build %08x, flags %x", c->version, c->build, c->flags);
@@ -862,7 +864,7 @@ Result create_device(Adapter *, CreateDevice *c) {
   // is shared (32x32, A8), which is not written yet, and tries again for ever. Refused, it takes WARP.
   if (c->flags & NO_EXTRA_THREADS) return log("a device without threads is not possible"), NOT_IMPLEMENTED;
   uint32_t level = c->flags >> LEVEL_SHIFT & LEVEL_MASK;
-  if (level > LEVEL_11_0) return INVALID;
+  if (level > LEVEL_11_1) return INVALID;
   Device d = {nullptr, nullptr, c->core_callbacks, c->core_layer, 0, {}, c->kernel, c->runtime, nullptr, c->dxgi_callbacks};
   ID3D11Device *first;
   if (Result r = host.create(LEVELS[level], &first); r < 0) return r;
@@ -892,22 +894,39 @@ Result get_supported_versions(Adapter *, uint32_t *count, uint64_t *versions) {
   return OK;
 }
 
+// What DXVK says of the host's GPU. Nothing else is offered.
+template <class T> T feature(D3D11_FEATURE f) {
+  T t = {};
+  if (!host.feature || host.feature(f, sizeof t, &t) < 0) return {};
+  return t;
+}
+
 Result get_caps(Adapter *, const GetCaps *c) {
   uint32_t v[4] = {}, size = 4;
   switch (c->type) {
   // Without command lists the runtime keeps those of deferred contexts itself.
   case THREADING: v[0] = FREE_THREADED; break;
-  case SHADER: v[0] = COMPUTE_AND_RAW; break;
-  case PIPELINE:
-    for (uint32_t i = 0, most = host.level ? host.level() : 0; i < 3; i++) if (LEVELS[i] <= most) v[0] |= 1 << i;
+  case SHADER: {
+    auto o = feature<D3D11_FEATURE_DATA_D3D11_OPTIONS2>(D3D11_FEATURE_D3D11_OPTIONS2);
+    v[0] = COMPUTE_AND_RAW | (feature<D3D11_FEATURE_DATA_DOUBLES>(D3D11_FEATURE_DOUBLES).DoublePrecisionFloatShaderOps ? DOUBLES : 0) |
+           (o.PSSpecifiedStencilRefSupported ? STENCIL_FROM_PIXELS : 0) | (o.TypedUAVLoadAdditionalFormats ? LOAD_MORE_FORMATS : 0) |
+           (o.ROVsSupported ? ORDERED_VIEWS : 0);
     break;
-  case OPTIONS:
+  }
+  case PIPELINE:
+    for (uint32_t i = 0, most = host.level ? host.level() : 0; i < std::size(LEVELS); i++) if (LEVELS[i] <= most) v[0] |= 1 << i;
+    break;
+  case OPTIONS: // level 11.1 is refused without the first
+    v[0] = feature<D3D11_FEATURE_DATA_D3D11_OPTIONS>(D3D11_FEATURE_D3D11_OPTIONS).OutputMergerLogicOp;
+    size = 8;
+    break;
   case MIN_PRECISION: size = 8; break;
   case ARCHITECTURE:
-  case TILED_RESOURCES: break;
-  case NOT_ZERO: v[0] = 32; break;
+  case TILED_RESOURCES: break; // the entries for them are not written
+  case LAYER_ANYWHERE: v[0] = feature<D3D11_FEATURE_DATA_D3D11_OPTIONS3>(D3D11_FEATURE_D3D11_OPTIONS3).VPAndRTArrayIndexFromAnyShaderFeedingRasterizer; break;
+  case ADDRESS_BITS: v[0] = 32; break; // as WARP, and DXVK
   default:
-    if (c->type < MARKER_OR_LATER || c->type > LAST || c->size > sizeof v) {
+    if (c->type < MARKERS || c->type > LAST || c->size > sizeof v) {
       log("capability %u with %u bytes is not known", c->type, c->size);
       return INVALID;
     }

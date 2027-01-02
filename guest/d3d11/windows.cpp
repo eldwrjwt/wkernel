@@ -9,7 +9,7 @@
 #include "core.h"
 #include "dxvk.h"
 
-System host = {nullptr, dxvk_level, dxvk_create, &dxvk_surfaces};
+System host = {nullptr, dxvk_level, dxvk_feature, dxvk_create, &dxvk_surfaces};
 static HANDLE file;
 
 static void write(const char *line) {
