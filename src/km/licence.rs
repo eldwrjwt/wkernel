@@ -107,7 +107,7 @@ pub fn policy(buf: u64, len: u32, ret: u64) -> Result<Status> {
     if buf == 0 {
         return Err(BUFFER_TOO_SMALL);
     }
-    if buf.checked_add(u64::from(SPI_LEN)).is_none_or(|e| e > vm::GUEST_END) {
+    if buf.checked_add(u64::from(SPI_LEN)).is_none_or(|e| e > vm::guest_end()) {
         return Err(ACCESS_VIOLATION);
     }
     let (in_ptr, out_ptr, in_len, out_cap_in) = unsafe {
@@ -124,10 +124,10 @@ pub fn policy(buf: u64, len: u32, ret: u64) -> Result<Status> {
     if in_len > MAX_INPUT_LEN {
         return Err(INVALID_PARAMETER);
     }
-    if in_ptr.checked_add(u64::from(in_len)).is_none_or(|e| e > vm::GUEST_END) {
+    if in_ptr.checked_add(u64::from(in_len)).is_none_or(|e| e > vm::guest_end()) {
         return Err(ACCESS_VIOLATION);
     }
-    if out_ptr != 0 && out_ptr.checked_add(u64::from(out_cap_in)).is_none_or(|e| e > vm::GUEST_END) {
+    if out_ptr != 0 && out_ptr.checked_add(u64::from(out_cap_in)).is_none_or(|e| e > vm::guest_end()) {
         return Err(ACCESS_VIOLATION);
     }
     let input = unsafe { vm::slice(in_ptr, in_len as usize).to_vec() };

@@ -66,7 +66,7 @@ pub fn want_walk(place: &str) {
 
 /// Code that is not ours.
 fn foreign(pc: u64) -> bool {
-    image::at(pc).is_some() || (PAGE..crate::vm::GUEST_END).contains(&pc)
+    image::at(pc).is_some() || (PAGE..crate::vm::guest_end()).contains(&pc)
 }
 fn callers(f: &Frame, c: Context) {
     if image::at(f.pc()).is_some() {

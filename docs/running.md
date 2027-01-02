@@ -183,6 +183,17 @@ the path of the host's `libvulkan.so.1`.
 
 `guest/vulkan/test/run.sh` runs the tests of the bridge itself.
 
+## Address space on ARM64
+
+Programs have 64 TB for their addresses, as on x64, if the host's kernel has 48 bits for a process. With 39 bits, as
+many Android kernels have, they have 256 GB, and are told so. That is enough for the desktop, but not for
+programs that want to reserve more. Known ones are those with V8's sandbox, for which V8 checks that there is more
+than a terabyte: Chromium for ARM64 opens its window, and each page ends with `STATUS_BREAKPOINT`.
+
+What counts is the host's kernel alone, which is asked at the start. A limit for addresses (`ulimit -v`) does not
+make it less: then the first reservation that is too much fails, as on x64, and that may be the kernel's own.
+`WKERNEL_39_BITS=1` in the environment has it use the small space on any host.
+
 ## x64 programs on ARM64
 
 Windows' own translator runs them, and learns from the registry what the processor can do. That is what the host

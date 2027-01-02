@@ -12,7 +12,7 @@
 use crate::{
     arch::{self, HostCall},
     kernel::kernel,
-    vm::GUEST_END,
+    vm::guest_end,
 };
 use libc::*;
 use std::{
@@ -306,7 +306,7 @@ const fn ioctl_key(n: u32) -> u32 {
 /// Serves a call that the filter has stopped. True if it was one of the host's.
 pub fn trapped(uc: *mut c_void) -> bool {
     let c = unsafe { HostCall::new(uc) };
-    if c.pc() < GUEST_END {
+    if c.pc() < guest_end() {
         return false;
     }
     let (nr, a) = (c.number(), c.args());
@@ -490,7 +490,7 @@ fn program() -> Vec<sock_filter> {
         // seccomp_data: nr, arch, instruction_pointer (low, high), args. Guest code has a filter of
         // its own, and the handler's calls pass.
         stmt(BPF_LD | BPF_W | BPF_ABS, 12),
-        jump(BPF_JGE, (GUEST_END >> 32) as u32, 1, 0),
+        jump(BPF_JGE, (guest_end() >> 32) as u32, 1, 0),
         ALLOW,
         jump(BPF_JEQ, (gate >> 32) as u32, 0, 3),
         stmt(BPF_LD | BPF_W | BPF_ABS, 8),
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn the_filter_stops_what_makes_descriptors() {
         let p = program();
-        let at = GUEST_END + 0x1234;
+        let at = guest_end() + 0x1234;
         let of = |nr, a0, a1| verdict(&p, nr, at, [a0, a1, 0, 0, 0, 0]);
         for (nr, k) in arch::HOST_CALLS {
             let want = match k {
@@ -563,7 +563,7 @@ mod tests {
             };
             assert_eq!(of(*nr, 0, 0x4010_0000_0005), want, "{nr} {k:?}");
             assert_eq!(verdict(&p, *nr, arch::host_gate(), [0; 6]), SECCOMP_RET_ALLOW);
-            assert_eq!(verdict(&p, *nr, GUEST_END - 1, [0; 6]), SECCOMP_RET_ALLOW);
+            assert_eq!(verdict(&p, *nr, guest_end() - 1, [0; 6]), SECCOMP_RET_ALLOW);
         }
         for nr in [SYS_read, SYS_write, SYS_close, SYS_mmap, SYS_futex, SYS_exit_group] {
             assert_eq!(of(nr, 1, 2), SECCOMP_RET_ALLOW);

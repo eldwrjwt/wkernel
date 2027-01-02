@@ -14,11 +14,15 @@ use std::{
 };
 
 /// Above the guest, below the heap.
-const BASE: u64 = crate::vm::GUEST_END + 0x10_0000_0000;
+fn base() -> u64 {
+    crate::vm::guest_end() + 0x10_0000_0000
+}
 const SIZE: u64 = 0x1000_0000;
 const STUBS: u64 = 0x20_0000;
 /// Views that drivers map; see `mm`.
-pub const VIEWS: std::ops::Range<u64> = BASE + SIZE..crate::vm::GUEST_END + 0x1F_0000_0000;
+pub fn views() -> std::ops::Range<u64> {
+    base() + SIZE..crate::vm::guest_end() + 0x1F_0000_0000
+}
 
 const KERNEL: &str = "ntoskrnl.exe";
 const FILES: &[&str] = &[
@@ -65,7 +69,7 @@ static MISSING: OnceLock<Vec<String>> = OnceLock::new();
 static TOLD: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
 /// Files that have the functions of API sets, by the set's name without its last number.
 static HOSTS: OnceLock<HashMap<String, String>> = OnceLock::new();
-static NEXT_STUB: AtomicU64 = AtomicU64::new(BASE);
+static STUBS_USED: AtomicU64 = AtomicU64::new(0);
 
 pub fn drivers() -> &'static [Driver] {
     DRIVERS.get().map_or(&[], |d| d)
@@ -77,7 +81,7 @@ pub fn find(name: &str) -> Option<&'static Driver> {
 }
 /// The driver an address belongs to.
 pub fn at(addr: u64) -> Option<&'static Driver> {
-    if !(BASE..BASE + SIZE).contains(&addr) {
+    if !(base()..base() + SIZE).contains(&addr) {
         return None;
     }
     drivers().iter().find(|d| (d.base..d.base + u64::from(d.pe.image_size)).contains(&addr))
@@ -114,15 +118,15 @@ impl Driver {
 
 /// Puts code where drivers can call it.
 fn stub(code: &[u8]) -> u64 {
-    let at = NEXT_STUB.fetch_add((code.len() as u64 + 15) & !15, Relaxed);
-    assert!(at + 64 < BASE + STUBS, "no room for stubs");
+    let at = base() + STUBS_USED.fetch_add((code.len() as u64 + 15) & !15, Relaxed);
+    assert!(at + 64 < base() + STUBS, "no room for stubs");
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
     arch::flush_code(at, code.len() as u64);
     at
 }
 /// Where to go from a driver's code for `to`, which may be too far away for a short jump.
 fn near(to: u64) -> u64 {
-    if (BASE..BASE + SIZE).contains(&to) { to } else { stub(&arch::jump(to)) }
+    if (base()..base() + SIZE).contains(&to) { to } else { stub(&arch::jump(to)) }
 }
 /// What drivers are to call to get to a function of ours.
 pub fn callable(f: *const ()) -> u64 {
@@ -226,8 +230,8 @@ fn lower(code: &mut [u8], fixed: impl Fn(usize) -> bool) {
         }
         let v = match code[at..at + 8] {
             [a, b @ ..0x10, 0, 0, 0x80, ..] => crate::boot::SHARED_DATA + u64::from(u16::from_le_bytes([a, b])),
-            [0, 0, 0xFF, 0xFF, 0xFF, ..] => crate::vm::GUEST_END,
-            [0xFF, 0xFF, 0xFE, 0xFF, 0xFF, ..] => crate::vm::GUEST_END - 1,
+            [0, 0, 0xFF, 0xFF, 0xFF, ..] => crate::vm::guest_end(),
+            [0xFF, 0xFF, 0xFE, 0xFF, 0xFF, ..] => crate::vm::guest_end() - 1,
             _ => continue,
         };
         code[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -462,12 +466,12 @@ pub fn init() -> Result<bool> {
     unsafe {
         let flags = libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE;
         let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-        if libc::mmap(BASE as *mut _, SIZE as usize, prot, flags, -1, 0) as u64 != BASE {
+        if libc::mmap(base() as *mut _, SIZE as usize, prot, flags, -1, 0) as u64 != base() {
             return Err(host_error());
         }
     }
     let mut all = vec![];
-    let mut base = BASE + STUBS;
+    let mut base = base() + STUBS;
     for f in FILES {
         match load(f, base) {
             Ok(d) => {
@@ -510,7 +514,7 @@ mod tests {
         let others = [shared + 0x1000, 0xFFFF_F781_0000_0000, end + 1, end - 2, 0x7FFF_0000_0000];
         let mut c = code(&[&[shared + 0x320, end, end - 1, shared][..], &others].concat());
         lower(&mut c, |at| at == 26);
-        let (s, e) = (crate::boot::SHARED_DATA, crate::vm::GUEST_END);
+        let (s, e) = (crate::boot::SHARED_DATA, crate::vm::guest_end());
         assert!(c == code(&[&[s + 0x320, e, e - 1, shared][..], &others].concat()));
     }
 }

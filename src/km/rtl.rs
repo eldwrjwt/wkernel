@@ -21,10 +21,10 @@ pub fn init() {
             unsafe { vm::store(at, &v.to_le_bytes()[..n]) };
         }
     };
-    set("MmUserProbeAddress", vm::GUEST_END, 8);
-    set("MmHighestUserAddress", vm::GUEST_END - 1, 8);
+    set("MmUserProbeAddress", vm::guest_end(), 8);
+    set("MmHighestUserAddress", vm::guest_end() - 1, 8);
     // Everything of ours is above the guest.
-    set("MmSystemRangeStart", vm::GUEST_END, 8);
+    set("MmSystemRangeStart", vm::guest_end(), 8);
     set("NlsAnsiCodePage", 1252, 2);
     set("NlsOemCodePage", 437, 2);
     set("NlsMbCodePageTag", 0, 1);

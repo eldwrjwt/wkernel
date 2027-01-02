@@ -65,7 +65,7 @@ pub fn lock(m: u64, user: bool, write: bool) {
     }
     let (at, len) = (at, get::<u32>(m, mdl::COUNT).into());
     let mut flags = get::<u16>(m, mdl::FLAGS) | mdl::WRITE;
-    if at < vm::GUEST_END && !crate::kernel::vm().may_write(at, len) {
+    if at < vm::guest_end() && !crate::kernel::vm().may_write(at, len) {
         if user {
             crate::guard::refused(ACCESS_VIOLATION, 1, at);
         }
@@ -80,7 +80,7 @@ fn mapped(m: u64) -> u64 {
     let flags = get::<u16>(m, mdl::FLAGS);
     let to = if image::at(at).is_some_and(|d| d.is_code((at - d.base) as u32)) {
         mm::alias(at, len)
-    } else if flags & (mdl::WRITE | mdl::HAS_ADDRESS) == mdl::WRITE && at < vm::GUEST_END {
+    } else if flags & (mdl::WRITE | mdl::HAS_ADDRESS) == mdl::WRITE && at < vm::guest_end() {
         crate::kernel::vm().view(at, len)
     } else {
         return ready(m);
@@ -100,12 +100,12 @@ fn unmap(m: u64) {
     if flags & mdl::HAS_ADDRESS == 0 || to == at || to == 0 {
         return;
     }
-    if at < vm::GUEST_END {
+    if at < vm::guest_end() {
         // It may have been code. The guest's own address may be gone by now.
         crate::arch::flush_code(to, len);
     }
     vm::drop_view(to, len);
-    if at < vm::GUEST_END {
+    if at < vm::guest_end() {
         set(m, mdl::FLAGS, flags & !mdl::HAS_ADDRESS);
     } else {
         ready(m);

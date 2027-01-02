@@ -175,7 +175,7 @@ impl Frame {
         // `str x16, [sp]`: the stubs for translated programs put a return address below the arguments,
         // as a call of x64 does.
         const PUSH: u32 = 0xF900_03F0;
-        let below = || if (8..vm::GUEST_END).contains(&self.pc()) && unsafe { vm::read::<u32>(self.pc() - 8) } == PUSH { 16 } else { 0 };
+        let below = || if (8..vm::guest_end()).contains(&self.pc()) && unsafe { vm::read::<u32>(self.pc() - 8) } == PUSH { 16 } else { 0 };
         i.checked_sub(8).map(|i| self.sp().wrapping_add(8 * i as u64 + below()))
     }
     pub fn set_ret(&mut self, v: u64) {

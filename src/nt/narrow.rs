@@ -121,9 +121,9 @@ pub fn begun() -> bool {
 }
 
 /// The highest address that the program of the calling process is told of.
-static HIGHEST: AtomicU64 = AtomicU64::new(vm::GUEST_END - vm::GRAIN - 1);
+static HIGHEST: AtomicU64 = AtomicU64::new(u64::MAX);
 pub fn highest() -> u64 {
-    HIGHEST.load(Relaxed)
+    HIGHEST.load(Relaxed).min(vm::guest_end() - vm::GRAIN - 1)
 }
 
 /// Makes the calling process, which has nothing yet, one of these if its program is.

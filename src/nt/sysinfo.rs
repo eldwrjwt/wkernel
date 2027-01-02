@@ -2,7 +2,7 @@ use super::{Blob, Handler, caches::{self, Cache}, firmware, put, registry, reply
 use crate::{
     arch,
     status::*,
-    vm::{self, GRAIN, GUEST_END, PAGE},
+    vm::{self, GRAIN, PAGE, guest_end},
 };
 use std::sync::OnceLock;
 
@@ -290,7 +290,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             .d(GRAIN as u32)
             .d(0)
             .q(GRAIN)
-            .q(if class == 0x3E { super::narrow::highest() } else { GUEST_END - GRAIN - 1 })
+            .q(if class == 0x3E { super::narrow::highest() } else { guest_end() - GRAIN - 1 })
             .q(mask)
             .b(n as u8)
             .zero(7),

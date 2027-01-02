@@ -20,7 +20,9 @@ use std::{
 };
 
 /// Above the guest, and not far: some address spaces have 39 bits.
-const BASE: usize = crate::vm::GUEST_END as usize + 0x20_0000_0000;
+fn base() -> usize {
+    crate::vm::guest_end() as usize + 0x20_0000_0000
+}
 const SIZE: usize = 16 << 30;
 const CLASSES: usize = 80;
 /// Freed blocks from this size on give their pages back.
@@ -57,7 +59,7 @@ static HEAP: Heap = Heap;
 static MAPPED: AtomicU64 = AtomicU64::new(0);
 
 fn head() -> &'static Head {
-    let p = BASE as *mut Head;
+    let p = base() as *mut Head;
     if MAPPED.load(Acquire) == 0 {
         // The first allocation is made before there is a second thread.
         unsafe {
@@ -72,9 +74,9 @@ fn head() -> &'static Head {
             if m != p.cast() {
                 libc::abort();
             }
-            large::shared(BASE);
-            (*p).last.store((BASE + SIZE) as u64, Relaxed);
-            (*p).next.store((BASE + size_of::<Head>()).next_multiple_of(CHUNK) as u64, Relaxed);
+            large::shared(base());
+            (*p).last.store((base() + SIZE) as u64, Relaxed);
+            (*p).next.store((base() + size_of::<Head>()).next_multiple_of(CHUNK) as u64, Relaxed);
         }
         MAPPED.store(1, Release);
     }
@@ -98,7 +100,7 @@ fn class(l: Layout) -> (usize, usize) {
 
 impl Head {
     fn owner(&self, p: *mut u8) -> &Part {
-        &self.parts[self.owners[(p as usize - BASE) / CHUNK].load(Relaxed) as usize]
+        &self.parts[self.owners[(p as usize - base()) / CHUNK].load(Relaxed) as usize]
     }
 
     /// Room that was never used, a whole number of chunks; 0 if there is none.
@@ -117,7 +119,7 @@ impl Head {
             if large { self.last.fetch_add(size, SeqCst) } else { self.next.fetch_sub(size, SeqCst) };
             return 0;
         }
-        for c in (at - BASE as u64) / CHUNK as u64..(at + size - BASE as u64) / CHUNK as u64 {
+        for c in (at - base() as u64) / CHUNK as u64..(at + size - base() as u64) / CHUNK as u64 {
             self.owners[c as usize].store(part as u8, Relaxed);
         }
         if !large && (at as usize).is_multiple_of(large::SIZE) {
@@ -223,7 +225,7 @@ mod tests {
     #[test]
     fn blocks_go_back_to_where_they_came_from() {
         let l = Layout::from_size_align(3000, 8).unwrap();
-        let of = |p: usize| head().owners[(p - BASE) / CHUNK].load(Relaxed);
+        let of = |p: usize| head().owners[(p - base()) / CHUNK].load(Relaxed);
         let all: Vec<usize> = (0..2000).map(|_| unsafe { HEAP.alloc(l) } as usize).collect();
         let parts: Vec<u8> = all.iter().map(|p| of(*p)).collect();
         for (i, p) in all.iter().enumerate() {

@@ -12,8 +12,32 @@ use std::{
 
 /// Guest addresses are below this, those of the kernel and the host above; seccomp can test it
 /// with the high word of the pc alone. Programs reserve terabytes and look for places all over the
-/// address space. On ARM64 it fits the 39 bits that many Android kernels have for it.
-pub const GUEST_END: u64 = if cfg!(target_arch = "aarch64") { 1 << 38 } else { 1 << 46 };
+/// address space.
+#[cfg(target_arch = "x86_64")]
+pub const GUEST_END: u64 = WIDE;
+#[cfg(target_arch = "x86_64")]
+pub const fn guest_end() -> u64 {
+    GUEST_END
+}
+/// On ARM64 it is as much only if the host has 48 bits for addresses, as most servers. Many Android
+/// kernels have 39: then programs get half of that, and some want more, as Chromium for ARM64. It is
+/// the same with WKERNEL_39_BITS in the host's environment, to try that out.
+#[cfg(target_arch = "aarch64")]
+pub fn guest_end() -> u64 {
+    static END: AtomicU64 = AtomicU64::new(0);
+    match END.load(Relaxed) {
+        0 => {
+            // The heap asks first, before `main`. The host puts this at the end of what it has.
+            let at = unsafe { libc::getauxval(libc::AT_RANDOM) };
+            let narrow = at >> 39 == 0 || !unsafe { libc::getenv(c"WKERNEL_39_BITS".as_ptr()) }.is_null();
+            let end = if narrow { 1 << 38 } else { WIDE };
+            END.store(end, Relaxed);
+            end
+        }
+        end => end,
+    }
+}
+const WIDE: u64 = 1 << 46;
 pub const PAGE: u64 = 0x1000;
 /// Whether the host's pages are the guest's. Programs protect and map single pages of 4 KiB, and
 /// bigger ones cannot be divided.
@@ -315,11 +339,11 @@ impl Vm {
     /// The same the other way round.
     pub fn is_native(&self, addr: u64) -> bool {
         let bit = addr / PAGE;
-        self.native_code != 0 && addr < GUEST_END && unsafe { read::<u64>(self.native_code + bit / 64 * 8) } >> (bit % 64) & 1 != 0
+        self.native_code != 0 && addr < guest_end() && unsafe { read::<u64>(self.native_code + bit / 64 * 8) } >> (bit % 64) & 1 != 0
     }
     /// The highest address for what the kernel makes for the program itself.
     pub fn highest(&self) -> u64 {
-        if self.low { u32::MAX.into() } else { GUEST_END - 1 }
+        if self.low { u32::MAX.into() } else { guest_end() - 1 }
     }
 
     fn find(&self, addr: u64) -> Option<(u64, &Region)> {
@@ -354,18 +378,18 @@ impl Vm {
     ) -> Result<u64> {
         let protect = protect & !PAGE_TARGETS_INVALID;
         host_prot(protect)?;
-        let limit = limit.min(GUEST_END - 1);
+        let limit = limit.min(guest_end() - 1);
         let (base, size) = if addr != 0 {
             let b = addr & !(GRAIN - 1);
             (b, align_up(addr.checked_add(size).ok_or(INVALID_PARAMETER)?, PAGE) - b)
         } else {
             (0, align_up(size, PAGE))
         };
-        if size == 0 || size > GUEST_END {
+        if size == 0 || size > guest_end() {
             return Err(INVALID_PARAMETER);
         }
         let base = if addr != 0 {
-            if base < LOWEST || base + size > GUEST_END {
+            if base < LOWEST || base + size > guest_end() {
                 return Err(INVALID_PARAMETER);
             }
             if !self.is_free(base, size) {
@@ -399,7 +423,7 @@ impl Vm {
     /// The highest free place for a range up to `limit`. Somebody may still have to be asked for it.
     pub fn highest_free(&self, size: u64, limit: u64, align: u64) -> Result<u64> {
         let (size, align) = (align_up(size, PAGE), align.max(GRAIN));
-        let mut end = limit.min(GUEST_END - 1) + 1;
+        let mut end = limit.min(guest_end() - 1) + 1;
         loop {
             let at = end.checked_sub(size).ok_or(NO_MEMORY)? & !(align - 1);
             if at < LOWEST {
@@ -669,12 +693,12 @@ impl Vm {
 
     /// Like NtQueryVirtualMemory(MemoryBasicInformation).
     pub fn query(&self, addr: u64) -> Result<Info> {
-        if addr >= GUEST_END {
+        if addr >= guest_end() {
             return Err(INVALID_PARAMETER);
         }
         let addr = addr & !(PAGE - 1);
         let Some((b, r)) = self.find(addr) else {
-            let end = self.regions.range(addr..).next().map_or(GUEST_END, |(b, _)| *b);
+            let end = self.regions.range(addr..).next().map_or(guest_end(), |(b, _)| *b);
             return Ok(Info {
                 base: addr,
                 alloc_base: 0,
@@ -1066,7 +1090,7 @@ mod tests {
         assert_eq!(pages(&vm), [62, 128, 129, 130]);
         vm.set_native(0, 256 * PAGE, false);
         assert_eq!(pages(&vm), []);
-        assert!(!vm.is_native(GUEST_END));
+        assert!(!vm.is_native(guest_end()));
         // Without a translator nobody asks, and nothing is written.
         vm.native_code = 0;
         vm.set_native(0, PAGE, true);
@@ -1114,7 +1138,7 @@ mod tests {
     #[test]
     fn what_a_process_is_charged_for() {
         let mut vm = Vm::default();
-        let b = vm.reserve(0, 64 * PAGE, PAGE_READWRITE, MEM_PRIVATE, GUEST_END, 0).unwrap();
+        let b = vm.reserve(0, 64 * PAGE, PAGE_READWRITE, MEM_PRIVATE, guest_end(), 0).unwrap();
         vm.commit(b, 8 * PAGE, PAGE_READWRITE).unwrap();
         vm.commit(b + 4 * PAGE, 8 * PAGE, PAGE_READONLY).unwrap();
         assert_eq!((vm.sizes.space, vm.sizes.charged), (64 * PAGE, 12 * PAGE));
@@ -1123,7 +1147,7 @@ mod tests {
         // A part from the middle, with two pages that are not committed.
         vm.release(b + 4 * PAGE, 6 * PAGE).unwrap();
         assert_eq!((vm.sizes.space, vm.sizes.charged), (58 * PAGE, 4 * PAGE));
-        let v = vm.reserve(0, 4 * PAGE, PAGE_READONLY, MEM_MAPPED, GUEST_END, 0).unwrap();
+        let v = vm.reserve(0, 4 * PAGE, PAGE_READONLY, MEM_MAPPED, guest_end(), 0).unwrap();
         vm.commit(v, 4 * PAGE, PAGE_READONLY).unwrap();
         assert_eq!((vm.sizes.views, vm.sizes.charged), (4 * PAGE, 4 * PAGE));
         for at in [v, b, b + 10 * PAGE] {
@@ -1134,7 +1158,7 @@ mod tests {
 
     #[test]
     fn a_terabyte_costs_nothing() {
-        let (mut vm, size) = (Vm::default(), GUEST_END / 64);
+        let (mut vm, size) = (Vm::default(), guest_end() / 64);
         let b = vm.reserve(0, size, PAGE_NOACCESS, MEM_PRIVATE, u64::MAX, 0).unwrap();
         vm.commit(b + size / 2, 3 * PAGE, PAGE_READWRITE).unwrap();
         let i = vm.query(b + size / 2 + PAGE).unwrap();
@@ -1172,7 +1196,7 @@ mod tests {
         let at = b + PAGE - 2;
         assert!(!vm.may_write(at, 4));
         let to = vm.view(at, 4).unwrap();
-        assert!(to >= GUEST_END && to % PAGE == at % PAGE);
+        assert!(to >= guest_end() && to % PAGE == at % PAGE);
         let (all, view) = unsafe { (std::slice::from_raw_parts(b as *const u8, size as usize), to as *mut [u8; 4]) };
         assert!(all.iter().all(|c| *c == 0x90));
         unsafe { view.write_volatile([1, 2, 3, 4]) };

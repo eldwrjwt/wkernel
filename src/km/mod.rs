@@ -337,7 +337,7 @@ pub fn init() -> Result<()> {
     if !image::init()? {
         return Ok(());
     }
-    state().next_view.store(image::VIEWS.start, Relaxed);
+    state().next_view.store(image::views().start, Relaxed);
     obj::init();
     rtl::init();
     se::init();
@@ -548,7 +548,7 @@ pub fn dispatch(cx: &mut Cx, n: u32) -> bool {
     // Nobody knows how many arguments there are, and the stack may end before the last.
     let mut a = [0u64; 20];
     for (i, a) in a.iter_mut().enumerate() {
-        if cx.frame.arg_at(i).is_none_or(|p| ps::on_stack(p) && p < vm::GUEST_END) {
+        if cx.frame.arg_at(i).is_none_or(|p| ps::on_stack(p) && p < vm::guest_end()) {
             *a = cx.a(i);
         }
     }

@@ -26,7 +26,7 @@ impl View {
 
 /// Maps a page a driver has touched, if it belongs to a view. `absent`: nothing was there.
 pub fn fault(addr: u64, absent: bool) -> bool {
-    if !image::VIEWS.contains(&addr) {
+    if !image::views().contains(&addr) {
         return false;
     }
     // The table of objects may be locked by whoever touched the page.
@@ -108,7 +108,7 @@ pub fn map_view(section: u64, base: *mut u64, size: *mut u64, offset: u64) -> St
     t.hold(id);
     drop(t);
     let at = state().next_view.fetch_add(align_up(n, GRAIN) + GRAIN, AcqRel);
-    if at + n > image::VIEWS.end {
+    if at + n > image::views().end {
         return NO_MEMORY;
     }
     state().views.lock().insert(at, View { size: n, offset, section: s, id });
@@ -195,7 +195,7 @@ exports! { TABLE:
     MmCopyVirtualMemory(from: u64, at: u64, to: u64, out: u64, size: u64, mode: u8, done: *mut u64) -> Status {
         use crate::nt::memory::{PARTIAL_COPY, transfer};
         // For a program only between what belongs to programs.
-        let beyond = |p: u64| p.checked_add(size).is_none_or(|e| e > crate::vm::GUEST_END);
+        let beyond = |p: u64| p.checked_add(size).is_none_or(|e| e > crate::vm::guest_end());
         if mode != 0 && (beyond(at) || beyond(out)) {
             return ACCESS_VIOLATION;
         }

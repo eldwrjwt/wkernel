@@ -326,7 +326,7 @@ extern "C" fn probe(c: &mut Context) -> u64 {
         if p & (align & 0xFFFF_FFFF).wrapping_sub(1) != 0 {
             raise(c, 0x8000_0002, &[]);
         }
-        if p.checked_add(len).is_none_or(|e| e > crate::vm::GUEST_END) {
+        if p.checked_add(len).is_none_or(|e| e > crate::vm::guest_end()) {
             raise(c, ACCESS_VIOLATION, &[0, p]);
         }
     }

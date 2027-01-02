@@ -7,11 +7,15 @@ use std::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering::*},
 };
 
-const BASE: usize = crate::vm::GUEST_END as usize + 0x1F_0000_0000;
+fn base() -> usize {
+    crate::vm::guest_end() as usize + 0x1F_0000_0000
+}
 const COUNT: usize = 4000;
 /// What a stack takes, with a page below it that ends the process if it is touched.
 const STEP: usize = 1 << 20;
-const FIRST: usize = BASE + (1 << 20);
+fn first() -> usize {
+    base() + (1 << 20)
+}
 
 /// Who has the stacks: the host's thread in the lower half, its process in the upper one. The
 /// host itself clears the lower half when the thread has left its stack for good.
@@ -21,15 +25,15 @@ struct Owners {
 }
 
 fn owners() -> &'static Owners {
-    unsafe { &*(BASE as *const Owners) }
+    unsafe { &*(base() as *const Owners) }
 }
 
 /// Maps the stacks, before there is a second process.
 pub fn prepare() {
     let flags = MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE;
-    let size = FIRST - BASE + COUNT * STEP;
-    let m = unsafe { mmap(BASE as *mut c_void, size, PROT_READ | PROT_WRITE, flags, -1, 0) };
-    assert_eq!(m, BASE as *mut c_void, "no room for stacks");
+    let size = first() - base() + COUNT * STEP;
+    let m = unsafe { mmap(base() as *mut c_void, size, PROT_READ | PROT_WRITE, flags, -1, 0) };
+    assert_eq!(m, base() as *mut c_void, "no room for stacks");
 }
 
 /// The calling host thread, as an owner.
@@ -45,7 +49,7 @@ pub fn take() -> usize {
         let i = o.next.fetch_add(1, Relaxed) as usize % COUNT;
         let old = o.of[i].load(Acquire);
         if old as u32 == 0 && o.of[i].compare_exchange(old, me, AcqRel, Relaxed).is_ok() {
-            let low = FIRST + i * STEP;
+            let low = first() + i * STEP;
             unsafe { mprotect(low as *mut c_void, 4096, PROT_NONE) };
             return low + STEP;
         }
@@ -54,7 +58,7 @@ pub fn take() -> usize {
 }
 
 fn index(at: usize) -> Option<usize> {
-    at.checked_sub(FIRST).map(|n| n / STEP).filter(|i| *i < COUNT)
+    at.checked_sub(first()).map(|n| n / STEP).filter(|i| *i < COUNT)
 }
 
 /// Whether all processes see what is at `at`, and it is a stack.
@@ -64,7 +68,7 @@ pub fn is_shared(at: u64) -> bool {
 
 /// Whether `at` is on one of the stacks and has less than `size` bytes below it.
 pub fn is_full(at: u64, size: usize) -> bool {
-    index(at as usize).is_some_and(|i| (at as usize) < FIRST + i * STEP + 4096 + size)
+    index(at as usize).is_some_and(|i| (at as usize) < first() + i * STEP + 4096 + size)
 }
 
 /// Gives the stack that `at` is in from one owner to another, 0 being none. False if it is not
@@ -76,7 +80,7 @@ pub fn pass(at: u64, from: u64, to: u64) -> bool {
 /// The upper end of the stack that the caller is on, if it is one of these.
 pub fn top() -> Option<usize> {
     let here = 0u8;
-    index(&raw const here as usize).map(|i| FIRST + (i + 1) * STEP)
+    index(&raw const here as usize).map(|i| first() + (i + 1) * STEP)
 }
 
 thread_local! {

@@ -19,7 +19,7 @@ thread_local! {
 /// stack grow.
 pub fn refusal(addr: u64) -> Option<Status> {
     // The fault may have come while the calling thread has the lock.
-    if addr >= vm::GUEST_END || !kernel::in_guest() || kernel::me().vm.is_mine() || !kernel::vm().take_guard(addr) {
+    if addr >= vm::guest_end() || !kernel::in_guest() || kernel::me().vm.is_mine() || !kernel::vm().take_guard(addr) {
         return Some(ACCESS_VIOLATION);
     }
     (!super::thread::grow_stack(addr)).then_some(GUARD_PAGE_VIOLATION)
@@ -29,12 +29,12 @@ pub fn refusal(addr: u64) -> Option<Status> {
 pub fn watched(f: &Frame, sig: i32, addr: u64) -> bool {
     sig == libc::SIGSEGV
         && f.fault_kind() == 1
-        && addr < vm::GUEST_END
+        && addr < vm::guest_end()
         && kernel::in_guest()
         && kernel::me().watches.load(Acquire)
         && !kernel::me().vm.is_mine()
         && kernel::vm().wrote(addr)
-        || sig == libc::SIGSEGV && f.fault_kind() == 1 && addr < vm::GUEST_END && writes_code(f.pc() >= vm::GUEST_END, addr)
+        || sig == libc::SIGSEGV && f.fault_kind() == 1 && addr < vm::guest_end() && writes_code(f.pc() >= vm::guest_end(), addr)
 }
 /// The same for code of a translated program, which the kernel may write to, and the translator
 /// when it says so.

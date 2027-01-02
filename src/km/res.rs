@@ -16,7 +16,7 @@ fn extent(addr: u64) -> u64 {
     if let Some(d) = image::at(addr) {
         return d.base + u64::from(d.pe.image_size) - addr;
     }
-    if addr >= GUEST_END {
+    if addr >= guest_end() {
         let v = state().views.lock();
         return v.range(..=addr).next_back().map_or(0, |(at, v)| (at + v.size()).saturating_sub(addr));
     }

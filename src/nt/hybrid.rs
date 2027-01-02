@@ -85,7 +85,7 @@ pub fn begin(pe: &Pe) -> Result<()> {
     }
     let mut vm = kernel::vm();
     let map = vm.reserve(0, BITMAP, PAGE_READWRITE, MEM_PRIVATE, u64::MAX, 0)?;
-    vm.commit(map, GUEST_END / PAGE / 8, PAGE_READWRITE)?;
+    vm.commit(map, guest_end() / PAGE / 8, PAGE_READWRITE)?;
     vm.native_code = map;
     me().native_code.store(map, Release);
     Ok(())

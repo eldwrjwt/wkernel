@@ -2,7 +2,7 @@
 //! guest's part of the address space into SIGSYS, on every architecture. That is slow, so the
 //! stubs in images are rewritten to call the kernel directly where `arch` knows how. Seccomp
 //! remains for all other code.
-use crate::{arch, arch::Frame, vm::GUEST_END};
+use crate::{arch, arch::Frame, vm::guest_end};
 use libc::*;
 use std::{
     cell::Cell,
@@ -60,13 +60,13 @@ const fn jump(code: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
 
 /// Allows host system calls and traps guest ones, by where the instruction is.
 fn install_filter() {
-    const { assert!(GUEST_END.is_multiple_of(1 << 32)) };
+    assert!(guest_end().is_multiple_of(1 << 32));
     let mut f = [
         // seccomp_data: nr, arch, instruction_pointer (low, high)
         stmt(BPF_LD | BPF_W | BPF_ABS, 4),
         jump(BPF_JMP | BPF_JEQ | BPF_K, arch::AUDIT_ARCH, 0, 3),
         stmt(BPF_LD | BPF_W | BPF_ABS, 12),
-        jump(BPF_JMP | BPF_JGE | BPF_K, (GUEST_END >> 32) as u32, 0, 1),
+        jump(BPF_JMP | BPF_JGE | BPF_K, (guest_end() >> 32) as u32, 0, 1),
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         stmt(BPF_RET | BPF_K, TRAP),
     ];
@@ -218,7 +218,7 @@ extern "C" fn on_syscall(_: c_int, info: *mut siginfo_t, uc: *mut c_void) {
 extern "C" fn on_poke(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
     arch::open_kernel();
     let mut f = unsafe { Frame::new(uc) };
-    if f.pc() < GUEST_END { unsafe { arch::sigreturn(uc) } } else { f.poked() }
+    if f.pc() < guest_end() { unsafe { arch::sigreturn(uc) } } else { f.poked() }
 }
 
 extern "C" fn on_fault(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
@@ -230,7 +230,7 @@ extern "C" fn on_fault(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         crate::gpu::faulted(&f, sig, addr);
     }
     // Drivers can call what is no function, such as 0.
-    if f.pc() >= GUEST_END || crate::stack::is_shared(f.sp()) {
+    if f.pc() >= guest_end() || crate::stack::is_shared(f.sp()) {
         if again {
             return;
         }

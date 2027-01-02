@@ -796,7 +796,7 @@ pub fn map_image(i: &Arc<Image>, nt: &str, want: u64, limit: u64) -> Result<(u64
     let pe = &i.pe;
     let size = align_up(pe.image_size.into(), PAGE);
     let mut vm = kernel::vm();
-    let limit = limit.min(if is_low(pe) { u32::MAX.into() } else { GUEST_END - 1 });
+    let limit = limit.min(if is_low(pe) { u32::MAX.into() } else { guest_end() - 1 });
     let mut reserve = |at| vm.reserve(at, size, PAGE_EXECUTE_WRITECOPY, MEM_IMAGE, limit, 0);
     let base = match want {
         0 if i.base + size - 1 <= limit => reserve(i.base).or_else(|_| reserve(0))?,
