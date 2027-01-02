@@ -204,6 +204,12 @@ What counts is the host's kernel alone, which is asked at the start. A limit for
 make it less: then the first reservation that is too much fails, as on x64, and that may be the kernel's own.
 `WKERNEL_39_BITS=1` in the environment has it use the small space on any host.
 
+## Hosts that restrict code
+
+Android and other systems with SELinux may not let a page of a file run that the process has changed (`execmod`).
+Programs do change their code. Where the host refuses, such pages are replaced by copies in other memory, and only
+those; the rest of a program stays shared with its file. Other hosts never come to that. `WKERNEL_NO_EXECMOD=1` in the environment has it done on any host, to try it out.
+
 ## x64 programs on ARM64
 
 Windows' own translator runs them, and learns from the registry what the processor can do. That is what the host

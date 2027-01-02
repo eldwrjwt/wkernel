@@ -35,6 +35,11 @@ pub fn watched(f: &Frame, sig: i32, addr: u64) -> bool {
         && !kernel::me().vm.is_mine()
         && kernel::vm().wrote(addr)
         || sig == libc::SIGSEGV && f.fault_kind() == 1 && addr < vm::guest_end() && writes_code(f.pc() >= vm::guest_end(), addr)
+        || vm::COPIES.load(Relaxed) && sig == libc::SIGSEGV && f.fault_kind() == 1 && addr < vm::guest_end() && waited(addr)
+}
+/// Whether it was refused only as long as somebody copied what is there.
+fn waited(addr: u64) -> bool {
+    kernel::in_guest() && !kernel::me().vm.is_mine() && kernel::vm().waited_to_write(addr)
 }
 /// The same for code of a translated program, which the kernel may write to, and the translator
 /// when it says so.

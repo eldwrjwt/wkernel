@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
     },
     mem::{ManuallyDrop, MaybeUninit},
     ops::Range,
@@ -103,6 +103,9 @@ pub struct Region {
     written: Option<Vec<bool>>,
     /// For a view that shows what becomes of its file, where in the file address 0 would be.
     shows: Option<u64>,
+    /// Of an image, which files are mapped where: addresses, the descriptor, and where in the file address
+    /// 0 would be. The last one counts. `holds` keeps the descriptors open.
+    from: Vec<(Range<u64>, i32, u64)>,
     placeholder: Placeholder,
 }
 
@@ -298,6 +301,42 @@ fn host_protect(addr: u64, size: u64, p: u32) -> Result<()> {
     }
 }
 
+fn runs_code(protect: u32) -> bool {
+    host_prot(protect).is_ok_and(|p| p & libc::PROT_EXEC != 0)
+}
+/// Whether there is somebody in this process who needs `Vm::waited_to_write`.
+pub static COPIES: AtomicBool = AtomicBool::new(false);
+/// Whether the host has just refused to let changed pages of a file run.
+fn refuses_changed_code() -> bool {
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
+}
+/// Whether to do as if it would: with WKERNEL_NO_EXECMOD in the host's environment, to try that out.
+fn no_execmod() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| !unsafe { libc::getenv(c"WKERNEL_NO_EXECMOD".as_ptr()) }.is_null())
+}
+/// Replaces pages by a copy in one step, as other threads may be reading what is there.
+///
+/// # Safety
+/// The pages can be read, and nobody writes to them.
+unsafe fn copied(at: *mut libc::c_void, size: usize, prot: i32) -> *mut libc::c_void {
+    unsafe {
+        let (rw, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+        let new = libc::mmap(std::ptr::null_mut(), size, rw, flags, -1, 0);
+        if new == libc::MAP_FAILED {
+            return new;
+        }
+        std::ptr::copy_nonoverlapping(at.cast::<u8>(), new.cast(), size);
+        crate::arch::flush_code(new as u64, size as u64);
+        let fixed = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
+        let done = if libc::mprotect(new, size, prot) == 0 { libc::mremap(new, size, size, fixed, at) } else { libc::MAP_FAILED };
+        if done == libc::MAP_FAILED {
+            libc::munmap(new, size);
+        }
+        done
+    }
+}
+
 /// Maps a page a second time, which the host only does for shared memory. In two steps: when the host
 /// refuses, it may have cleared the place it was told already, and another thread gets that.
 fn twice(page: u64, to: u64) -> bool {
@@ -425,7 +464,7 @@ impl Vm {
         };
         let pages = Pages::new((size / PAGE) as usize);
         self.sizes.add(kind, size);
-        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None, shows: None, placeholder: Placeholder::No });
+        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None, shows: None, from: vec![], placeholder: Placeholder::No });
         Ok(base)
     }
     /// The highest free place for a range up to `limit`. Somebody may still have to be asked for it.
@@ -461,10 +500,72 @@ impl Vm {
         let at = |p: &Range<usize>| (base + p.start as u64 * PAGE, p.len() as u64 * PAGE);
         let (addr, size) = at(pages);
         let Some(w) = r.written.as_ref().filter(|_| writable(protect)) else {
-            return host_protect(addr, size, protect);
+            if r.kind == MEM_IMAGE && runs_code(protect) && no_execmod() {
+                return Self::copy_changed(r, base, pages, protect);
+            }
+            return match host_protect(addr, size, protect) {
+                Err(_) if refuses_changed_code() && runs_code(protect) => Self::copy_changed(r, base, pages, protect),
+                done => done,
+            };
         };
         host_protect(addr, size, if protect == PAGE_READWRITE { PAGE_READONLY } else { PAGE_EXECUTE_READ })?;
         runs(pages.clone().filter(|i| w[*i])).iter().try_for_each(|p| host_protect(at(p).0, at(p).1, protect))
+    }
+    /// The same where the host lets no page run that comes from a file and was changed, as SELinux can
+    /// (execmod). It lets other memory run, so changed pages are replaced by copies. Those that are as in
+    /// their file are mapped from there again: all of a mapping counts as changed.
+    #[cold]
+    fn copy_changed(r: &Region, base: u64, pages: &Range<usize>, protect: u32) -> Result<()> {
+        COPIES.store(true, Relaxed);
+        let (n, prot) = (PAGE as usize, host_prot(protect)?);
+        let place = |p: &Range<usize>| (base + p.start as u64 * PAGE, p.len() as u64 * PAGE);
+        for (run, old) in r.pages.runs(pages.clone()) {
+            let (addr, size) = place(&run);
+            if runs_code(old) && old & PAGE_GUARD == 0 {
+                host_protect(addr, size, protect)?;
+                continue;
+            }
+            // Nobody writes meanwhile. Who tries waits for the lock that we have; see `waited_to_write`.
+            host_protect(addr, size, PAGE_READONLY)?;
+            let source = |i: usize| {
+                let at = base + i as u64 * PAGE;
+                let (_, fd, off) = r.from.iter().rev().find(|f| f.0.contains(&at))?;
+                let (mut file, off) = ([0u8; PAGE as usize], at.wrapping_add(*off));
+                let got = unsafe { libc::pread(*fd, file.as_mut_ptr().cast(), n, off as i64) };
+                (got > 0 && file == *unsafe { &*(at as *const [u8; PAGE as usize]) }).then_some((*fd, off))
+            };
+            let mut parts: Vec<(Range<usize>, Option<(i32, u64)>)> = vec![];
+            for i in run {
+                let from = source(i);
+                match parts.last_mut() {
+                    Some((p, None)) if from.is_none() => p.end += 1,
+                    Some((p, Some((fd, off)))) if from == Some((*fd, *off + p.len() as u64 * PAGE)) => p.end += 1,
+                    _ => parts.push((i..i + 1, from)),
+                }
+            }
+            for (p, from) in parts {
+                let (at, size) = (place(&p).0 as *mut libc::c_void, place(&p).1 as usize);
+                let done = unsafe {
+                    match from {
+                        Some((fd, off)) => libc::mmap(at, size, prot, libc::MAP_PRIVATE | libc::MAP_FIXED, fd, off as i64),
+                        None => copied(at, size, prot),
+                    }
+                };
+                if done == libc::MAP_FAILED {
+                    return Err(NO_MEMORY);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Whether a write that the host refused is allowed after all, as somebody was in `copy_changed`.
+    pub fn waited_to_write(&self, addr: u64) -> bool {
+        let allowed = |p: u32| p & PAGE_GUARD == 0 && (writable(p & 0xFF) || matches!(p & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY));
+        let noticed = |p: u32| self.open_code.is_some() && changes_code(p);
+        self.find(addr).is_some_and(|(b, r)| {
+            let p = r.pages.get(((addr - b) / PAGE) as usize);
+            r.written.is_none() && allowed(p) && !noticed(p)
+        })
     }
 
     /// The region that wholly contains the range, and the range as page indexes.
@@ -591,6 +692,7 @@ impl Vm {
             holds: r.holds.clone(),
             written: r.written.as_ref().map(|w| w[p].to_vec()),
             shows: r.shows,
+            from: r.from.clone(),
             placeholder: r.placeholder,
         };
         if end < all {
@@ -639,7 +741,7 @@ impl Vm {
         let pages = Pages::new((size / PAGE) as usize);
         let placeholder = Placeholder::Empty;
         self.sizes.add(MEM_PRIVATE, size);
-        self.regions.insert(addr, Region { size, protect: PAGE_NOACCESS, kind: MEM_PRIVATE, pages, file: None, holds: None, written: None, shows: None, placeholder });
+        self.regions.insert(addr, Region { size, protect: PAGE_NOACCESS, kind: MEM_PRIVATE, pages, file: None, holds: None, written: None, shows: None, from: vec![], placeholder });
         Ok((addr, size))
     }
     /// Makes one placeholder of those that a range consists of.
@@ -670,6 +772,9 @@ impl Vm {
             return Err(from_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
         }
         r.pages.fill(pages, protect);
+        if r.kind == MEM_IMAGE && private {
+            r.from.push((base..base + size, fd, off.wrapping_sub(base)));
+        }
         r.shows = (!matches!(protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)).then(|| off.wrapping_sub(base));
         Ok(())
     }
@@ -910,8 +1015,14 @@ impl Vm {
         if p & PAGE_GUARD == 0 {
             return false;
         }
+        let done = match host_protect(page, PAGE, p & !PAGE_GUARD) {
+            Err(_) if refuses_changed_code() && runs_code(p & !PAGE_GUARD) => {
+                Self::copy_changed(r, page - pages.start as u64 * PAGE, &pages, p & !PAGE_GUARD)
+            }
+            done => done,
+        };
         r.pages.fill(pages, p & !PAGE_GUARD);
-        host_protect(page, PAGE, p & !PAGE_GUARD).is_ok()
+        done.is_ok()
     }
 }
 
@@ -1078,6 +1189,30 @@ fn missing(p: u64) -> ! {
 mod tests {
     use super::*;
     use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+    #[test]
+    fn changed_code_runs_as_a_copy_where_the_host_wants_that() {
+        let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(libc::memfd_create(c"image".as_ptr(), 0)) };
+        for i in 0..5 {
+            file.write_all_at(&[i + 1; PAGE as usize], i as u64 * PAGE).unwrap();
+        }
+        let (mut vm, n) = (Vm::default(), 4 * PAGE);
+        let b = vm.reserve(0, n, PAGE_EXECUTE_WRITECOPY, MEM_IMAGE, guest_end() - 1, 0).unwrap();
+        vm.map_file(b, n, file.as_raw_fd(), PAGE, PAGE_EXECUTE_READ).unwrap();
+        vm.protect(b + PAGE, 3 * PAGE, PAGE_READWRITE).unwrap();
+        unsafe { write(b + 2 * PAGE + 8, 7u8) };
+        assert!(vm.waited_to_write(b + PAGE) && !vm.waited_to_write(b));
+        let (r, pages) = vm.span(b, n).unwrap();
+        Vm::copy_changed(r, b, &pages, PAGE_EXECUTE_READ).unwrap();
+        let all = || unsafe { [read::<u8>(b), read(b + PAGE), read(b + 2 * PAGE), read(b + 2 * PAGE + 8), read(b + 3 * PAGE)] };
+        assert_eq!(all(), [2, 3, 4, 7, 5]);
+        // The others still show the file.
+        file.write_all_at(&[9; 4 * PAGE as usize], PAGE).unwrap();
+        assert_eq!(all(), [9, 9, 4, 7, 9]);
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(maps.contains(&format!("{:x}-{:x} r-xp 00000000 00:00 0", b + 2 * PAGE, b + 3 * PAGE)), "{maps}");
+        vm.release(b, 0).unwrap();
+    }
 
     #[test]
     fn half_of_the_hosts_addresses() {
