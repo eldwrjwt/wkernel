@@ -11,6 +11,12 @@ pub const RESOLVER: [u8; 4] = [192, 0, 2, 53];
 /// The adapter's number and identifiers. The long number has the type, 6 for Ethernet, on top.
 pub const INDEX: u32 = 2;
 pub const LUID: u64 = 6 << 48 | 0x8000 << 24;
+/// The type of Ethernet.
+pub const KIND: u32 = (LUID >> 48) as u32;
+/// The kind of network that it leads to, as `nsi` tells it: a public one. Nobody can change it.
+pub const CATEGORY: u32 = 0;
+/// The number that is another one after each change of its medium: there are none.
+pub const EPOCH: u32 = 0;
 pub const GUID: [u8; 16] = [0x3A, 0x0E, 0x5D, 0x77, 0x2C, 0xB1, 0x52, 0x4E, 0x8F, 0x46, 0x19, 0xC4, 0xA2, 0x7B, 0x60, 0xD8];
 pub const NAME: &str = "Ethernet";
 pub const DESCRIPTION: &str = "Network of the host";

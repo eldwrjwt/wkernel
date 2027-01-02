@@ -7,8 +7,8 @@
 //!
 //! There is no IPsec, and the devices for it say so to whatever they are asked.
 use super::{
-    Cx, access,
-    filters::{self, Callout, Field, LAYERS, LOOPBACK, LOOPBACK_INTERFACE, Place, Policy, Traffic, Value},
+    Cx, access, adapter,
+    filters::{self, Callout, Field, LAYERS, LOOPBACK, LOOPBACK_INTERFACE, Place, Policy, Traffic, Value, WILDCARD},
     io::{self, Io},
     firewall::{self, Reports},
     token::{self, Token, sid},
@@ -167,8 +167,13 @@ pub struct Question<'a> {
 impl Traffic for Question<'_> {
     fn value(&self, field: Field) -> Option<Value> {
         let port = |e: &Option<End>| e.and_then(|e| e.port).map(|p| Value::Number(p.into()));
-        // The way outside is the host's, and its interfaces are not known here.
-        let within = |n| (self.flags & LOOPBACK != 0).then_some(Value::Number(n));
+        // There is one way outside, that of the adapter; which one a socket that waits everywhere
+        // will use is open. Of the one within only the type is told.
+        let way = |within: Option<u64>, outside: u64| {
+            let open = adapter::adapter().is_none() || self.flags & WILDCARD != 0;
+            let n = if self.flags & LOOPBACK != 0 { within } else { (!open).then_some(outside) };
+            n.map(Value::Number)
+        };
         match field {
             Field::App => Some(Value::Bytes(self.owner.app.clone())),
             Field::User => None,
@@ -181,8 +186,11 @@ impl Traffic for Question<'_> {
             Field::Flags => Some(Value::Number(self.flags)),
             // No socket can ask for one.
             Field::SystemPort => Some(Value::Number(0)),
-            Field::Interface => within(LOOPBACK_INTERFACE),
-            Field::Tunnel => within(0),
+            Field::Interface => way(Some(LOOPBACK_INTERFACE), adapter::KIND.into()),
+            Field::Luid => way(None, adapter::LUID),
+            Field::Tunnel => way(Some(0), 0),
+            Field::Profile => way(None, u64::from(adapter::CATEGORY) + 1),
+            Field::Epoch => way(None, adapter::EPOCH.into()),
             // S-1-0-0, nobody, for who is no app.
             Field::Package => Some(Value::Sid(self.owner.token.package.as_ref().map_or(sid(0, &[0]), |p| p.sid.clone()))),
         }
@@ -462,6 +470,8 @@ mod tests {
         assert_eq!(q.value(Field::Package), Some(Value::Sid(sid(0, &[0]))));
         assert_eq!(q.value(Field::Interface), Some(Value::Number(24)));
         assert_eq!(Question { flags: 0, ..q }.value(Field::Interface), None);
+        // Without an adapter there is no way outside, and the one within has no number.
+        assert_eq!([Field::Luid, Field::Profile, Field::Epoch].map(|f| q.value(f)), [None, None, None]);
         assert_eq!([end("0.0.0.0", 0), end("::", 0), end("224.0.0.1", 0), end("ff02::1", 0)].map(|e| e.kind()), [0, 0, 3, 3]);
     }
 

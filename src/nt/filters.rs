@@ -94,8 +94,14 @@ pub enum Field {
     Flags,
     /// Whether the program asked for one of the ports that the system opens for its own.
     SystemPort,
+    /// The type of the interface, its long number, and that of a tunnel.
     Interface,
+    Luid,
     Tunnel,
+    /// What kind of network it leads to: public, private, of a domain, from 1.
+    Profile,
+    /// A number that is another one after each change of its medium. Services compare it.
+    Epoch,
     Package,
 }
 
@@ -108,28 +114,50 @@ fn field(layer: u16, number: u16) -> Option<Field> {
         ASSIGNMENT => &[(8, Flags), (9, Interface), (10, Tunnel), (13, Package)],
         LISTEN => &[(6, Flags), (7, Interface), (8, Tunnel), (11, Package)],
         ACCEPT => &[
+            (10, Luid),
             (11, Flags),
             (12, SystemPort),
             (14, Interface),
             (15, Tunnel),
+            (18, Luid),
             (19, Interface),
             (20, Tunnel),
+            (23, Luid),
             (24, Interface),
             (25, Tunnel),
+            (27, Profile),
+            (28, Profile),
+            (31, Epoch),
             (32, Package),
         ],
         CONNECT => &[
+            (11, Luid),
             (12, Flags),
             (13, Interface),
             (14, Tunnel),
+            (17, Luid),
             (18, Interface),
             (19, Tunnel),
+            (22, Luid),
             (23, Interface),
             (24, Tunnel),
+            (26, Profile),
+            (27, Profile),
+            (31, Epoch),
             (33, Package),
         ],
         DISCARDED => &[(9, Flags)],
-        ERROR_IN => &[(18, Flags)],
+        ERROR_IN => &[
+            (7, Luid),
+            (12, Interface),
+            (13, Tunnel),
+            (14, Luid),
+            (16, Interface),
+            (17, Tunnel),
+            (18, Flags),
+            (19, Profile),
+            (20, Epoch),
+        ],
         ERROR_OUT => &[(10, Flags)],
         _ => &[],
     };
@@ -934,6 +962,30 @@ mod tests {
         // Equals: the one that blocks.
         let p = policy(&[wanted(CONNECT, 5, (2, 9), PERMIT, vec![]), wanted(CONNECT, 6, (2, 9), BLOCK, vec![])]);
         assert_eq!(ask(&p, 1), Err(6));
+    }
+
+    /// As the firewall's service sets it up: nothing comes in over an interface whose medium has
+    /// changed until it has looked at it, and then only what a rule lets in.
+    #[test]
+    fn who_is_let_in_from_outside() {
+        let p = policy(&[
+            wanted(ACCEPT, 1, (4, 9), PERMIT, vec![(31, 0, 3, number(0)), (18, 0, 4, number(7)), (11, 8, 3, number(1))]),
+            wanted(ACCEPT, 2, (4, 1), BLOCK, vec![(11, 8, 3, number(1))]),
+            wanted(ACCEPT, 3, (2, 9), PERMIT, vec![(4, 0, 2, number(80))]),
+            wanted(ACCEPT, 4, (2, 8), BLOCK, vec![(27, 0, 3, number(1))]),
+        ]);
+        let ask = |luid, epoch, port, profile| {
+            let about = [(Field::Luid, luid), (Field::Epoch, epoch), (Field::NearPort, port), (Field::Profile, profile)];
+            let mut known = vec![(Field::Flags, number(0))];
+            known.extend(about.into_iter().filter_map(|(f, n)| Some((f, number(n?)))));
+            p.decide(ACCEPT, &Known(known, None), kinds, &mut false)
+        };
+        assert_eq!(ask(Some(7), Some(0), Some(80), Some(1)), Ok(()));
+        assert_eq!(ask(Some(7), Some(0), Some(81), Some(1)), Err(4));
+        assert_eq!(ask(Some(7), Some(0), Some(81), Some(2)), Ok(()));
+        assert_eq!(ask(Some(7), Some(1), Some(80), Some(1)), Err(2));
+        assert_eq!(ask(Some(8), Some(0), Some(80), Some(1)), Err(2));
+        assert_eq!(ask(None, None, Some(80), None), Err(2));
     }
 
     #[test]

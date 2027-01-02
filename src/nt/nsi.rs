@@ -123,13 +123,13 @@ fn short(a: &Adapter) -> Row {
 /// How a version of the protocol is set up on the interface.
 fn protocol(a: &Adapter) -> Row {
     // Neighbours are looked for, the metric is found by itself, and no router is asked.
-    let b = Blob::default().at(5).b(1).b(1).at(0x1C).d(METRIC);
+    let b = Blob::default().at(5).b(1).b(1).at(0x10).d(adapter::CATEGORY).at(0x1C).d(METRIC);
     // Times in milliseconds: neighbours are there for so long, are asked again after, and the
     // size of packets on a way is tried again after.
     let b = b.d(30_000).d(1000).d(600_000);
     let changeable = b.at(0x78).d(a.mtu).at(0xF0).0;
     let counted = Blob::default().d(0).d(DEFAULT).d(0).d(30_000).d(CONNECTED).at(0x58).0;
-    [changeable, counted, Blob::default().b(1).b(1).at(0x20).0]
+    [changeable, counted, Blob::default().b(1).b(1).at(4).d(adapter::EPOCH).at(0x20).0]
 }
 const METRIC: u32 = 25;
 
