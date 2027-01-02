@@ -18,7 +18,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         if cx.d(0) == 0xAF {
             let h: u64 = cx.at(1)?;
             if h != 0 {
-                super::process::target(h)?;
+                super::process::target(h, super::rights::process::QUERY_LIMITED)?;
             }
             return reply(cx.a(3), cx.d(4), cx.a(5), &cpu_sets(processors()).0)
                 .map_err(|e| if e == INFO_LENGTH_MISMATCH { BUFFER_TOO_SMALL } else { e });
@@ -32,7 +32,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         }
         if matches!(cx.d(0), 0xB5 | 0xE6) {
             let h: u64 = cx.at(1)?;
-            let own = if h == 0 { None } else { Some(super::narrow::peb(&*super::process::target(h)?) != 0) };
+            let own = if h == 0 { None } else { Some(super::narrow::peb(&*super::process::target(h, super::rights::process::QUERY_LIMITED)?) != 0) };
             let r = reply(cx.a(3), cx.d(4), cx.a(5), &architectures(own).0);
             // The caller asks for the size with another error in mind.
             return r.map_err(|_| BUFFER_TOO_SMALL);

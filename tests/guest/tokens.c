@@ -34,6 +34,7 @@ API NT NtWaitForSingleObject(H, U32, long long *);
 API NT NtResumeThread(H, void *);
 API NT NtTerminateProcess(H, NT);
 API NT NtClose(H);
+API NT NtDuplicateObject(H, H, H, H *, U32, U32, U32);
 API NT RtlCreateProcessParametersEx(void **, USTR *, USTR *, USTR *, USTR *, void *, USTR *, USTR *, USTR *, USTR *, U32);
 API NT RtlCreateUserProcess(USTR *, U32, void *, void *, void *, H, U32, H, H, MADE *);
 API PEB *RtlGetCurrentPeb(void);
@@ -42,9 +43,9 @@ API int _snprintf(char *, U64, const char *, ...);
 #define ME ((H)-1)
 #define HERE ((H)-2)
 #define ALL 0xF01FF
-enum { REFUSED = 0xC0000061, BAD_TYPE = 0xC00000A8, BAD_LEVEL = 0xC00000A5, MISSING = 0x106 };
+enum { DENIED = 0xC0000022, REFUSED = 0xC0000061, BAD_TYPE = 0xC00000A8, BAD_LEVEL = 0xC00000A5, MISSING = 0x106 };
 enum { LEVEL = 9, SESSION = 12, ORIGIN = 17, UI_ACCESS = 26, INTEGRITY = 25 };
-static H out; static PEB *peb; static int bad;
+static H out, self; static PEB *peb; static int bad;
 static void say(const char *f, U64 a, U64 b, U64 c) {
   char s[200]; IOSB io; int n = _snprintf(s, sizeof s, f, a, b, c);
   NtWriteFile(out, 0, 0, 0, &io, s, n, 0, 0);
@@ -73,7 +74,7 @@ static NT child(H token, MADE *m) {
   USTR image = {sizeof path - 2, sizeof path, path}, dos = {sizeof path - 10, sizeof path - 8, path + 4}, cmd = {sizeof line - 2, sizeof line, line};
   m->len = sizeof *m;
   IS(RtlCreateProcessParametersEx(&params, &dos, 0, 0, &cmd, 0, 0, 0, 0, 0, 1), 0);
-  ((PARAMS *)params)->out = out;
+  ((PARAMS *)params)->out = out; ((PARAMS *)params)->in = self;
   return RtlCreateUserProcess(&image, 0x40, params, 0, 0, 0, 1, 0, token, m);
 }
 // What whoever holds no privilege is refused, whatever he has got hold of.
@@ -92,7 +93,9 @@ static void as_user(void) {
   U64 basic[6], id[2] = {0, 0}; U32 n; H parent, its, mine, as, t; MADE m;
   OA none = {48}; QOS q = {12, 2, 0, 0};
   IS(NtQueryInformationProcess(ME, 0, basic, 48, &n), 0); id[0] = basic[5];
-  IS(NtOpenProcess(&parent, 0x1FFFFF, &none, id), 0);
+  // He gets nothing of it by himself, only what it has handed to him.
+  IS(NtOpenProcess(&parent, 0x1FFFFF, &none, id), DENIED); IS(NtOpenProcess(&parent, 0x1000, &none, id), DENIED);
+  parent = peb->params->in;
   IS(NtOpenProcessToken(parent, ALL, &its), 0); IS(NtOpenProcessToken(ME, ALL, &mine), 0);
   plainly(mine);
   // The token of the system is only good to look at, and no process gets it.
@@ -130,6 +133,7 @@ void start(void) {
   // A privilege that was removed does not come back.
   IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), 0); r.p[0].attributes = 2;
   IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), MISSING);
+  IS(NtDuplicateObject(ME, ME, ME, &self, 0, 2, 2), 0);
   IS(child(primary, &m), 0);
   IS(NtResumeThread(m.thread, 0), 0); IS(NtWaitForSingleObject(m.process, 0, 0), 0);
   IS(NtQueryInformationProcess(m.process, 0, now, 48, &n), 0); IS(now[0], 0);

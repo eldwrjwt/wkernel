@@ -28,12 +28,16 @@ mod win32k;
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
-               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--bare]
+               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--refuse LIST] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
   --files TABLE
               attributes and short names of the files that came with the image; docs/running.md
               says how to make such a table
+  --refuse LIST
+              what is refused to who may not have it, and only logged if it is not in the list:
+              processes (who opens processes and threads), rights (calls by a handle that was
+              opened without the right), or none of it. Both, if the option is not given
   --trace     log every system call
   --trace-from SECONDS
               as --trace, but only from so long after the start
@@ -128,6 +132,7 @@ fn main() {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--refuse" => nt::security::set_held(&it.next().unwrap_or_default()),
             "--root" => o.root = it.next().unwrap_or_default().into(),
             "--files" => o.files = it.next().map(Into::into),
             "--trace" => log::set_trace(),

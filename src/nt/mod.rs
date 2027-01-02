@@ -43,6 +43,7 @@ pub mod process;
 pub mod redirector;
 pub mod registry;
 pub mod reparse;
+pub mod rights;
 pub mod section;
 pub mod swdevice;
 mod sync;

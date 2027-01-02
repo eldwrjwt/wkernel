@@ -48,6 +48,8 @@ pub struct Kernel {
     /// package is its place, from one.
     pub packages: Mutex<Vec<(crate::nt::token::Sid, Vec<ObjId>)>>,
     pub logons: Mutex<Vec<crate::nt::token::Linked>>,
+    /// The process that is the local security authority, or 0.
+    pub authority: AtomicU32,
     pub names: Mutex<crate::fs::Names>,
     pub images: Mutex<crate::nt::section::Images>,
     pub shares: Mutex<crate::nt::file::Shares>,
@@ -130,6 +132,8 @@ pub struct Process {
     pub session: AtomicU32,
     /// PS_PROTECTION: type in bits 0-2, signer in bits 4-7.
     pub protection: u8,
+    /// Where the security authority may read and write in it all the same: start and end.
+    pub answers: Mutex<Vec<(u64, u64)>>,
     pub token: Mutex<Arc<crate::nt::token::Token>>,
     pub host: AtomicU32,
     /// Threads that have not ended.
@@ -484,6 +488,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         narrow: AtomicU64::new(0),
         session: AtomicU32::new(plan.session),
         protection: plan.protection,
+        answers: Mutex::default(),
         token: Mutex::new(plan.token.clone()),
         host: AtomicU32::new(0),
         // The first, which is still to be made.
@@ -504,6 +509,8 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         // This reference is the running process's own; the first process drops it.
         let mut t = tables();
         let id = t.add(Object::Process(p.clone()), None);
+        let level = plan.token.state.lock().integrity;
+        *t.security(id) = Some(crate::nt::security::of_subject("Process", 0, &plan.token, level));
         t.hold(id);
         let _ = p.id.set(id);
         t.processes.insert(p.pid, p.clone());
@@ -590,8 +597,13 @@ fn register(start: arch::Start, entry: u64, suspended: bool) -> Arc<Thread> {
         started: crate::fs::nt_time(std::time::SystemTime::now()),
         ..Default::default()
     });
+    let token = me().token.lock().clone();
+    let level = token.state.lock().integrity;
+    let descriptor = crate::nt::security::of_subject("Thread", 0, &token, level);
     let mut g = tables();
-    let _ = t.id.set(g.add(Object::Thread(t.clone()), None));
+    let id = g.add(Object::Thread(t.clone()), None);
+    *g.security(id) = Some(descriptor);
+    let _ = t.id.set(id);
     g.threads.insert(tid, t.clone());
     drop(g);
     // Who ends the process has told only the threads that were there.
@@ -829,6 +841,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         wnf: Mutex::default(),
         packages: Mutex::default(),
         logons: Mutex::default(),
+        authority: AtomicU32::new(0),
         names: Mutex::default(),
         images: Mutex::default(),
         shares: Mutex::default(),

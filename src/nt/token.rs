@@ -1,6 +1,9 @@
 //! Access tokens. They describe who a process is. Nobody gets to be somebody else without the
-//! privilege for it; objects are opened without asking who wants them yet.
-use super::{Attributes, Blob, Cx, Handler, put, reply};
+//! privilege for it.
+use super::{
+    Attributes, Blob, Cx, Handler, put, reply,
+    rights::{self, NONE, token as right},
+};
 use crate::{
     kernel::{Process, kernel, me, thread},
     lock::Mutex,
@@ -399,13 +402,13 @@ pub fn assignable(t: &Token, new: bool) -> Result<()> {
     if t.is_kin(&own) || new && own.has(SE_ASSIGN_PRIMARY) { Ok(()) } else { demand(SE_ASSIGN_PRIMARY) }
 }
 
-/// A token by handle or pseudo-handle.
-pub fn get(h: u64) -> Result<Arc<Token>> {
+/// A token by pseudo-handle or a handle, which must have the rights `need`.
+pub fn get(h: u64, need: u32) -> Result<Arc<Token>> {
     match h as i64 {
         -4 => Ok(me().token.lock().clone()),
         -5 => thread().token.lock().clone().ok_or(NO_TOKEN),
         -6 => Ok(effective()),
-        _ => match ob::get(h)? {
+        _ => match ob::get_for(h, need)? {
             Object::Token(t) => Ok(t),
             _ => Err(OBJECT_TYPE_MISMATCH),
         },
@@ -413,13 +416,13 @@ pub fn get(h: u64) -> Result<Arc<Token>> {
 }
 
 fn open_process(cx: &mut Cx, out: usize, flags: u32) -> Result<Status> {
-    let p: Arc<Process> = super::process::target(cx.a(0))?;
+    let p: Arc<Process> = super::process::target(cx.a(0), rights::process::QUERY_LIMITED)?;
     let t = p.token.lock().clone();
     cx.put(out, ob::create_as(Object::Token(t), None, cx.d(1), flags)?.0);
     Ok(SUCCESS)
 }
 fn open_thread(cx: &mut Cx, out: usize, flags: u32) -> Result<Status> {
-    let t = super::thread::target(cx.a(0))?;
+    let t = super::thread::target(cx.a(0), rights::thread::QUERY_LIMITED)?;
     let t = t.token.lock().clone().ok_or(NO_TOKEN)?;
     cx.put(out, ob::create_as(Object::Token(t), None, cx.d(1), flags)?.0);
     Ok(SUCCESS)
@@ -453,7 +456,8 @@ fn whole(buf: u64, sids: &[(Sid, u32)], to: &[(Sid, u32)], privileges: &[(u32, u
 }
 
 fn query(cx: &mut Cx) -> Result<Status> {
-    let t = get(cx.a(0))?;
+    let need = if cx.d(1) == 7 { right::QUERY_SOURCE } else { right::QUERY };
+    let t = get(cx.a(0), need)?;
     let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
     if class == 19 {
         return query_linked(&t, buf, len, ret);
@@ -638,7 +642,7 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
 /// number of capabilities, capabilities, number of handles, handles.
 fn confine(cx: &mut Cx) -> Result<Status> {
     const LOW: u32 = 0x1000;
-    let (t, sid) = (get(cx.a(1))?, read_sid(cx.a(4)));
+    let (t, sid) = (get(cx.a(1), right::DUPLICATE)?, read_sid(cx.a(4)));
     // S-1-15-2 with at least one more part.
     if sid.len() < 16 || sid[7] != 15 || sid[8] != 2 || t.package.is_some() {
         return Err(INVALID_PARAMETER);
@@ -652,7 +656,7 @@ fn confine(cx: &mut Cx) -> Result<Status> {
     let keep = unsafe { vm::elements::<u64>(cx.a(8), cx.d(7) as usize) };
     let number = {
         let mut t = ob::tables();
-        let keep = keep.into_iter().map(|h| t.find(h)).collect::<Result<Vec<_>>>()?;
+        let keep = keep.into_iter().map(|h| t.find(h, NONE)).collect::<Result<Vec<_>>>()?;
         let mut all = kernel().packages.lock();
         let i = all.iter().position(|p| p.0 == sid).unwrap_or_else(|| {
             all.push((sid.clone(), vec![]));
@@ -680,7 +684,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtOpenThreadTokenEx", |cx| open_thread(cx, 4, cx.d(3))),
     ("NtQueryInformationToken", query),
     ("NtSetInformationToken", |cx| {
-        let t = get(cx.a(0))?;
+        let need = if cx.d(1) == 12 { right::ADJUST_DEFAULT | right::ADJUST_SESSION } else { right::ADJUST_DEFAULT };
+        let t = get(cx.a(0), need)?;
         let v = match cx.d(3) {
             0..4 => 0,
             4..8 => u64::from(cx.at::<u32>(2)?),
@@ -710,7 +715,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             }
             17 => t.origin.store(v, Relaxed),
             19 if v == 0 => return Err(INFO_LENGTH_MISMATCH),
-            19 => t.link(&*get(v)?)?,
+            19 => t.link(&*get(v, NONE)?)?,
             c => note!("token class {c} is ignored"),
         }
         Ok(SUCCESS)
@@ -725,7 +730,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtAdjustPrivilegesToken", |cx| {
         const ENABLED: u32 = 2;
         const REMOVED: u32 = 4;
-        let t = get(cx.a(0))?;
+        let need = right::ADJUST_PRIVILEGES | if cx.a(4) != 0 { right::QUERY } else { NONE };
+        let t = get(cx.a(0), need)?;
         let mut s = t.state.lock();
         let (all_off, new, prev, ret) = (cx.d(1) & 0xFF != 0, cx.a(2), cx.a(4), cx.a(5));
         let mut changes = vec![];
@@ -764,7 +770,8 @@ pub const TABLE: &[(&str, Handler)] = &[
         const MANDATORY: u32 = 1;
         const DEFAULT: u32 = 2;
         const ENABLED: u32 = 4;
-        let t = get(cx.a(0))?;
+        let need = right::ADJUST_GROUPS | if cx.a(4) != 0 { right::QUERY } else { NONE };
+        let t = get(cx.a(0), need)?;
         let mut s = t.state.lock();
         let changes = if cx.d(1) & 0xFF != 0 {
             s.groups.iter().map(|g| (g.0.clone(), if g.1 & DEFAULT != 0 { ENABLED } else { 0 })).collect()
@@ -793,14 +800,14 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(if missing { 0x106 } else { SUCCESS })
     }),
     ("NtPrivilegeCheck", |cx| {
-        let t = get(cx.a(0))?;
+        let t = get(cx.a(0), right::QUERY)?;
         let (n, _all): (u32, u32) = cx.at(1)?;
         let ok = (0..u64::from(n)).all(|i| t.enabled(unsafe { vm::read(cx.a(1) + 8 + 12 * i) }));
         cx.put(2, u8::from(ok));
         Ok(SUCCESS)
     }),
     ("NtDuplicateToken", |cx| {
-        let t = get(cx.a(0))?;
+        let t = get(cx.a(0), right::DUPLICATE)?;
         let kind = cx.d(4);
         // The impersonation level is in the security quality of service.
         let qos: u64 = if cx.a(2) == 0 { 0 } else { unsafe { vm::read(cx.a(2) + 40) } };
@@ -814,11 +821,19 @@ pub const TABLE: &[(&str, Handler)] = &[
         }
         let flags = Attributes::read(cx.a(2)).flags;
         let new = t.copy(kind, level);
-        cx.put(5, ob::create_as(Object::Token(new.into()), None, cx.d(1), flags & 0x202)?.0);
+        // Without any rights wanted it gets those of the handle that there is.
+        let access = match cx.d(1) {
+            0 => ob::tables().handle(ob::holder(), cx.a(0)).map_or(right::QUERY | right::QUERY_SOURCE, |h| h.access),
+            a => a,
+        };
+        cx.put(5, ob::create_as(Object::Token(new.into()), None, access, flags & 0x202)?.0);
         Ok(SUCCESS)
     }),
     ("NtImpersonateThread", |cx| {
-        let (server, client) = (super::thread::target(cx.a(0))?, super::thread::target(cx.a(1))?);
+        let (server, client) = (
+            super::thread::target(cx.a(0), rights::thread::IMPERSONATE)?,
+            super::thread::target(cx.a(1), rights::thread::DIRECT_IMPERSONATION)?,
+        );
         // SECURITY_QUALITY_OF_SERVICE: length, level
         let level: u32 = unsafe { vm::read(cx.a(2) + 4) };
         let token = client.token.lock().clone();
@@ -835,7 +850,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtFilterToken", |cx| {
         // token, flags, SIDs to disable, privileges to remove, SIDs to restrict to, new token
-        let t = get(cx.a(0))?;
+        let t = get(cx.a(0), right::DUPLICATE)?;
         let sids = |p| read_groups(p).into_iter().map(|g| g.0).collect::<Vec<_>>();
         let remove = match cx.a(3) {
             0 => vec![],
@@ -849,12 +864,12 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateToken", |cx| create(cx, 9)),
     ("NtCreateTokenEx", |cx| create(cx, 13)),
     ("NtCompareTokens", |cx| {
-        let same = get(cx.a(0))?.equals(&*get(cx.a(1))?);
+        let same = get(cx.a(0), right::QUERY)?.equals(&*get(cx.a(1), right::QUERY)?);
         cx.put(2, u8::from(same));
         Ok(SUCCESS)
     }),
     ("NtImpersonateAnonymousToken", |cx| {
-        let t = super::thread::target(cx.a(0))?;
+        let t = super::thread::target(cx.a(0), rights::thread::IMPERSONATE)?;
         // Who is confined does not get out of it this way.
         if !effective().restricted.is_empty() {
             return Err(ACCESS_DENIED);

@@ -29,3 +29,19 @@
 | `crates/wk-registry` | registry hives |
 | `guest` | the terminal service |
 | `scripts`, `tests` | building, starting, testing |
+
+## What is refused to whom
+
+Processes and threads have security descriptors with integrity labels. Who opens one gets what these
+give to their token, as on Windows: a program with low integrity cannot write to the memory of one with more, and
+only who has the privilege to debug, and high integrity, gets around the descriptor. Protected processes
+give others little more than their name and state. Each call by a handle looks at the rights the handle
+was opened with; for files that is not done yet. Files, keys, and named objects such as events and sections
+are still opened for everybody, so the sandbox of a browser runs, but does not protect yet.
+
+Our kernel lives in the address space of each guest process. A sandboxed process that runs its own
+machine code to call Linux, or to change the kernel's shared memory, is not stopped by this. So "the
+sandbox protects" will mean against the calls of Windows only, until that border is closed separately.
+A system call instruction in the guest's own code is caught by seccomp and taken for one of Windows; but
+code of the guest can jump into ours, and write to the shared memory, with `--pku` once it has opened
+that lock.

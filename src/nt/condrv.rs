@@ -523,7 +523,7 @@ pub fn control(cx: &mut Cx, e: &End) -> Result<Status> {
     let (status, info) = result?;
     cx.put(4, [u64::from(status), info]);
     if cx.a(1) != 0 {
-        ob::update(cx.a(1), |o| {
+        ob::update(cx.a(1), super::rights::state::MODIFY, |o| {
             if let Object::Event { signaled, .. } = o {
                 *signaled = true;
             }

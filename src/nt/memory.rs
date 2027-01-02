@@ -1,4 +1,7 @@
-use super::{Blob, Cx, Handler, reply};
+use super::{
+    Blob, Cx, Handler, reply,
+    rights::{NONE, process as right},
+};
 use crate::{
     arch,
     kernel::{self, Process},
@@ -74,9 +77,9 @@ pub const TABLE: &[(&str, Handler)] = &[
         let file = |at| vm.region(at).ok_or(INVALID_ADDRESS)?.1.file.clone().ok_or(CONFLICTING_ADDRESSES);
         Ok(if file(cx.a(0))?.eq_ignore_ascii_case(&file(cx.a(1))?) { SUCCESS } else { NOT_SAME_DEVICE })
     }),
-    ("NtSetInformationVirtualMemory", |_| Ok(SUCCESS)),
+    ("NtSetInformationVirtualMemory", nothing),
     ("NtFlushInstructionCache", |cx| {
-        let (p, at, len) = (super::process::target(cx.a(0))?, cx.a(1), cx.a(2));
+        let (p, at, len) = (super::process::target(cx.a(0), NONE)?, cx.a(1), cx.a(2));
         if !arch::CODE_IS_SEPARATE {
             return Ok(SUCCESS);
         }
@@ -87,8 +90,9 @@ pub const TABLE: &[(&str, Handler)] = &[
             Ok(SUCCESS)
         })?
     }),
-    ("NtLockVirtualMemory", |_| Ok(SUCCESS)),
-    ("NtUnlockVirtualMemory", |_| Ok(SUCCESS)),
+    ("NtLockVirtualMemory", nothing),
+    ("NtUnlockVirtualMemory", nothing),
+    ("NtFlushVirtualMemory", nothing),
     ("NtFlushProcessWriteBuffers", |_| {
         crate::lock::fence_threads(false);
         Ok(SUCCESS)
@@ -100,6 +104,12 @@ pub const TABLE: &[(&str, Handler)] = &[
         copy(cx.a(0), cx.a(1), cx.a(2), cx.a(3), cx.a(4), true)
     }),
 ];
+
+/// What would change nothing here, but takes the right to do it.
+fn nothing(cx: &mut Cx) -> Result<Status> {
+    super::process::target(cx.a(0), right::VM_OPERATION)?;
+    Ok(SUCCESS)
+}
 
 /// The highest address and the alignment that extended parameters ask for.
 pub fn requirements(list: u64, n: u32) -> (u64, u64) {
@@ -130,27 +140,30 @@ pub fn in_process<R: Send + 'static>(
     if h as i64 == -1 {
         return f(&mut kernel::vm());
     }
-    super::process::target(h)?.run(move || f(&mut kernel::vm()))?
+    super::process::target(h, right::VM_OPERATION)?.run(move || f(&mut kernel::vm()))?
 }
 
 fn copy(h: u64, there: u64, here: u64, len: u64, done: u64, write: bool) -> Result<Status> {
-    let p: std::sync::Arc<Process> = super::process::target(h)?;
+    let p = super::process::target(h, if write { right::VM_WRITE } else { right::VM_READ })?;
+    let n = transfer(&p, there, here, len, write);
+    super::put(done, n);
+    if n == len { Ok(SUCCESS) } else { Err(PARTIAL_COPY) }
+}
+/// Copies from `here` into another process, or the other way. Returns how much it was.
+pub fn transfer(p: &Process, there: u64, here: u64, len: u64, write: bool) -> u64 {
     let l = libc::iovec { iov_base: here as *mut _, iov_len: len as usize };
     let r = libc::iovec { iov_base: there as *mut _, iov_len: len as usize };
     if write {
-        let n = p.write(&[l], &[r]);
-        super::put(done, n as u64);
-        return if n as u64 == len { Ok(SUCCESS) } else { Err(PARTIAL_COPY) };
+        return p.write(&[l], &[r]) as u64;
     }
     let mut own = Landing::new(here, len as usize);
     let l = libc::iovec { iov_base: own.at() as *mut _, ..l };
     let pid = p.host.load(std::sync::atomic::Ordering::Acquire) as i32;
-    let n = unsafe { libc::process_vm_readv(pid, &l, 1, &r, 1, 0) };
-    own.land(n.max(0) as usize);
-    super::put(done, n.max(0) as u64);
-    if n as u64 == len { Ok(SUCCESS) } else { Err(PARTIAL_COPY) }
+    let n = unsafe { libc::process_vm_readv(pid, &l, 1, &r, 1, 0) }.max(0);
+    own.land(n as usize);
+    n as u64
 }
-const PARTIAL_COPY: Status = 0x8000_000D;
+pub const PARTIAL_COPY: Status = 0x8000_000D;
 
 /// Where the host is to write something for the guest: right where the guest wants it, except
 /// that it must not where writes are watched.
@@ -222,7 +235,7 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
 
 fn query(cx: &mut Cx) -> Result<Status> {
     // The books are in shared memory: no need to go to the other process.
-    let p = super::process::target(cx.a(0))?;
+    let p = super::process::target(cx.a(0), right::QUERY_LIMITED)?;
     let (addr, class, buf, len) = (cx.a(1), cx.d(2), cx.a(3), cx.d(4));
     // What is written to may be watched, which needs the lock on one's own books: that on any
     // others is given back first.

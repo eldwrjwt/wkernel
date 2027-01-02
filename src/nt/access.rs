@@ -1,9 +1,9 @@
 //! Access checks: which rights a security descriptor gives to a token.
 //!
-//! Programs that ask are answered from here, and so is who wants more rights with a copy of a
-//! handle; the kernel itself does not yet refuse to open anything on account of a descriptor.
+//! Programs that ask are answered from here, and so is who opens a process or thread, or wants
+//! more rights with a copy of a handle. Other objects are still opened for everybody.
 use super::{
-    Cx, Handler,
+    Cx, Handler, rights,
     token::{self, Token, sid},
 };
 use crate::{status::*, vm};
@@ -15,6 +15,7 @@ const WRITE_OWNER: u32 = 0x0008_0000;
 const OWNER_RIGHTS: u32 = 0x0006_0000;
 const SE_SECURITY: u32 = 8;
 const SE_TAKE_OWNERSHIP: u32 = 9;
+const SE_RELABEL: u32 = 32;
 const ENABLED: u32 = 4;
 const DENY_ONLY: u32 = 0x10;
 
@@ -32,21 +33,54 @@ unsafe fn sid_at<'a>(p: u64) -> &'a [u8] {
     unsafe { vm::slice(p, 8 + 4 * vm::read::<u8>(p + 1) as usize) }
 }
 
-/// A security descriptor: its owner, and its DACL if it has one that restricts anything.
-unsafe fn parts(sd: u64) -> (u64, u64) {
+/// A security descriptor: its owner, its SACL if it has one, and its DACL if it has one that
+/// restricts anything.
+unsafe fn parts(sd: u64) -> (u64, u64, u64) {
     unsafe {
         let control: u16 = vm::read(sd + 2);
-        let (owner, dacl) = if control & 0x8000 != 0 {
+        let (owner, sacl, dacl) = if control & 0x8000 != 0 {
             let at = |o: u64| match vm::read::<u32>(sd + o) {
                 0 => 0,
                 n => sd + u64::from(n),
             };
-            (at(4), at(16))
+            (at(4), at(12), at(16))
         } else {
-            (vm::read(sd + 8), vm::read(sd + 32))
+            (vm::read(sd + 8), vm::read(sd + 24), vm::read(sd + 32))
         };
-        (owner, if control & 4 != 0 { dacl } else { 0 })
+        (owner, if control & 0x10 != 0 { sacl } else { 0 }, if control & 4 != 0 { dacl } else { 0 })
     }
+}
+
+/// The entries of an ACL: type, flags, mask, and where the rest is.
+unsafe fn entries(acl: u64) -> Vec<(u8, u8, u32, u64)> {
+    let mut at = acl + 8;
+    unsafe {
+        (0..vm::read::<u16>(acl + 4))
+            .map(|_| {
+                let a = at;
+                at += u64::from(vm::read::<u16>(a + 2));
+                (vm::read(a), vm::read(a + 1), vm::read(a + 4), a + 8)
+            })
+            .collect()
+    }
+}
+
+/// The rights that its integrity leaves to a token, by the label of the object; one without is
+/// as good as medium, and not to be written from below.
+unsafe fn left_by_label(sacl: u64, integrity: u32, map: &Mapping) -> u32 {
+    const LABEL: u8 = 0x11;
+    const MEDIUM: u32 = 0x2000;
+    const NO_WRITE_UP: u32 = 1;
+    const NO_READ_UP: u32 = 2;
+    const NO_EXECUTE_UP: u32 = 4;
+    let all = if sacl == 0 { vec![] } else { unsafe { entries(sacl) } };
+    let label = all.into_iter().find(|e| e.0 == LABEL && e.1 & 8 == 0);
+    let (level, policy) = label.map_or((MEDIUM, NO_WRITE_UP), |e| (unsafe { vm::read(e.3 + 8) }, e.2));
+    if integrity >= level {
+        return !0;
+    }
+    let left = |bit, rights| if policy & bit == 0 { rights } else { 0 };
+    left(NO_READ_UP, map[0]) | left(NO_WRITE_UP, map[1]) | left(NO_EXECUTE_UP, map[2])
 }
 
 /// The rights granted out of those wanted, or a refusal.
@@ -54,7 +88,7 @@ unsafe fn parts(sd: u64) -> (u64, u64) {
 /// # Safety
 /// `sd` must be a security descriptor.
 unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
-    let (owner, dacl) = unsafe { parts(sd) };
+    let (owner, sacl, dacl) = unsafe { parts(sd) };
     let s = t.state.lock();
     // PRINCIPAL_SELF stands for the SID given with the check.
     fn real<'a>(x: &'a [u8], me: Option<&'a [u8]>) -> &'a [u8] {
@@ -79,22 +113,19 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
         }
         granted |= SYSTEM_SECURITY;
     }
+    let relabels = if privileged(SE_RELABEL) { WRITE_OWNER } else { 0 };
+    let left = unsafe { left_by_label(sacl, s.integrity, map) } | relabels | granted;
+    if want & !left != 0 {
+        note!("refused: integrity {:#x} leaves {left:#x} of {want:#x}", s.integrity);
+        return Err(ACCESS_DENIED);
+    }
     if dacl == 0 {
-        return Ok(granted | want | if maximum { specific(1 << 28, map) } else { 0 });
+        return Ok(granted | want | if maximum { specific(1 << 28, map) & left } else { 0 });
     }
     if (maximum || want & WRITE_OWNER != 0) && privileged(SE_TAKE_OWNERSHIP) {
         granted |= WRITE_OWNER;
     }
-    let entries: Vec<(u8, u8, u32, u64)> = unsafe {
-        let mut at = dacl + 8;
-        (0..vm::read::<u16>(dacl + 4))
-            .map(|_| {
-                let a = at;
-                at += u64::from(vm::read::<u16>(a + 2));
-                (vm::read(a), vm::read(a + 1), vm::read(a + 4), a + 8)
-            })
-            .collect()
-    };
+    let entries = unsafe { entries(dacl) };
     // An entry for OWNER RIGHTS replaces what owners have by themselves.
     let limited = entries.iter().any(|e| e.0 < 2 && e.1 & 8 == 0 && unsafe { sid_at(e.3) } == sid(3, &[4]));
     let owns = owner != 0 && has(unsafe { sid_at(owner) }, false);
@@ -162,6 +193,7 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
     if t.package.is_some() {
         granted &= apps;
     }
+    granted &= left;
     if want & !granted != 0 || maximum && granted == 0 {
         note!("refused: groups {:?}, user {}", s.groups.iter().map(|g| text(&g.0)).collect::<Vec<_>>(), text(&t.user));
         return Err(ACCESS_DENIED);
@@ -169,7 +201,7 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
     Ok(if maximum { granted } else { want })
 }
 
-fn text(sid: &[u8]) -> String {
+pub fn text(sid: &[u8]) -> String {
     let subs = sid[8..].as_chunks().0.iter().map(|c| format!("-{}", u32::from_le_bytes(*c)));
     format!("S-1-{}{}", sid[7], subs.collect::<String>())
 }
@@ -186,7 +218,7 @@ pub unsafe fn ask(sd: u64, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
 
 /// What an object with the descriptor `d` grants to `t`.
 pub fn granted(d: &super::security::Descriptor, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
-    let r = unsafe { check(d.write(7).as_ptr() as u64, None, t, want, map) };
+    let r = unsafe { check(d.write(0x17).as_ptr() as u64, None, t, want, map) };
     note!("a handle is to have {want:#x}: {r:x?}");
     r
 }
@@ -210,12 +242,12 @@ fn answer(cx: &mut Cx, t: &Token, at: [usize; 5]) -> Result<Status> {
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtAccessCheck", |cx| {
         cx.put(5, 20u32);
-        let t = token::get(cx.a(1))?;
+        let t = token::get(cx.a(1), rights::token::QUERY)?;
         answer(cx, &t, [0, 0, 2, 3, 6])
     }),
     ("NtAccessCheckByType", |cx| {
         cx.put(8, 20u32);
-        let t = token::get(cx.a(2))?;
+        let t = token::get(cx.a(2), rights::token::QUERY)?;
         answer(cx, &t, [0, 1, 3, 6, 9])
     }),
     ("NtAccessCheckAndAuditAlarm", |cx| {
@@ -260,6 +292,36 @@ mod tests {
         assert_eq!((may(&poor, 1), may(&poor, 2), may(&poor, 8)), (Ok(1), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
         let rich = Token { package: package(vec![(network, 4)]), ..Token::system() };
         assert_eq!((may(&rich, 3), may(&rich, 4), may(&rich, MAXIMUM_ALLOWED)), (Ok(3), Err(ACCESS_DENIED), Ok(3)));
+    }
+
+    #[test]
+    fn who_is_below_the_label_only_reads() {
+        let map = [1, 2, 4, 0xF_0007];
+        let at = |integrity| {
+            let t = Token::system();
+            t.state.lock().integrity = integrity;
+            t
+        };
+        let (low, medium, high) = (at(0x1000), at(0x2000), at(0x3000));
+        let sd = descriptor(&[(sid(5, &[18]), 0xF_0007)]);
+        let may = |sd: &[u8], t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        // Without a label it is medium.
+        assert_eq!((may(&sd, &low, 5), may(&sd, &low, 2), may(&sd, &low, 0x1_0000)), (Ok(5), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
+        assert_eq!((may(&sd, &low, MAXIMUM_ALLOWED), may(&sd, &medium, 0xF_0007)), (Ok(5 | may_own(&low)), Ok(0xF_0007)));
+        // A label of its own: high, and not to be read from below either.
+        let mut labelled = sd.clone();
+        let label = Blob::default().b(2).b(0).w(28).w(1).w(0).b(0x11).b(0).w(20).d(3).b(1).b(1).w(0).d(0x1000_0000).d(0x3000).0;
+        labelled[2] |= 0x10;
+        let end = labelled.len() as u32;
+        labelled[12..16].copy_from_slice(&end.to_le_bytes());
+        labelled.extend(label);
+        assert_eq!((may(&labelled, &medium, 4), may(&labelled, &medium, 1)), (Ok(4), Err(ACCESS_DENIED)));
+        assert_eq!(may(&labelled, &high, 0xF_0007), Ok(0xF_0007));
+    }
+
+    /// WRITE_OWNER is left to who may change labels.
+    fn may_own(t: &Token) -> u32 {
+        if t.has(SE_RELABEL) { WRITE_OWNER } else { 0 }
     }
 
     #[test]

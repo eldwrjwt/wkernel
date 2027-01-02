@@ -10,7 +10,7 @@ llvm-lib /def:"$out/ntdll.def" /machine:$m /out:"$out/ntdll.lib" >/dev/null
 cflags="--target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -fasynchronous-unwind-tables -mno-stack-arg-probe"
 clang $cflags -c "$here/tests/guest/bare.S" -o "$out/bare.obj"
 lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:"$out/bare.exe" "$out/bare.obj"
-names="hello bench pipes load faults entry system tokens unwind"; if [ $arch = x64 ]; then names="$names pku"; fi
+names="hello bench pipes load faults entry system tokens unwind access"; if [ $arch = x64 ]; then names="$names pku"; fi
 for n in $names; do
   clang $cflags -c "$here/tests/guest/$n.c" -o "$out/$n.obj"
   lld-link /nologo /nodefaultlib /entry:start /subsystem:native /out:"$out/$n.exe" "$out/$n.obj" "$out/ntdll.lib"

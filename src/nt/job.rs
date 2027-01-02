@@ -2,7 +2,11 @@
 //!
 //! Limits on the number of processes, breaking away and the end with the last handle hold;
 //! those on time, memory and scheduling are kept for who asks, but do not.
-use super::{Blob, Cx, Handler, process, reply, sync, usage};
+use super::{
+    Blob, Cx, Handler, process, reply,
+    rights::{self, job as right},
+    sync, usage,
+};
 use crate::{
     kernel::{Process, host_thread, kernel, me},
     ob::{self, ObjId, Object, Tables, tables},
@@ -184,7 +188,7 @@ pub fn inherited(parent: &Process, away: bool) -> Result<Option<Held>> {
 /// Puts a new process into the job it inherits and then into those its maker lists.
 pub fn enter(p: &Arc<Process>, inherited: Option<Held>, list: &[u64]) -> Result<()> {
     let mut t = tables();
-    let list = list.iter().map(|&h| target(&mut t, h)).collect::<Result<Vec<_>>>()?;
+    let list = list.iter().map(|&h| target(&mut t, h, right::ASSIGN_PROCESS)).collect::<Result<Vec<_>>>()?;
     inherited.iter().map(|h| h.0).chain(list).try_for_each(|id| join(&mut t, p, id))
 }
 
@@ -243,12 +247,12 @@ fn terminate(j: &Job, code: u32) {
 }
 
 /// The job that a handle stands for; it lasts as long as the lock is held.
-fn target(t: &mut Tables, h: u64) -> Result<ObjId> {
-    let id = t.find(h)?;
+fn target(t: &mut Tables, h: u64, need: u32) -> Result<ObjId> {
+    let id = t.find(h, need)?;
     if matches!(t.object(id), Object::Job(_)) { Ok(id) } else { Err(OBJECT_TYPE_MISMATCH) }
 }
-fn get(h: u64) -> Result<Arc<Job>> {
-    match ob::get(h)? {
+fn get(h: u64, need: u32) -> Result<Arc<Job>> {
+    match ob::get_for(h, need)? {
         Object::Job(j) => Ok(j),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
@@ -263,7 +267,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let id = me().job.lock().ok_or(ACCESS_DENIED)?;
             of(&mut t, id)
         }
-        h => get(h)?,
+        h => get(h, right::QUERY)?,
     };
     let b = Blob::default();
     let b = match class {
@@ -302,7 +306,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
 }
 
 fn set(cx: &mut Cx) -> Result<Status> {
-    let (j, class, buf, len) = (get(cx.a(0))?, cx.d(1), cx.a(2), cx.d(3) as usize);
+    let (j, class, buf, len) = (get(cx.a(0), right::SET_ATTRIBUTES)?, cx.d(1), cx.a(2), cx.d(3) as usize);
     let size = match class {
         2 => BASIC,
         9 => EXTENDED,
@@ -334,7 +338,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
             let new = match port {
                 0 => None,
                 h => {
-                    let id = t.find(h)?;
+                    let id = t.find(h, rights::state::MODIFY)?;
                     if !matches!(t.object(id), Object::Completion(_)) {
                         return Err(OBJECT_TYPE_MISMATCH);
                     }
@@ -365,22 +369,22 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateJobObject", |cx| sync::create(cx, Object::Job(Arc::default()))),
     ("NtOpenJobObject", |cx| sync::open(cx, "Job")),
     ("NtAssignProcessToJobObject", |cx| {
-        let p = process::target(cx.a(1))?;
+        let p = process::target(cx.a(1), rights::process::SET_QUOTA | rights::process::TERMINATE)?;
         let mut t = tables();
-        let id = target(&mut t, cx.a(0))?;
+        let id = target(&mut t, cx.a(0), right::ASSIGN_PROCESS)?;
         join(&mut t, &p, id)?;
         Ok(SUCCESS)
     }),
     ("NtTerminateJobObject", |cx| {
-        terminate(&*get(cx.a(0))?, cx.d(1));
+        terminate(&*get(cx.a(0), right::TERMINATE)?, cx.d(1));
         Ok(SUCCESS)
     }),
     // Whether a process is in the job, or without one in any.
     ("NtIsProcessInJob", |cx| {
-        let p = process::target(cx.a(0))?;
+        let p = process::target(cx.a(0), rights::process::QUERY_LIMITED)?;
         let yes = match cx.a(1) {
             0 => p.job.lock().is_some(),
-            h => get(h)?.0.lock().members.contains_key(&p.pid),
+            h => get(h, right::QUERY)?.0.lock().members.contains_key(&p.pid),
         };
         Ok(if yes { IN_JOB } else { NOT_IN_JOB })
     }),

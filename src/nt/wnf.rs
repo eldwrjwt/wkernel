@@ -208,7 +208,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtSetWnfProcessNotificationEvent", |cx| {
         let id = {
             let mut t = tables();
-            let id = t.find(cx.a(0))?;
+            let id = t.find(cx.a(0), super::rights::NONE)?;
             t.hold(id);
             id
         };

@@ -1,5 +1,5 @@
 //! Handles, names, locale, tokens and calls whose answer is a constant.
-use super::{Attributes, Blob, Cx, Handler, put, reply, sync};
+use super::{Attributes, Blob, Cx, Handler, put, reply, rights, sync};
 use crate::{
     boot,
     kernel::{kernel, me, thread},
@@ -22,7 +22,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtDuplicateObject", |cx| {
-        let from = super::process::target(cx.a(0))?;
+        let from = super::process::target(cx.a(0), rights::process::DUP_HANDLE)?;
         let options = cx.d(6);
         let same_access = options & 2 != 0;
         let h = cx.a(1);
@@ -32,7 +32,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             -4..=-3 => return Err(INVALID_HANDLE),
             _ => None,
         };
-        let to = if cx.a(2) != 0 { Some(super::process::target(cx.a(2))?) } else { None };
+        let to = if cx.a(2) != 0 { Some(super::process::target(cx.a(2), rights::process::DUP_HANDLE)?) } else { None };
         let mut t = tables();
         // Of one that has ended even the object may be gone.
         if [Some(&from), to.as_ref()].into_iter().flatten().any(|p| !t.processes.contains_key(&p.pid)) {
@@ -142,7 +142,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateDirectoryObjectEx", make_directory),
     ("NtQueryDirectoryObject", |cx| {
         let (buf, len, single, restart) = (cx.a(1), cx.d(2) as usize, cx.d(3) & 0xFF != 0, cx.d(4) & 0xFF != 0);
-        let Object::Directory { path } = ob::get(cx.a(0))? else { return Err(OBJECT_TYPE_MISMATCH) };
+        let Object::Directory { path } = ob::get_for(cx.a(0), rights::directory::QUERY)? else { return Err(OBJECT_TYPE_MISMATCH) };
         let all = tables().list(&path);
         let from = if restart { 0 } else { cx.at::<u32>(5)? as usize };
         let size = |e: &(String, &str)| 32 + 2 * (e.0.encode_utf16().count() + e.1.len() + 2);
@@ -206,7 +206,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtOpenSymbolicLinkObject", |cx| sync::open(cx, "SymbolicLink")),
     ("NtQuerySymbolicLinkObject", |cx| {
-        let Object::Link { target } = ob::get(cx.a(0))? else { return Err(OBJECT_TYPE_MISMATCH) };
+        let Object::Link { target } = ob::get_for(cx.a(0), rights::state::QUERY)? else { return Err(OBJECT_TYPE_MISMATCH) };
         let w: Vec<u16> = target.encode_utf16().chain([0]).collect();
         let n = w.len() as u16 * 2;
         let s = cx.a(1);
@@ -222,17 +222,17 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtMakePermanentObject", |cx| {
         let mut t = tables();
-        let id = t.find(cx.a(0))?;
+        let id = t.find(cx.a(0), rights::NONE)?;
         t.hold(id);
         Ok(SUCCESS)
     }),
-    ("NtMakeTemporaryObject", ok),
+    ("NtMakeTemporaryObject", |cx| ob::get_for(cx.a(0), rights::DELETE).map(|_| SUCCESS)),
     ("NtCompareObjects", |cx| {
         let mut t = tables();
         let mut which = |h: u64| match h as i64 {
             -1 => me().id.get().copied().ok_or(INVALID_HANDLE),
             -2 => thread().id.get().copied().ok_or(INVALID_HANDLE),
-            _ => t.find(h),
+            _ => t.find(h, rights::NONE),
         };
         // STATUS_NOT_SAME_OBJECT
         if which(cx.a(0))? == which(cx.a(1))? { Ok(SUCCESS) } else { Ok(0xC000_01AC) }

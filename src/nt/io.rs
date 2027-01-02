@@ -637,7 +637,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(s)
     }),
     ("NtCancelSynchronousIoFile", |cx| {
-        let (t, iosb) = (super::thread::target(cx.a(0))?, cx.a(1));
+        let (t, iosb) = (super::thread::target(cx.a(0), super::rights::thread::TERMINATE)?, cx.a(1));
         let p = tables().processes.get(&t.pid).cloned().ok_or(NOT_FOUND)?;
         let any = cancel(&p, |r| r.waits && r.thread.tid == t.tid && (iosb == 0 || r.to.iosb == iosb));
         let s = if any { SUCCESS } else { NOT_FOUND };

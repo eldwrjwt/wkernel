@@ -176,7 +176,7 @@ pub fn register(input: u64, out: u64) -> Result<(Status, u64)> {
     }
     let (port, key) = {
         let mut t = tables();
-        let id = t.find(file)?;
+        let id = t.find(file, 0)?;
         let bound = t.object(id).io().ok_or(OBJECT_TYPE_MISMATCH)?.port.lock().ok_or(INVALID_HANDLE)?;
         t.hold(bound.0);
         bound

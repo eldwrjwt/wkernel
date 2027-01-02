@@ -588,7 +588,7 @@ fn publish(p: &Arc<Port>, name: Option<String>, access: u32, flags: u32) -> Resu
         return Err(OBJECT_NAME_COLLISION);
     }
     let (h, _) = ob::create_as(Object::Port(p.clone()), name, access, flags)?;
-    let id = tables().find(h)?;
+    let id = tables().find(h, 0)?;
     p.id.store(u64::from(id.0) + 1, Release);
     Ok(h)
 }
@@ -1260,7 +1260,7 @@ pub const TABLE: &[(&str, Handler)] = &[
                 let [key, h]: [u64; 2] = cx.at(2)?;
                 let id = if h == 0 { None } else {
                     let mut t = tables();
-                    let id = t.find(h)?;
+                    let id = t.find(h, super::rights::state::MODIFY)?;
                     t.hold(id);
                     Some(id)
                 };

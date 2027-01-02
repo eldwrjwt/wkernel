@@ -4,6 +4,7 @@ use crate::{
     lock::Guard,
     nt::{
         io::{Io, Request},
+        rights,
         security::Descriptor,
     },
     status::*,
@@ -552,6 +553,7 @@ impl Tables {
         self.hold_handle(h.id);
         let kernel = h.flags & KERNEL != 0 && !crate::km::is_guest();
         h.flags &= INHERIT | PROTECT;
+        h.access = crate::nt::security::spelled(self.slot(h.id).object.kind(), h.access);
         let pid = if kernel { SYSTEM } else { pid };
         let t = self.table(pid);
         let i = t.iter().position(Option::is_none).unwrap_or_else(|| {
@@ -566,10 +568,14 @@ impl Tables {
         let i = (h / 4).wrapping_sub(1) as usize;
         self.table(pid).get(i).copied().flatten().ok_or(INVALID_HANDLE)
     }
-    /// The object of a handle that the caller uses. It lasts as long as the lock is held, unless
-    /// it is held itself: another thread may close the handle.
-    pub fn find(&mut self, h: u64) -> Result<ObjId> {
-        Ok(self.handle(holder(), h)?.id)
+    /// The object of a handle that the caller uses, which must have the rights `need`. It lasts as
+    /// long as the lock is held, unless it is held itself: another thread may close the handle.
+    pub fn find(&mut self, h: u64, need: u32) -> Result<ObjId> {
+        let h = self.handle(holder(), h)?;
+        if need & !h.access != 0 {
+            crate::nt::security::lacks(self.slot(h.id).object.kind(), h.access, need)?;
+        }
+        Ok(h.id)
     }
     pub fn handle_mut(&mut self, pid: u32, h: u64) -> Result<&mut Handle> {
         let (pid, h) = owner(pid, h);
@@ -1014,16 +1020,21 @@ pub fn id(handle: u64) -> Result<ObjId> {
 }
 
 pub fn get(handle: u64) -> Result<Object> {
+    get_for(handle, 0)
+}
+/// The object of a handle with the rights `need`.
+pub fn get_for(handle: u64, need: u32) -> Result<Object> {
     let mut t = tables();
-    let id = t.handle(holder(), handle)?.id;
+    let id = t.find(handle, need)?;
     Ok(t.object(id).clone())
 }
 
 /// A handle to a process, unless it has ended: then its object may be gone, and the id that of
-/// another one.
+/// another one. The caller must be one who may have it.
 pub fn process_handle(p: &Process, access: u32, flags: u32) -> Result<u64> {
     let mut t = tables();
     let id = *t.processes.get(&p.pid).and_then(|p| p.id.get()).ok_or(PROCESS_IS_TERMINATING)?;
+    let access = crate::nt::security::admit(&mut t, id, access)?;
     Ok(t.give(holder(), Handle { id, access, flags }))
 }
 /// A handle to an object that the caller holds, instead of that.
@@ -1037,6 +1048,7 @@ pub fn give_held(id: ObjId, access: u32, flags: u32) -> u64 {
 pub fn thread_handle(t: &Thread, access: u32, flags: u32) -> Result<u64> {
     let mut g = tables();
     let id = *g.threads.get(&t.tid).and_then(|t| t.id.get()).ok_or(THREAD_IS_TERMINATING)?;
+    let access = crate::nt::security::admit(&mut g, id, access)?;
     Ok(g.give(holder(), Handle { id, access, flags }))
 }
 
@@ -1047,10 +1059,10 @@ pub fn file(handle: u64) -> Result<Arc<File>> {
     }
 }
 
-/// Changes an object in place and wakes who waits for it.
-pub fn update<T>(handle: u64, f: impl FnOnce(&mut Object) -> T) -> Result<T> {
+/// Changes an object in place, by a handle with the rights `need`, and wakes who waits for it.
+pub fn update<T>(handle: u64, need: u32, f: impl FnOnce(&mut Object) -> T) -> Result<T> {
     let mut t = tables();
-    let id = t.handle(holder(), handle)?.id;
+    let id = t.find(handle, need)?;
     let r = f(t.object(id));
     t.changed(id);
     Ok(r)
@@ -1060,7 +1072,8 @@ pub fn update<T>(handle: u64, f: impl FnOnce(&mut Object) -> T) -> Result<T> {
 /// alertable wait also ends when a user APC is queued.
 pub fn wait(handles: &[u64], all: bool, until: Option<Instant>, alertable: bool) -> Result<Status> {
     let mut t = tables();
-    let ids = handles.iter().map(|h| t.find(*h).map(|id| t.awaited(id))).collect::<Result<Vec<_>>>()?;
+    let mut awaited = |h: &u64| t.find(*h, rights::SYNCHRONIZE).map(|id| t.awaited(id));
+    let ids = handles.iter().map(&mut awaited).collect::<Result<Vec<_>>>()?;
     wait_for(t, &ids, until, How { all, alertable, must: false })
 }
 

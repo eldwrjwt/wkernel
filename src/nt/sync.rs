@@ -1,4 +1,7 @@
-use super::{Attributes, Blob, Cx, Handler, put, reply};
+use super::{
+    Attributes, Blob, Cx, Handler, put, reply,
+    rights::{NONE, state as right},
+};
 use crate::{
     kernel::{thread, tid},
     ob::{self, Object, tables},
@@ -54,7 +57,7 @@ pub fn open(cx: &mut Cx, kind: &str) -> Result<Status> {
 }
 
 fn event(cx: &mut Cx, to: bool) -> Result<Status> {
-    let old = ob::update(cx.a(0), |o| match o {
+    let old = ob::update(cx.a(0), right::MODIFY, |o| match o {
         Object::Event { signaled, .. } => Ok(std::mem::replace(signaled, to)),
         _ => Err(OBJECT_TYPE_MISMATCH),
     })??;
@@ -97,7 +100,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         create(cx, Object::Event { manual: cx.d(3) == 0, signaled: cx.d(4) & 0xFF != 0 })
     }),
     ("NtQueryEvent", |cx| {
-        let v = ob::update(cx.a(0), |o| match o {
+        let v = ob::update(cx.a(0), right::QUERY, |o| match o {
             Object::Event { manual, signaled } => Ok([u32::from(!*manual), u32::from(*signaled)]),
             _ => Err(OBJECT_TYPE_MISMATCH),
         })??;
@@ -112,7 +115,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtSetEvent", |cx| event(cx, true)),
     ("NtPulseEvent", |cx| {
         let mut t = tables();
-        let id = t.handle(ob::holder(), cx.a(0))?.id;
+        let id = t.find(cx.a(0), right::MODIFY)?;
         let was = t.pulse(id)?;
         drop(t);
         cx.put(1, u32::from(was));
@@ -127,7 +130,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtOpenMutant", |cx| open(cx, "Mutant")),
     ("NtQueryMutant", |cx| {
         let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
-        let (own, count, abandoned) = ob::update(cx.a(0), |o| match o {
+        let (own, count, abandoned) = ob::update(cx.a(0), right::QUERY, |o| match o {
             Object::Mutant { owner, count, abandoned } => Ok((*owner, *count, *abandoned)),
             _ => Err(OBJECT_TYPE_MISMATCH),
         })??;
@@ -146,7 +149,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         reply(buf, len, ret, &b.0)
     }),
     ("NtReleaseMutant", |cx| {
-        let old = ob::update(cx.a(0), |o| match o {
+        let old = ob::update(cx.a(0), NONE, |o| match o {
             Object::Mutant { owner, count, .. } if *count > 0 && *owner == tid() => {
                 *count -= 1;
                 Ok(*count)
@@ -162,7 +165,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtOpenSemaphore", |cx| open(cx, "Semaphore")),
     ("NtQuerySemaphore", |cx| {
-        let v = ob::update(cx.a(0), |o| match o {
+        let v = ob::update(cx.a(0), right::QUERY, |o| match o {
             Object::Semaphore { count, max } => Ok([*count, *max]),
             _ => Err(OBJECT_TYPE_MISMATCH),
         })??;
@@ -174,7 +177,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtReleaseSemaphore", |cx| {
         let n = cx.d(1) as i32;
-        let old = ob::update(cx.a(0), |o| match o {
+        let old = ob::update(cx.a(0), right::MODIFY, |o| match o {
             Object::Semaphore { count, max } if n > 0 && n <= *max - *count => {
                 *count += n;
                 Ok(*count - n)
@@ -194,7 +197,8 @@ pub const TABLE: &[(&str, Handler)] = &[
         waited(cx, |alertable| ob::wait(hs, false, until, alertable), a)
     }),
     ("NtSignalAndWaitForSingleObject", |cx| {
-        let done = ob::update(cx.a(0), |o| match o {
+        let need = if matches!(ob::get(cx.a(0))?, Object::Mutant { .. }) { NONE } else { right::MODIFY };
+        let done = ob::update(cx.a(0), need, |o| match o {
             Object::Event { signaled, .. } => {
                 *signaled = true;
                 Ok(())

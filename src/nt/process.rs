@@ -1,4 +1,8 @@
-use super::{Attributes, Blob, Cx, Handler, put, reply, section, thread, usage};
+use super::{
+    Attributes, Blob, Cx, Handler, put, reply,
+    rights::{self, NONE, process as right},
+    section, thread, usage,
+};
 use crate::{
     kernel::{self, Plan, Process, RUNNING, kernel, me},
     ob::{self, Object, tables},
@@ -7,12 +11,12 @@ use crate::{
 };
 use std::sync::{Arc, atomic::Ordering::*};
 
-/// The process a handle is for.
-pub fn target(h: u64) -> Result<Arc<Process>> {
+/// The process a handle is for, which must have the rights `need`.
+pub fn target(h: u64, need: u32) -> Result<Arc<Process>> {
     if h as i64 == -1 {
         return Ok(me().clone());
     }
-    match ob::get(h)? {
+    match ob::get_for(h, need)? {
         Object::Process(p) => Ok(p),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
@@ -150,7 +154,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             end(me(), cx.d(1), false);
             return Ok(SUCCESS);
         }
-        let p = target(cx.a(0))?;
+        let p = target(cx.a(0), right::TERMINATE)?;
         note!("process {} exits with {:#x}", p.pid, cx.d(1));
         if p.is_me() {
             exit(cx.d(1));
@@ -166,38 +170,42 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtGetNextProcess", |cx| {
-        let after = if cx.a(0) == 0 { 0 } else { target(cx.a(0))?.pid };
-        let h = {
-            let mut t = tables();
-            let id = t.processes.range(after + 1..).next().and_then(|p| p.1.id.get()).copied().ok_or(NO_MORE_ENTRIES)?;
-            t.give(ob::holder(), ob::Handle { id, access: cx.d(1), flags: cx.d(2) })
-        };
+        let after = if cx.a(0) == 0 { 0 } else { target(cx.a(0), NONE)?.pid };
+        let later: Vec<_> = tables().processes.range(after + 1..).map(|p| p.1.clone()).collect();
+        // Those that the caller may not have are passed over.
+        let h = later.iter().find_map(|p| ob::process_handle(p, cx.d(1), cx.d(2)).ok()).ok_or(NO_MORE_ENTRIES)?;
         cx.put(4, h);
         Ok(SUCCESS)
     }),
     ("NtCreateUserProcess", create),
     ("NtSuspendProcess", |cx| {
-        target(cx.a(0))?.threads().iter().for_each(|t| _ = thread::suspend(t));
+        target(cx.a(0), right::SUSPEND_RESUME)?.threads().iter().for_each(|t| _ = thread::suspend(t));
         Ok(SUCCESS)
     }),
     ("NtCreateProcessStateChange", |cx| {
-        let p = target(cx.a(3))?;
+        let p = target(cx.a(3), right::SET_INFORMATION)?;
         super::sync::create(cx, Object::Held("ProcessStateChange", Arc::new(thread::Held::new(p.pid))))
     }),
     ("NtChangeProcessState", |cx| {
-        let p = target(cx.a(1))?;
+        let p = target(cx.a(1), NONE)?;
         thread::change(cx, p.pid, || p.threads())
     }),
     ("NtResumeProcess", |cx| {
-        target(cx.a(0))?.threads().iter().for_each(|t| _ = thread::resume(t));
+        target(cx.a(0), right::SUSPEND_RESUME)?.threads().iter().for_each(|t| _ = thread::resume(t));
         Ok(SUCCESS)
     }),
     ("NtSetInformationProcess", |cx| {
-        let p = target(cx.a(0))?;
+        let need = match cx.d(1) {
+            1 => right::SET_QUOTA,
+            24 => right::SET_INFORMATION | right::SET_SESSION,
+            66 => right::SET_LIMITED,
+            _ => right::SET_INFORMATION,
+        };
+        let p = target(cx.a(0), need)?;
         match cx.d(1) {
             // Access token: token and thread handles.
             9 => {
-                let t = super::token::get(cx.at(2)?)?;
+                let t = super::token::get(cx.at(2)?, rights::token::ASSIGN_PRIMARY)?;
                 super::token::assignable(&t, false)?;
                 *p.token.lock() = t.of_process(p.protection);
             }
@@ -227,8 +235,16 @@ pub const TABLE: &[(&str, Handler)] = &[
 ];
 
 fn query(cx: &mut Cx) -> Result<Status> {
-    let p = target(cx.a(0))?;
     let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
+    let need = match class {
+        28 => NONE,
+        // Debugging, what was done with each handle, how memory is executed, all about its job.
+        7 | 30..=32 | 34 | 51 => right::QUERY_INFORMATION,
+        36 => right::VM_WRITE,
+        58 => right::QUERY_INFORMATION | right::DUP_HANDLE,
+        _ => right::QUERY_LIMITED,
+    };
+    let p = target(cx.a(0), need)?;
     let b = Blob::default();
     let b = match class {
         0 | 0xFFFF => {
@@ -237,11 +253,14 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let b = b.d(code).d(0).q(p.peb.load(Acquire));
             let b = b.q(u64::MAX >> (64 - super::sysinfo::processors())).d(8).d(0);
             let b = b.q(p.pid.into()).q(p.parent.into());
-            // The extended form is wrapped in its size and flags.
+            // The extended form is wrapped in its size and flags: protected, for 32 bits, ending.
             if len == 64 {
+                let flags = (p.protection != 0) as u64
+                    | ((super::narrow::peb(&p) != 0) as u64) << 1
+                    | ((p.exit.load(Acquire) != RUNNING) as u64) << 2;
                 let mut e = Blob::default().q(64).0;
                 e.extend(b.0);
-                e.extend(0u64.to_le_bytes());
+                e.extend(flags.to_le_bytes());
                 Blob(e)
             } else {
                 b
@@ -496,9 +515,9 @@ fn create(cx: &mut Cx) -> Result<Status> {
         while at + 32 <= end {
             let [attr, size, value, _] = unsafe { read::<[u64; 4]>(at) };
             match attr & 0xFFFF {
-                0 => parent = target(value)?,
+                0 => parent = target(value, right::CREATE_PROCESS)?,
                 2 => {
-                    token = super::token::get(value)?;
+                    token = super::token::get(value, rights::token::ASSIGN_PRIMARY)?;
                     super::token::assignable(&token, true)?;
                 }
                 3 => client = value,
@@ -604,6 +623,15 @@ fn create(cx: &mut Cx) -> Result<Status> {
                 write(u64::from(read::<u32>(other + 0x10)) + super::narrow::CONSOLE, own as u32);
             }
         })?;
+    }
+    for (i, kind, id) in [(4, "Process", p.id.get()), (5, "Thread", t.id.get())] {
+        let given = Attributes::read(cx.a(i)).security;
+        if given != 0 {
+            let token = p.token.lock().clone();
+            let level = token.state.lock().integrity;
+            let d = super::security::of_subject(kind, given, &token, level);
+            *tables().security(*id.unwrap()) = Some(d);
+        }
     }
     let flags = |i| Attributes::read(cx.a(i)).handle();
     let process = ob::give_held(*p.id.get().unwrap(), cx.d(2), flags(4));

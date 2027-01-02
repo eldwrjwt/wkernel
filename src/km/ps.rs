@@ -315,7 +315,7 @@ fn start_thread(process: u64, f: u64, arg: u64) -> Result<Arc<Thread>> {
     // Without a process it is the system's.
     let p = match process {
         0 => state().work.system.get().cloned().ok_or(UNSUCCESSFUL)?,
-        h => crate::nt::process::target(h)?,
+        h => crate::nt::process::target(h, 0)?,
     };
     p.run(move || {
         crate::nt::thread::spawn_kernel(true, move || {

@@ -1,5 +1,8 @@
 //! Sections: data files, anonymous memory, and images laid out the way the loader expects.
-use super::{Blob, Cx, Handler, put, reply};
+use super::{
+    Blob, Cx, Handler, put, reply,
+    rights::{self, section as right},
+};
 use crate::{
     arch,
     kernel::{self, kernel},
@@ -46,9 +49,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtUnmapViewOfSection", |cx| unmap(cx, 0)),
     ("NtUnmapViewOfSectionEx", |cx| unmap(cx, cx.d(2))),
-    ("NtFlushVirtualMemory", |_| Ok(SUCCESS)),
     ("NtQuerySection", |cx| {
-        let s = section(cx.a(0))?;
+        let s = section(cx.a(0), right::QUERY)?;
         let b = match cx.d(1) {
             0 => Blob::default().q(0).d(s.attributes).d(0).q(s.size),
             1 => information(&s.image.as_ref().ok_or(0xC000_0049u32)?.pe),
@@ -63,8 +65,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
 ];
 
-fn section(h: u64) -> Result<Arc<Section>> {
-    match ob::get(h)? {
+fn section(h: u64, need: u32) -> Result<Arc<Section>> {
+    match ob::get_for(h, need)? {
         Object::Section(s) => Ok(s),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
@@ -140,8 +142,8 @@ pub fn make(file: Option<Arc<ob::File>>, max: u64, protect: u32, attributes: u32
 }
 
 fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u32, u32), limit: u64) -> Result<Status> {
-    let s = section(h)?;
-    let p = super::process::target(process)?;
+    let s = section(h, right::to_map(prot))?;
+    let p = super::process::target(process, rights::process::VM_OPERATION)?;
     let want: u64 = unsafe { vm::read(pbase) };
     if let (Some(i), Some(f)) = (s.image.clone(), &s.file) {
         let (path, size) = (f.path.clone(), u64::from(i.pe.image_size));

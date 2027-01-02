@@ -2,10 +2,15 @@
 //! numbers, which implementation of an algorithm to load, and memory that is kept encrypted.
 use super::{
     Cx,
+    process::target,
     registry::{Open, registry},
+    rights,
 };
+use crate::kernel::{self, Process, me};
+use crate::ob::{self, tables};
 use crate::status::*;
-use crate::vm;
+use crate::vm::{self, PAGE_READWRITE};
+use std::sync::atomic::Ordering::*;
 use wk_registry::{KeyId, utf16};
 
 const CONFIGURATION: &str = r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Cryptography";
@@ -22,6 +27,86 @@ pub fn random(out: u64, n: usize) {
         let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
         assert_eq!(got, b.len() as isize, "random numbers of the host");
         unsafe { vm::store(out + at as u64, b) };
+    }
+}
+
+/// The caller becomes the security authority, unless there is one or it is not part of the system.
+fn appoint() {
+    let now = &kernel::kernel().authority;
+    let was = now.load(Acquire);
+    if super::token::demand_system().is_ok() && !tables().processes.contains_key(&was) {
+        let _ = now.compare_exchange(was, me().pid, AcqRel, Relaxed);
+    }
+}
+
+/// The security authority is no longer to touch the memory at `at`. Returns whether it might.
+fn forget(p: &Process, at: u64) -> bool {
+    let mut a = p.answers.lock();
+    let found = a.iter().position(|a| a.0 == at);
+    found.map(|i| a.swap_remove(i)).is_some()
+}
+
+/// What the security authority does for a protected process, to which it has no access itself:
+/// only where that process said so, and in memory that it got this way. Any handle to the
+/// process will do.
+fn for_protected(code: u32, input: u64, given: usize, out: u64, room: usize) -> Result<(Status, u64)> {
+    if kernel::kernel().authority.load(Acquire) != me().pid {
+        return Err(ACCESS_DENIED);
+    }
+    let size = match code {
+        0x39_0034 => 0x18,
+        0x39_0054 => 0x20,
+        _ => 0x10,
+    };
+    if given != size {
+        return Err(INVALID_PARAMETER);
+    }
+    if matches!(code, 0x39_0034 | 0x39_004C) && room < 8 {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    let [first, second]: [u64; 2] = unsafe { vm::read(input) };
+    if code == 0x39_0034 {
+        // A handle of its own for the client, or for the kernel if it names none.
+        if second == 0 {
+            gap!("the security authority has a handle for the kernel");
+            return Err(NOT_SUPPORTED);
+        }
+        let to = target(second, rights::NONE)?;
+        let mut t = tables();
+        let new = t.handle(me().pid, first)?;
+        super::put(out, ob::hand(t, to.pid, new, ob::Why::Duplicate)?);
+        return Ok((SUCCESS, 8));
+    }
+    let p = target(first, rights::NONE)?;
+    match code {
+        0x39_004C => {
+            let size = second & 0xFFFF_FFFF;
+            let at = p.run(move || kernel::vm().alloc(0, size, PAGE_READWRITE))??;
+            p.answers.lock().push((at, at + size));
+            super::put(out, at);
+            Ok((SUCCESS, 8))
+        }
+        0x39_0050 => {
+            if !forget(&p, second) {
+                return Err(INVALID_PARAMETER);
+            }
+            p.run(move || kernel::vm().release(second, 0))??;
+            Ok((SUCCESS, 0))
+        }
+        _ => {
+            let (here, n, write): (u64, u32, u32) =
+                unsafe { (vm::read(input + 16), vm::read(input + 24), vm::read(input + 28)) };
+            let n = u64::from(n);
+            let end = second.checked_add(n).ok_or(ACCESS_VIOLATION)?;
+            if !p.answers.lock().iter().any(|a| a.0 <= second && end <= a.1) {
+                return Err(ACCESS_DENIED);
+            }
+            if super::memory::transfer(&p, second, here, n, write != 0) == n {
+                Ok((SUCCESS, 0))
+            } else {
+                Err(super::memory::PARTIAL_COPY)
+            }
+        }
     }
 }
 
@@ -42,12 +127,23 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
         }
         // Gives back the memory that an answer of the security authority is in.
         0x39_0058 if given >= 8 => {
-            let at: u64 = unsafe { crate::vm::read(input) };
-            return crate::kernel::vm().release(at, 0).map(|_| (SUCCESS, 0));
+            let at: u64 = unsafe { vm::read(input) };
+            forget(&me(), at);
+            return kernel::vm().release(at, 0).map(|_| (SUCCESS, 0));
         }
         // Where in a protected process the security authority may write its answer, and that
-        // it no longer may. Here nothing keeps it from writing.
-        0x39_005C | 0x39_0060 if given >= 16 => return Ok((SUCCESS, 0)),
+        // it no longer may.
+        0x39_005C if given >= 16 => {
+            let (at, size): (u64, u32) = unsafe { (vm::read(input), vm::read(input + 8)) };
+            let end = at.checked_add(size.into()).ok_or(ACCESS_VIOLATION)?;
+            me().answers.lock().push((at, end));
+            return Ok((SUCCESS, 0));
+        }
+        0x39_0060 if given >= 16 => {
+            forget(&me(), unsafe { vm::read(input) });
+            return Ok((SUCCESS, 0));
+        }
+        0x39_0034 | 0x39_004C | 0x39_0050 | 0x39_0054 => return for_protected(code, input, given, out, room),
         // New seed for the generator, of which the host's takes care.
         0x39_0073 => return Ok((SUCCESS, 0)),
         // How long that took the kernel.
@@ -56,9 +152,13 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
             return Ok((SUCCESS, 8));
         }
         // The security authority says that it is there.
-        0x39_0000 => return Ok((SUCCESS, 0)),
+        0x39_0000 => {
+            appoint();
+            return Ok((SUCCESS, 0));
+        }
         // It connects, and learns which process the kernel's own requests come from.
         0x39_8000 if room >= 4 => {
+            appoint();
             super::put(out, super::alpc::SYSTEM_PROCESS);
             return Ok((SUCCESS, 4));
         }

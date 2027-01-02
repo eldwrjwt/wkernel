@@ -1,4 +1,8 @@
-use super::{Attributes, Blob, Cx, Handler, narrow, put, reply, sync, usage};
+use super::{
+    Attributes, Blob, Cx, Handler, narrow, put, reply,
+    rights::{self, NONE, thread as right},
+    sync, usage,
+};
 use crate::{
     arch, boot,
     kernel::{self, RUNNING, Thread, guest_thread, me, new_id, thread},
@@ -15,12 +19,12 @@ use std::{
 
 pub const TEB_SIZE: u64 = 0x2000;
 
-/// The thread a handle is for.
-pub fn target(h: u64) -> Result<Arc<Thread>> {
+/// The thread a handle is for, which must have the rights `need`.
+pub fn target(h: u64, need: u32) -> Result<Arc<Thread>> {
     if h as i64 == -2 {
         return Ok(thread().clone());
     }
-    match ob::get(h)? {
+    match ob::get_for(h, need)? {
         Object::Thread(t) => Ok(t),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
@@ -40,7 +44,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtCreateThreadEx", create),
     ("NtTerminateThread", |cx| {
-        let t = if cx.a(0) == 0 { thread().clone() } else { target(cx.a(0))? };
+        let t = if cx.a(0) == 0 { thread().clone() } else { target(cx.a(0), right::TERMINATE)? };
         if t.tid == kernel::tid() {
             exit(cx.d(1));
         }
@@ -48,25 +52,25 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtResumeThread", |cx| {
-        let old = resume(&*target(cx.a(0))?);
+        let old = resume(&*target(cx.a(0), right::RESUME)?);
         cx.put(1, old);
         Ok(SUCCESS)
     }),
     ("NtSuspendThread", |cx| {
-        let old = suspend(&*target(cx.a(0))?);
+        let old = suspend(&*target(cx.a(0), right::SUSPEND_RESUME)?);
         cx.put(1, old);
         Ok(SUCCESS)
     }),
     ("NtCreateThreadStateChange", |cx| {
-        let t = target(cx.a(3))?;
+        let t = target(cx.a(3), right::SET_INFORMATION)?;
         sync::create(cx, Object::Held("ThreadStateChange", Arc::new(Held::new(t.tid))))
     }),
     ("NtChangeThreadState", |cx| {
-        let t = target(cx.a(1))?;
+        let t = target(cx.a(1), NONE)?;
         change(cx, t.tid, || vec![t.clone()])
     }),
     ("NtGetContextThread", |cx| {
-        let t = target(cx.a(0))?;
+        let t = target(cx.a(0), right::GET_CONTEXT)?;
         let flags: u32 = unsafe { vm::read(cx.a(1) + arch::CONTEXT_FLAGS as u64) };
         let saved = if t.tid == kernel::tid() {
             let mut c = vec![0; arch::CONTEXT_SIZE];
@@ -80,7 +84,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtSetContextThread", |cx| {
-        let t = target(cx.a(0))?;
+        let t = target(cx.a(0), right::SET_CONTEXT)?;
         if t.tid == kernel::tid() {
             super::exception::load(cx.frame, cx.a(1));
             cx.replaced = true;
@@ -102,18 +106,21 @@ pub const TABLE: &[(&str, Handler)] = &[
             // Impersonation token.
             5 => {
                 let h: u64 = cx.at(2)?;
-                let token = if h == 0 { None } else { Some(super::token::get(h)?) };
+                let token = if h == 0 { None } else { Some(super::token::get(h, rights::token::IMPERSONATE)?) };
                 if token.as_ref().is_some_and(|t| t.kind != 2) {
                     return Err(BAD_TOKEN_TYPE);
                 }
-                target(cx.a(0))?.impersonate(token);
+                target(cx.a(0), right::SET_TOKEN)?.impersonate(token);
             }
             // Base priority, relative to that of the process. The host schedules all alike.
             3 if cx.d(3) != 4 => return Err(INFO_LENGTH_MISMATCH),
-            3 => target(cx.a(0))?.priority.store(cx.at(2)?, Relaxed),
-            10 => clear_slot(cx.at(2)?)?,
+            3 => target(cx.a(0), right::SET_LIMITED)?.priority.store(cx.at(2)?, Relaxed),
+            10 => {
+                target(cx.a(0), right::SET_INFORMATION)?;
+                clear_slot(cx.at(2)?)?;
+            }
             WOW64_CONTEXT => {
-                let t = target(cx.a(0))?;
+                let t = target(cx.a(0), right::SET_CONTEXT)?;
                 if (cx.d(3) as usize) < narrow::CONTEXT {
                     return Err(INFO_LENGTH_MISMATCH);
                 }
@@ -125,15 +132,25 @@ pub const TABLE: &[(&str, Handler)] = &[
             38 => {
                 let name = super::ustr(cx.a(2));
                 note!("name {name}");
-                *target(cx.a(0))?.name.lock() = name;
+                *target(cx.a(0), right::SET_LIMITED)?.name.lock() = name;
             }
-            c => note!("thread information class {c} is ignored"),
+            c => {
+                let full = matches!(c, 13 | 17 | 22);
+                target(cx.a(0), if full { right::SET_INFORMATION } else { right::SET_LIMITED })?;
+                note!("thread information class {c} is ignored");
+            }
         }
         Ok(SUCCESS)
     }),
     ("NtQueryInformationThread", |cx| {
         let (class, buf, len, ret) = (cx.d(1), cx.a(2), cx.d(3), cx.a(4));
-        let t = target(cx.a(0))?;
+        let need = match class {
+            12 => NONE,
+            21 | WOW64_CONTEXT => right::GET_CONTEXT,
+            6 | 9 | 11 | 16..=18 | 34 => right::QUERY_INFORMATION,
+            _ => right::QUERY_LIMITED,
+        };
+        let t = target(cx.a(0), need)?;
         let exit = t.exit.load(Acquire);
         if class == WOW64_CONTEXT {
             if (len as usize) < narrow::CONTEXT {
@@ -189,8 +206,8 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtGetNextThread", |cx| {
-        let p = super::process::target(cx.a(0))?;
-        let after = if cx.a(1) == 0 { 0 } else { target(cx.a(1))?.tid };
+        let p = super::process::target(cx.a(0), rights::process::QUERY_INFORMATION)?;
+        let after = if cx.a(1) == 0 { 0 } else { target(cx.a(1), NONE)?.tid };
         let mut all = p.threads();
         all.sort_by_key(|t| t.tid);
         // One that has ended meanwhile is passed over.
@@ -210,7 +227,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtQueueApcThreadEx", |cx| queue(cx, 2)),
     ("NtQueueApcThreadEx2", |cx| queue(cx, 3)),
     ("NtAlertThread", |cx| {
-        target(cx.a(0))?.bell.ring();
+        target(cx.a(0), right::ALERT)?.bell.ring();
         Ok(SUCCESS)
     }),
     ("NtSetThreadExecutionState", |cx| {
@@ -379,7 +396,7 @@ fn clear_slot(slot: u32) -> Result<()> {
 }
 
 fn queue(cx: &mut Cx, first: usize) -> Result<Status> {
-    let t = target(cx.a(0))?;
+    let t = target(cx.a(0), right::SET_CONTEXT)?;
     let apc = std::array::from_fn(|i| cx.a(first + i));
     t.apcs.lock().push_back(apc);
     t.bell.ring();
@@ -706,7 +723,7 @@ pub fn spawn(entry: u64, arg: u64, stack: (u64, u64), suspended: bool, quiet: bo
 }
 
 fn create(cx: &mut Cx) -> Result<Status> {
-    let p = super::process::target(cx.a(3))?;
+    let p = super::process::target(cx.a(3), rights::process::CREATE_THREAD)?;
     let (entry, arg, flags, stack) = (cx.a(4), cx.a(5), cx.d(6), (cx.a(9), cx.a(8)));
     let t = p.run(move || {
         let t = spawn(entry, arg, stack, true, false)?;
@@ -736,8 +753,15 @@ fn create(cx: &mut Cx) -> Result<Status> {
         }
     }
     let a = Attributes::read(cx.a(2));
-    // It may have ended already, with its process.
-    let h = ob::thread_handle(&t, cx.d(1), a.handle()).map_err(|_| PROCESS_IS_TERMINATING)?;
+    let (own, level) = (super::token::effective(), p.token.lock().state.lock().integrity);
+    let descriptor = super::security::of_subject("Thread", a.security, &own, level);
+    let h = {
+        let mut g = tables();
+        // It may have ended already, with its process.
+        let id = *g.threads.get(&t.tid).and_then(|t| t.id.get()).ok_or(PROCESS_IS_TERMINATING)?;
+        *g.security(id) = Some(descriptor);
+        g.give(ob::holder(), ob::Handle { id, access: cx.d(1), flags: a.handle() })
+    };
     cx.put(0, h);
     if flags & 1 == 0 {
         resume(&t);

@@ -127,7 +127,7 @@ fn named_event(name: u64, manual: bool, handle: *mut u64) -> u64 {
     let Ok((h, _)) = ob::create_as(Object::Event { manual, signaled: true }, name, 0x1F_0003, ob::KERNEL) else { return 0 };
     unsafe { handle.put(h) };
     let mut t = tables();
-    t.find(h).map_or(0, |id| t.body(id))
+    t.find(h, 0).map_or(0, |id| t.body(id))
 }
 
 /// The count in an IO_REMOVE_LOCK, whose event follows it.

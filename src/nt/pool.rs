@@ -1,6 +1,10 @@
 //! Completion ports, wait completion packets, timers and worker factories: the kernel half
 //! of ntdll's thread pool.
-use super::{Cx, Handler, put, sync::{create, deadline, open}};
+use super::{
+    Cx, Handler, put,
+    rights::{self, NONE, state as right},
+    sync::{create, deadline, open},
+};
 use crate::{
     kernel::{thread, uptime},
     ob::{self, Completion, Entry, Factory, FactoryState, ObjId, Object, Tables, tables},
@@ -13,18 +17,18 @@ use std::{
 };
 
 fn port(h: u64) -> Result<Arc<Completion>> {
-    match ob::get(h)? {
+    match ob::get_for(h, right::MODIFY)? {
         Object::Completion(c) => Ok(c),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
 }
 /// The object of a handle, if it is a port.
 fn port_id(t: &mut Tables, h: u64) -> Result<ObjId> {
-    let id = t.find(h)?;
+    let id = t.find(h, right::MODIFY)?;
     if matches!(t.object(id), Object::Completion(_)) { Ok(id) } else { Err(OBJECT_TYPE_MISMATCH) }
 }
 fn factory(t: &mut Tables, h: u64) -> Result<Arc<Factory>> {
-    let id = t.find(h)?;
+    let id = t.find(h, NONE)?;
     match t.object(id) {
         Object::Factory(f) => Ok(f.clone()),
         _ => Err(OBJECT_TYPE_MISMATCH),
@@ -123,7 +127,7 @@ fn set_timer(h: u64, due: i64, period: u32) -> Result<bool> {
         uptime() + (due as u64).saturating_sub(now)
     };
     let mut t = tables();
-    let id = t.find(h)?;
+    let id = t.find(h, right::MODIFY)?;
     if t.object(id).kind() != "Timer" {
         return Err(OBJECT_TYPE_MISMATCH);
     }
@@ -137,7 +141,7 @@ fn set_timer(h: u64, due: i64, period: u32) -> Result<bool> {
 fn cancel_timer(cx: &mut Cx) -> Result<Status> {
     let was = {
         let mut t = tables();
-        let id = t.find(cx.a(0))?;
+        let id = t.find(cx.a(0), right::MODIFY)?;
         let Object::Timer { signaled, .. } = *t.object(id) else { return Err(OBJECT_TYPE_MISMATCH) };
         t.set_timer(id, None, 0);
         // Cancelling leaves the state as it was.
@@ -209,7 +213,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let e = [cx.a(3), cx.a(4), cx.a(5) & 0xFFFF_FFFF, cx.a(6)];
         let now = {
             let mut t = tables();
-            let (packet, target, port) = (t.find(cx.a(0))?, t.find(cx.a(2))?, port_id(&mut t, cx.a(1))?);
+            let (packet, target, port) = (t.find(cx.a(0), right::QUERY)?, t.find(cx.a(2), rights::SYNCHRONIZE)?, port_id(&mut t, cx.a(1))?);
             t.arm(packet, port, target, e)?
         };
         cx.put(7, u8::from(now));
@@ -217,7 +221,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtCancelWaitCompletionPacket", |cx| {
         let mut t = tables();
-        let id = t.find(cx.a(0))?;
+        let id = t.find(cx.a(0), right::QUERY)?;
         t.cancel(id, cx.d(1) & 0xFF != 0)
     }),
     ("NtCreateTimer", |cx| {
@@ -270,11 +274,12 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtCancelTimer", cancel_timer),
     ("NtCancelTimer2", cancel_timer),
     ("NtCreateWorkerFactory", |cx| {
-        let process = super::process::target(cx.a(4))?;
+        const IN_PROCESS: u32 = rights::process::CREATE_THREAD | rights::process::VM_OPERATION | rights::process::VM_WRITE;
+        let process = super::process::target(cx.a(4), IN_PROCESS)?;
         // The factory keeps the port.
         let (id, c) = {
             let mut t = tables();
-            let id = t.find(cx.a(3))?;
+            let id = t.find(cx.a(3), right::MODIFY)?;
             let Object::Completion(c) = t.object(id).clone() else { return Err(OBJECT_TYPE_MISMATCH) };
             t.hold(id);
             (id, c)

@@ -67,15 +67,16 @@ fn granted(kind: &str, access: u32) -> u32 {
     crate::nt::access::specific(access & !MAXIMUM | all, &map)
 }
 
-fn by_handle(h: u64, access: u32, wanted: u64, out: *mut u64, info: *mut [u32; 2]) -> Status {
-    let _ = access;
+/// Who calls in the name of a program must have the rights `access`.
+fn by_handle(h: u64, access: u32, wanted: u64, mode: u8, out: *mut u64, info: *mut [u32; 2]) -> Status {
+    let need = if mode == 0 { 0 } else { access & 0x1FF_FFFF };
     let wanted = if wanted == 0 { None } else { kind(wanted) };
     let mut t = tables();
     let id = match h {
         // The pseudo handles of the current process and thread.
         u64::MAX => *me().id.get().unwrap(),
         0xFFFF_FFFF_FFFF_FFFE => *crate::kernel::thread().id.get().unwrap(),
-        h => match t.find(h) {
+        h => match t.find(h, need) {
             Ok(id) => id,
             Err(e) => return e,
         },
@@ -173,11 +174,11 @@ exports! { TABLE:
     IoSetIoCompletion(port: u64, key: u64, context: u64, result: u32, info: u64, quota: u8) -> Status {
         IoSetIoCompletionEx(port, key, context, result, info, quota, 0)
     }
-    ObReferenceObjectByHandle(h: u64, access: u32, kind: u64, _mode: u8, out: *mut u64, info: *mut [u32; 2]) -> Status {
-        by_handle(h, access, kind, out, info)
+    ObReferenceObjectByHandle(h: u64, access: u32, kind: u64, mode: u8, out: *mut u64, info: *mut [u32; 2]) -> Status {
+        by_handle(h, access, kind, mode, out, info)
     }
-    ObReferenceObjectByHandleWithTag(h: u64, access: u32, kind: u64, _mode: u8, _tag: u32, out: *mut u64, info: *mut [u32; 2]) -> Status {
-        by_handle(h, access, kind, out, info)
+    ObReferenceObjectByHandleWithTag(h: u64, access: u32, kind: u64, mode: u8, _tag: u32, out: *mut u64, info: *mut [u32; 2]) -> Status {
+        by_handle(h, access, kind, mode, out, info)
     }
     ObfReferenceObject(p: u64) -> u64 { hold(p) }
     ObfReferenceObjectWithTag(p: u64, _tag: u32) -> u64 { hold(p) }

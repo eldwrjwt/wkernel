@@ -2,6 +2,7 @@
 //! memory, and next to the hive files when a hive is unmounted or the system shuts down; the
 //! hive files are never written.
 use super::{
+    rights::{self, key as right},
     Attributes, Blob, Cx, Handler, apphive,
     keywatch::{self, Transaction, Undo},
     put, token, ustr,
@@ -330,12 +331,13 @@ pub(super) fn status(e: Error) -> Status {
     e.ntstatus()
 }
 
-pub fn key(h: u64) -> Result<KeyId> {
-    Ok(key_in(h)?.0)
+/// The key of a handle, which must have the rights `need`.
+pub fn key(h: u64, need: u32) -> Result<KeyId> {
+    Ok(key_in(h, need)?.0)
 }
 /// A key and the transaction that it was opened in.
-fn key_in(h: u64) -> Result<(KeyId, Option<Arc<Transaction>>)> {
-    match ob::get(h)? {
+fn key_in(h: u64, need: u32) -> Result<(KeyId, Option<Arc<Transaction>>)> {
+    match ob::get_for(h, need)? {
         Object::Key(k) | Object::AppKey(k, _) => Ok((KeyId(k), None)),
         Object::TransactedKey(k, t) => t.check().map(|()| (KeyId(k), Some(t))),
         _ => Err(OBJECT_TYPE_MISMATCH),
@@ -363,7 +365,7 @@ fn target_of(a: &Attributes) -> Result<(Option<KeyId>, Vec<u16>)> {
     if a.root == 0 && apphive::within(&a.name) {
         return Err(ACCESS_DENIED);
     }
-    Ok((if a.root == 0 { None } else { Some(key(a.root)?) }, utf16(&a.name)))
+    Ok((if a.root == 0 { None } else { Some(key(a.root, rights::NONE)?) }, utf16(&a.name)))
 }
 
 fn open(cx: &mut Cx, options: u32, t: Option<Arc<Transaction>>) -> Result<Status> {
@@ -503,7 +505,7 @@ fn save(cx: &mut Cx, format: u32) -> Result<Status> {
         return Err(PRIVILEGE_NOT_HELD);
     }
     let Object::File(f) = ob::get(cx.a(1))? else { return Err(OBJECT_TYPE_MISMATCH) };
-    let k = key(cx.a(0))?;
+    let k = key(cx.a(0), rights::NONE)?;
     let now = fs::nt_time(std::time::SystemTime::now());
     let hive = registry().save_hive(k, format != 1, now).map_err(status)?;
     note!("{} bytes to {}", hive.len(), f.path);
@@ -614,7 +616,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtCreateKey", |cx| create(cx, 6, None)),
     ("NtCreateKeyTransacted", |cx| create(cx, 7, Some(keywatch::transaction(cx.a(6))?))),
     ("NtQueryMultipleValueKey", |cx| {
-        let (k, entries, buf, len) = (key(cx.a(0))?, cx.a(1), cx.a(3), cx.a(4));
+        let (k, entries, buf, len) = (key(cx.a(0), right::QUERY_VALUE)?, cx.a(1), cx.a(3), cx.a(4));
         let room = unsafe { crate::vm::read::<u32>(len) };
         let r = registry();
         let mut at = 0u32;
@@ -635,7 +637,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(if at > room { BUFFER_OVERFLOW } else { SUCCESS })
     }),
     ("NtQueryValueKey", |cx| {
-        let (k, name) = (key(cx.a(0))?, ustr(cx.a(1)));
+        let (k, name) = (key(cx.a(0), right::QUERY_VALUE)?, ustr(cx.a(1)));
         note!("value {name}");
         let r = registry();
         let v = r.value(k, &utf16(&name)).map_err(status)?;
@@ -644,24 +646,26 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtEnumerateValueKey", |cx| {
         let r = registry();
-        let v = r.enum_value(key(cx.a(0))?, cx.d(1)).map_err(status)?;
+        let v = r.enum_value(key(cx.a(0), right::QUERY_VALUE)?, cx.d(1)).map_err(status)?;
         let (fixed, b) = value_info(&v, cx.d(2))?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
     }),
     ("NtEnumerateKey", |cx| {
         let r = registry();
-        let i = r.enum_subkey_info(key(cx.a(0))?, cx.d(1)).map_err(status)?;
+        let i = r.enum_subkey_info(key(cx.a(0), right::ENUMERATE)?, cx.d(1)).map_err(status)?;
         let (fixed, b) = key_info(&i, || Err(INVALID_PARAMETER), cx.d(2))?;
         fill(cx.a(3), cx.d(4), cx.a(5), fixed, &b)
     }),
     ("NtQueryKey", |cx| {
-        let (k, r) = (key(cx.a(0))?, registry());
+        // The name, and how the handle came to be, need no right.
+        let need = if matches!(cx.d(1), 3 | 7) { rights::NONE } else { right::QUERY_VALUE };
+        let (k, r) = (key(cx.a(0), need)?, registry());
         let i = r.key_info(k).map_err(status)?;
         let (fixed, b) = key_info(&i, || r.key_path(k).map_err(status), cx.d(1))?;
         fill(cx.a(2), cx.d(3), cx.a(4), fixed, &b)
     }),
     ("NtSetValueKey", |cx| {
-        let ((k, t), name, len) = (key_in(cx.a(0))?, ustr(cx.a(1)), cx.d(5) as usize);
+        let ((k, t), name, len) = (key_in(cx.a(0), right::SET_VALUE)?, ustr(cx.a(1)), cx.d(5) as usize);
         note!("value {name}, {len} bytes");
         let data = match len {
             0 => vec![],
@@ -676,7 +680,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtDeleteValueKey", |cx| {
-        let ((k, t), name) = (key_in(cx.a(0))?, utf16(&ustr(cx.a(1))));
+        let ((k, t), name) = (key_in(cx.a(0), right::SET_VALUE)?, utf16(&ustr(cx.a(1))));
         let mut r = registry();
         let old = Undo::value(&r, k, &name);
         r.delete_value(k, &name).map_err(status)?;
@@ -686,7 +690,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtDeleteKey", |cx| {
-        let (k, t) = key_in(cx.a(0))?;
+        let (k, t) = key_in(cx.a(0), rights::DELETE)?;
         let mut r = registry();
         let old = if t.is_some() { Some(Undo::deletion(&r, k).map_err(status)?) } else { None };
         r.delete_key(k).map_err(status)?;
@@ -696,7 +700,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         Ok(SUCCESS)
     }),
     ("NtRenameKey", |cx| {
-        registry().rename_key(key(cx.a(0))?, &utf16(&ustr(cx.a(1)))).map_err(status)?;
+        registry().rename_key(key(cx.a(0), rights::READ_CONTROL | right::SET_VALUE | right::CREATE_SUB_KEY)?, &utf16(&ustr(cx.a(1)))).map_err(status)?;
         Ok(SUCCESS)
     }),
     // The hives are mounted from the start.
@@ -713,11 +717,15 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtUnloadKey2", unload),
     ("NtUnloadKeyEx", unload),
     ("NtFlushKey", |cx| {
-        key(cx.a(0))?;
+        key(cx.a(0), rights::NONE)?;
         apphive::flush(cx.a(0));
         Ok(SUCCESS)
     }),
-    ("NtSetInformationKey", |_| Ok(SUCCESS)),
+    ("NtSetInformationKey", |cx| {
+        // The time it was last written to; marks on the handle are free.
+        let need = if cx.d(1) == 0 { rights::key::SET_VALUE } else { rights::NONE };
+        ob::get_for(cx.a(0), need).map(|_| SUCCESS)
+    }),
 ];
 
 #[cfg(test)]
