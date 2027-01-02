@@ -97,6 +97,7 @@ pub struct Kernel {
     pub tables: crate::boot::Tables,
     /// The memory of the screen, or -1 if there is none yet.
     pub screen: AtomicI32,
+    pub screen_size: crate::screen::Size,
     pub gpu: crate::gpu::owned::State,
     pub gpu_shares: crate::gpu::share::State,
     pub gpu_time: crate::gpu::time::State,
@@ -1068,6 +1069,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         shared: OnceLock::new(),
         tables: Default::default(),
         screen: AtomicI32::new(-1),
+        screen_size: crate::screen::Size::given(),
         gpu: Default::default(),
         gpu_shares: Default::default(),
         gpu_time: Default::default(),

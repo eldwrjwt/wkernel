@@ -517,14 +517,14 @@ fn wait(kind: Kind) {
 }
 
 fn follow(path: &str) -> std::io::Result<()> {
-    let screen = (crate::km::pnp::WIDTH, crate::km::pnp::HEIGHT);
+    let screen = &kernel().screen_size;
     loop {
         // Opening a pipe waits for somebody to write to it.
         let f = std::fs::File::open(path)?;
         let again = f.metadata()?.file_type().is_fifo();
         for (i, line) in BufReader::new(f).lines().enumerate() {
             let line = line?;
-            match parse(&line, screen) {
+            match parse(&line, screen.now()) {
                 Ok(None) => {}
                 Ok(Some(Step::Do(e))) => push(e),
                 Ok(Some(Step::Sleep(ms))) => std::thread::sleep(Duration::from_millis(ms)),
@@ -542,7 +542,7 @@ fn follow(path: &str) -> std::io::Result<()> {
 
 /// Does what one line of a script says, if it is something a person could do.
 pub fn line(text: &str) -> std::result::Result<(), &'static str> {
-    match parse(text, (crate::km::pnp::WIDTH, crate::km::pnp::HEIGHT))? {
+    match parse(text, kernel().screen_size.now())? {
         Some(Step::Do(e)) => push(e),
         Some(_) => return Err("only for scripts"),
         None => {}

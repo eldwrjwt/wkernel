@@ -1,9 +1,6 @@
 //! Pictures of the screen, for a host without a display: a PNG file that is written anew when
 //! the screen has changed.
-use crate::{
-    kernel,
-    km::pnp::{HEIGHT, WIDTH},
-};
+use crate::kernel::{self, kernel};
 use std::{
     ffi::CString,
     os::fd::RawFd,
@@ -13,6 +10,58 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Unless somebody says something else.
+const USUAL: (u32, u32) = (1280, 800);
+const LEAST: (u32, u32) = (640, 480);
+const MOST: (u32, u32) = (4096, 4096);
+
+/// What the screen measures, in pixels of four bytes: height, width, and whether that is settled. It
+/// is when Windows first asks, and stays so.
+#[derive(Default)]
+pub struct Size(AtomicU64);
+impl Size {
+    const SETTLED: u64 = 1 << 32;
+    /// As the command line has it, if it does.
+    pub fn given() -> Size {
+        let v = GIVEN.load(Relaxed);
+        Size(AtomicU64::new(if v == 0 { 0 } else { v | Self::SETTLED }))
+    }
+    fn pack((w, h): (u32, u32)) -> u64 {
+        u64::from(w << 16 | h)
+    }
+    fn read(v: u64) -> (u32, u32) {
+        if v as u32 == 0 { USUAL } else { (v as u32 >> 16, v as u32 & 0xFFFF) }
+    }
+    pub fn now(&self) -> (u32, u32) {
+        Self::read(self.0.load(Acquire))
+    }
+    fn settle(&self) -> (u32, u32) {
+        let v = self.0.load(Acquire);
+        if v & Self::SETTLED != 0 {
+            return Self::read(v);
+        }
+        Self::read(self.0.fetch_or(Self::SETTLED, AcqRel))
+    }
+}
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+
+/// From WIDTHxHEIGHT. False if it is no such thing, or no size that a screen may have.
+pub fn measure(text: &str) -> bool {
+    let Some((Ok(w), Ok(h))) = text.split_once('x').map(|(w, h)| (w.parse(), h.parse())) else { return false };
+    let fits = nearest((w, h)) == (w, h);
+    if fits {
+        GIVEN.store(Size::pack((w, h)), Relaxed);
+    }
+    fits
+}
+fn nearest((w, h): (u32, u32)) -> (u32, u32) {
+    (w.clamp(LEAST.0, MOST.0), h.clamp(LEAST.1, MOST.1))
+}
+/// For who tells Windows, or others, and cannot take it back.
+pub fn size() -> (u32, u32) {
+    kernel().screen_size.settle()
+}
 
 static FILE: OnceLock<String> = OnceLock::new();
 
@@ -63,10 +112,10 @@ impl Frames {
     }
 }
 
-/// The screen exists now, as the memory behind `fd`. `frames` counts what is drawn to it.
-pub fn watch(fd: RawFd, frames: &'static Frames) {
+/// The screen exists now, as the memory behind `fd`, with so many pixels. `frames` counts what is drawn to it.
+pub fn watch(fd: RawFd, (w, h): (u32, u32), frames: &'static Frames) {
     let Some(file) = FILE.get() else { return };
-    let size = WIDTH as usize * HEIGHT as usize * 4;
+    let size = 4 * w as usize * h as usize;
     let at = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
     if at == libc::MAP_FAILED {
         return gap!("no memory to watch the screen");
@@ -82,7 +131,7 @@ pub fn watch(fd: RawFd, frames: &'static Frames) {
             if last != now {
                 last.clone_from(&now);
                 crate::clock::tell(|| "the screen has changed".into());
-                if !save(file, &png(WIDTH, HEIGHT, &last)) {
+                if !save(file, &png(w, h, &last)) {
                     return gap!("cannot write {file}");
                 }
             }
@@ -190,6 +239,16 @@ mod tests {
             assert!(!frames.look(Duration::from_millis(2), || times += 1));
             assert_eq!(times, 1);
         });
+    }
+    #[test]
+    fn a_size_is_settled_once() {
+        let s = Size::given();
+        assert_eq!((s.now(), s.settle()), (USUAL, USUAL));
+        for no in ["", "1280", "x", "1280x", "-1x900", "639x480", "4096x4097", "1280x800x4"] {
+            assert!(!measure(no), "{no}");
+        }
+        assert_eq!(Size(Size::pack(MOST).into()).now(), MOST);
+        assert_eq!(nearest((1080, 9000)), (1080, 4096));
     }
     #[test]
     fn picture() {

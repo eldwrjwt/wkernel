@@ -29,6 +29,8 @@ A system with a screen:
 
     scripts/boot.sh DIR STATE --screen screen.png --input keys
 
+It measures 1280x800 pixels, or what `--screen-size 1920x1080` says.
+
 Its screen in a window on this machine, with keyboard and mouse. The window is a program of its
 own, for which SDL 2 has to be there (`brew install sdl2`, `apt install libsdl2-dev`); with
 `--no-default-features --features bundled` cargo builds SDL too, and needs cmake for it:

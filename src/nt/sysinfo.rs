@@ -400,8 +400,8 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         0x5A => b.q(0x1D00_57ED).q(0x57E9).d(2).d(0).q(0),
         // SystemBootGraphicsInformation: four bytes a pixel, blue first.
         0x7E if crate::km::loaded() => {
-            use crate::km::pnp::*;
-            b.q(SCREEN).d(WIDTH).d(HEIGHT).d(WIDTH).d(0).d(4).d(0)
+            let (w, h) = crate::screen::size();
+            b.q(crate::km::pnp::SCREEN).d(w).d(h).d(w).d(0).d(4).d(0)
         }
         // SystemManufacturingInformation: not in a factory. SystemVsmProtectionInformation,
         // SystemFlags2Information: nothing of it.

@@ -29,7 +29,7 @@ mod win32k;
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--trace-in PROGRAM] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--host-lrcpc] [--pku] [--run COMMAND]
-               [--input PATH] [--shut-down SECONDS] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--changes DIR] [--files TABLE] [--refuse LIST] [--bare]
+               [--input PATH] [--shut-down SECONDS] [--screen FILE] [--screen-size WxH] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--changes DIR] [--files TABLE] [--refuse LIST] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
   --changes DIR
@@ -81,6 +81,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               and only what was changed in the registry is still written
   --screen FILE
               keep a picture of the screen in this PNG file
+  --screen-size WIDTHxHEIGHT
+              what the screen measures in pixels, from 640x480 to 4096x4096; 1280x800 without it
   --vnc PLACE let VNC viewers show the screen and give keyboard and mouse. PLACE is a path with a
               slash, for a Unix socket that only you can open, or :N or ADDRESS:PORT for a port of
               the loopback interface, which everybody on this machine can use
@@ -188,6 +190,13 @@ fn main() {
                 lend_terminal();
             }
             "--screen" => screen::want(it.next().unwrap_or_default()),
+            "--screen-size" => {
+                let size = it.next().unwrap_or_default();
+                if !screen::measure(&size) {
+                    eprintln!("wkernel: no screen measures {size:?}");
+                    std::process::exit(1);
+                }
+            }
             "--set" => nt::registry::set_value(it.next().unwrap_or_default()),
             "--merge" => {
                 let (hive, delta) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());

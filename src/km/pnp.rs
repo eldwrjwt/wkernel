@@ -118,11 +118,8 @@ fn pnp() -> &'static Pnp {
     &state().pnp
 }
 
-/// The screen: where drivers are told it is, and its size in pixels of four bytes.
+/// Where drivers are told that the screen is.
 pub const SCREEN: u64 = 0x8000_0000;
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 800;
-const SCREEN_SIZE: u64 = WIDTH as u64 * HEIGHT as u64 * 4;
 
 const PNP: u8 = 0x1B;
 const START_DEVICE: u8 = 0;
@@ -361,11 +358,12 @@ fn switch(link: &str, on: bool) -> Status {
 fn screen() -> u64 {
     let at = &pnp().screen;
     if at.load(Acquire) == 0 {
-        let Ok(s) = section::anonymous(SCREEN_SIZE) else { return 0 };
+        let (w, h) = crate::screen::size();
+        let Ok(s) = section::anonymous(4 * u64::from(w) * u64::from(h)) else { return 0 };
         let mut t = tables();
         if at.load(Acquire) == 0 {
             if let Some(fd) = &s.memfd {
-                crate::screen::watch(fd.as_raw_fd(), &pnp().frames);
+                crate::screen::watch(fd.as_raw_fd(), (w, h), &pnp().frames);
                 kernel().screen.store(fd.as_raw_fd(), Release);
             }
             let id = t.add(Object::Section(s.into()), None);
@@ -408,7 +406,8 @@ pub extern "efiapi" fn counted(_device: u64, _p: u64, out: u64) -> Status {
 }
 
 fn map_io(at: u64, size: u64) -> u64 {
-    if !(SCREEN..SCREEN + SCREEN_SIZE).contains(&at) {
+    let (w, h) = crate::screen::size();
+    if !(SCREEN..SCREEN + 4 * u64::from(w) * u64::from(h)).contains(&at) {
         gap!("a driver maps the hardware at {at:#x}+{size:#x}");
         return 0;
     }

@@ -9,7 +9,6 @@
 //! extension, and as characters of a US keyboard from others.
 use crate::{
     kernel::{self, kernel},
-    km::pnp::{HEIGHT, WIDTH},
     lock::Mutex,
     nt::input,
 };
@@ -27,10 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const W: usize = WIDTH as usize;
-const H: usize = HEIGHT as usize;
-const LINE: usize = 4 * W;
-const SIZE: usize = LINE * H;
 /// Changes are looked for in squares of so many pixels; those of the hextile encoding are of 16.
 const TILE: usize = 64;
 /// How many may look at once.
@@ -182,23 +177,25 @@ impl Drop for Looking {
 }
 
 /// The kernel's memory of the screen, for one who looks.
-struct Screen(*const u8);
+struct Screen(*const u8, usize);
 impl Screen {
     fn new() -> Option<Self> {
         let fd = kernel().screen.load(Acquire);
         if fd < 0 {
             return None;
         }
-        let at = unsafe { libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
-        (at != libc::MAP_FAILED).then_some(Screen(at.cast()))
+        let (w, h) = crate::screen::size();
+        let size = 4 * w as usize * h as usize;
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+        (at != libc::MAP_FAILED).then_some(Screen(at.cast(), size))
     }
     /// Takes what has changed in a rectangle into `last`.
-    fn take(&self, last: &mut [u8], r: Rect) -> bool {
+    fn take(&self, last: &mut Picture, r: Rect) -> bool {
         let mut changed = false;
         for y in r.y..r.y + r.h {
-            let at = y * LINE + 4 * r.x;
+            let at = y * last.line + 4 * r.x;
             let n = 4 * r.w;
-            let old = &mut last[at..at + n];
+            let old = &mut last.bytes[at..at + n];
             // Drivers write at the same time; what is torn is right in the next picture.
             unsafe {
                 if libc::memcmp(old.as_ptr().cast(), self.0.add(at).cast(), n) != 0 {
@@ -212,7 +209,7 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.0.cast_mut().cast(), SIZE) };
+        unsafe { libc::munmap(self.0.cast_mut().cast(), self.1) };
     }
 }
 
@@ -223,7 +220,6 @@ struct Rect {
     w: usize,
     h: usize,
 }
-const WHOLE: Rect = Rect { x: 0, y: 0, w: W, h: H };
 impl Rect {
     fn common(&self, o: &Rect) -> Option<Rect> {
         let (x, y) = (self.x.max(o.x), self.y.max(o.y));
@@ -278,18 +274,30 @@ impl Format {
     }
 }
 
-fn pixel(last: &[u8], x: usize, y: usize) -> u32 {
-    u32::from_le_bytes(last[y * LINE + 4 * x..][..4].try_into().unwrap()) & 0xFF_FFFF
+/// What a viewer has last been sent of the screen.
+struct Picture {
+    whole: Rect,
+    line: usize,
+    bytes: Vec<u8>,
+}
+impl Picture {
+    fn new((w, h): (u32, u32)) -> Picture {
+        let (w, h) = (w as usize, h as usize);
+        Picture { whole: Rect { x: 0, y: 0, w, h }, line: 4 * w, bytes: vec![0; 4 * w * h] }
+    }
+    fn pixel(&self, x: usize, y: usize) -> u32 {
+        u32::from_le_bytes(self.bytes[y * self.line + 4 * x..][..4].try_into().unwrap()) & 0xFF_FFFF
+    }
 }
 
-fn raw(out: &mut Vec<u8>, last: &[u8], r: Rect, f: &Format) {
+fn raw(out: &mut Vec<u8>, last: &Picture, r: Rect, f: &Format) {
     for y in r.y..r.y + r.h {
-        (r.x..r.x + r.w).for_each(|x| f.put(out, pixel(last, x, y)));
+        (r.x..r.x + r.w).for_each(|x| f.put(out, last.pixel(x, y)));
     }
 }
 
 /// Squares of 16 pixels: one color; or one and rectangles of another or of others; or all pixels.
-fn hextile(out: &mut Vec<u8>, last: &[u8], r: Rect, f: &Format) {
+fn hextile(out: &mut Vec<u8>, last: &Picture, r: Rect, f: &Format) {
     const PIXELS: u8 = 1;
     const BACK: u8 = 2;
     const FRONT: u8 = 4;
@@ -299,11 +307,11 @@ fn hextile(out: &mut Vec<u8>, last: &[u8], r: Rect, f: &Format) {
     let (mut back, mut front) = (None, None);
     for t in r.tiles(16) {
         let mut all = [[0u32; 16]; 16];
-        let mut colors: [(u32, usize); 2] = [(pixel(last, t.x, t.y), 0), (0, 0)];
+        let mut colors: [(u32, usize); 2] = [(last.pixel(t.x, t.y), 0), (0, 0)];
         let mut more = false;
         for y in 0..t.h {
             for x in 0..t.w {
-                let p = pixel(last, t.x + x, t.y + y);
+                let p = last.pixel(t.x + x, t.y + y);
                 all[y][x] = p;
                 if p == colors[0].0 {
                     colors[0].1 += 1;
@@ -533,7 +541,7 @@ impl<S: Stream> Viewer<S> {
     }
 
     /// Agrees on version 3.8, or 3.3 and 3.7 for old viewers, and on no password.
-    fn greet(&mut self) -> Result<()> {
+    fn greet(&mut self, (w, h): (u32, u32)) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(10);
         self.s.write_all(b"RFB 003.008\n")?;
         let v = self.take(12, until)?;
@@ -555,7 +563,7 @@ impl<S: Stream> Viewer<S> {
         // Whether others may look too. They may.
         self.take(1, until)?;
         let name = b"wkernel";
-        let mut b = [(W as u16).to_be_bytes(), (H as u16).to_be_bytes()].concat();
+        let mut b = [(w as u16).to_be_bytes(), (h as u16).to_be_bytes()].concat();
         b.extend(OWN.said());
         b.extend((name.len() as u32).to_be_bytes());
         b.extend(name);
@@ -584,10 +592,11 @@ impl<S: Stream> Viewer<S> {
     }
 
     fn serve(&mut self) -> Result<()> {
-        self.greet()?;
+        let size = crate::screen::size();
+        self.greet(size)?;
         let Some(looking) = Looking::new() else { return Err(bad("there are too many")) };
         let mut screen = None;
-        let mut last = vec![0; SIZE];
+        let mut last = Picture::new(size);
         // What it waits for, and where it has to get what has not changed too.
         let (mut wants, mut anew): (Option<Rect>, Option<Rect>) = (None, None);
         let mut same = 0;
@@ -598,7 +607,7 @@ impl<S: Stream> Viewer<S> {
                 match m {
                     Said::Format(f) => {
                         self.format = f;
-                        anew = Some(WHOLE);
+                        anew = Some(last.whole);
                     }
                     Said::Encodings(all) => {
                         self.hextile = all.contains(&HEXTILE);
@@ -608,7 +617,7 @@ impl<S: Stream> Viewer<S> {
                         }
                     }
                     Said::Picture { changes, of } => {
-                        let of = of.common(&WHOLE);
+                        let of = of.common(&last.whole);
                         wants = of.or(wants);
                         if !changes {
                             anew = of.or(anew);
@@ -623,7 +632,7 @@ impl<S: Stream> Viewer<S> {
             if let Some(of) = wants {
                 let (mut n, head) = (0u16, out.len());
                 out.extend([0; 4]);
-                for t in WHOLE.tiles(TILE).filter_map(|t| t.common(&of)) {
+                for t in last.whole.tiles(TILE).filter_map(|t| t.common(&of)) {
                     let changed = screen.as_ref().is_some_and(|s: &Screen| s.take(&mut last, t));
                     if !changed && anew.and_then(|a| a.common(&t)).is_none() {
                         continue;
@@ -667,9 +676,13 @@ fn rect(out: &mut Vec<u8>, r: Rect, encoding: i32) {
 mod tests {
     use super::*;
 
+    const W: usize = 1280;
+    const H: usize = 800;
+    const WHOLE: Rect = Rect { x: 0, y: 0, w: W, h: H };
+
     /// As a viewer does it.
     fn unhextile(mut b: &[u8], r: Rect) -> Vec<u32> {
-        let mut out = vec![0; SIZE / 4];
+        let mut out = vec![0; W * H];
         fn color(b: &mut &[u8]) -> u32 {
             let c = u32::from_le_bytes(b[..4].try_into().unwrap());
             *b = &b[4..];
@@ -727,11 +740,11 @@ mod tests {
             &mut |x, y| [0, 0xFF, 0xFF00, 0xFF_0000, 0xABCDEF][(x / 7 + y / 4) % 5],
             &mut |x, y| (x as u32 & 255) << 16 | (y as u32 / 9 & 255),
         ];
-        let mut last = vec![0u8; SIZE];
+        let mut last = Picture::new((W as u32, H as u32));
         for (i, of) in kinds.into_iter().enumerate() {
             for y in 0..H {
                 for x in 0..W {
-                    last[y * LINE + 4 * x..][..4].copy_from_slice(&of(x, y).to_le_bytes());
+                    last.bytes[4 * (y * W + x)..][..4].copy_from_slice(&of(x, y).to_le_bytes());
                 }
             }
             for r in [Rect { x: 64, y: 128, w: 64, h: 64 }, Rect { x: 1270, y: 783, w: 10, h: 17 }] {
@@ -739,7 +752,7 @@ mod tests {
                 hextile(&mut out, &last, r, &OWN);
                 let back = unhextile(&out, r);
                 for t in r.tiles(1) {
-                    assert_eq!(back[t.y * W + t.x], pixel(&last, t.x, t.y), "{i} {t:?}");
+                    assert_eq!(back[t.y * W + t.x], last.pixel(t.x, t.y), "{i} {t:?}");
                 }
                 assert!(out.len() <= r.w * r.h * 4 + r.w.div_ceil(16) * r.h.div_ceil(16), "{i}");
                 assert!(i != 0 || out.len() <= 4 + 16);
@@ -846,13 +859,13 @@ mod tests {
     fn a_greeting() {
         let (here, mut there) = UnixStream::pair().unwrap();
         there.write_all(b"RFB 003.008\n\x01\x01").unwrap();
-        Viewer::new(here).greet().unwrap();
+        Viewer::new(here).greet((1280, 800)).unwrap();
         let mut b = vec![];
         there.read_to_end(&mut b).unwrap();
         assert_eq!(b[..18], *b"RFB 003.008\n\x01\x01\0\0\0\0");
         assert_eq!((b.len(), &b[18..22]), (18 + 24 + 7, &[5, 0, 3, 32][..]));
         let (here, mut there) = UnixStream::pair().unwrap();
         there.write_all(b"POST / HTTP/1.1\r\n").unwrap();
-        assert!(Viewer::new(here).greet().is_err());
+        assert!(Viewer::new(here).greet((1280, 800)).is_err());
     }
 }
