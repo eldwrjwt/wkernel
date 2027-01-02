@@ -73,6 +73,11 @@ none, so change attributes from one side only. The descriptors are not used yet.
 | 24 | 32 n | the files, in the order of their first field: FNV-1a hash (8) of the path in lower case, as in `/windows/system32`; attributes (4); number of the descriptor, from 1, or 0 (4); short name, filled up with zeros (12); zero (4) |
 | | 8 d | the descriptors: offset (4) and size (4), then their bytes |
 
+On Windows 11 the questions at a user's first sign-in do not get to their end yet. Without them the
+desktop comes up at once:
+
+    --set 'SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE\LaunchUserOOBE=0'
+
 Images of Server Core that are made for containers start no session with a screen by themselves,
 and the picture stays black. They need one more option:
 

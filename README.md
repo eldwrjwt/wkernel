@@ -14,10 +14,9 @@ A Windows NT kernel written from scratch in Rust, running as an ordinary Linux p
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-<img src="docs/windows11.png" width="820" alt="The desktop of Windows 11 with taskbar and two Notepad windows, on wkernel">
+<img src="docs/windows11.png" width="820" alt="The desktop of Windows 11 with the Start menu open, on wkernel">
 
-<sub>The desktop of Windows 11 after logging on: the original, unmodified Explorer and Notepad, on wkernel.<br>
-From a development build; what it still needs is not all in this repository yet.</sub>
+<sub>The desktop of Windows 11 after signing in: the original, unmodified Explorer and Start menu, on wkernel.</sub>
 
 </div>
 
@@ -40,6 +39,9 @@ like NT; to Linux it is a handful of ordinary processes.
 ## What can it do?
 
 - 🚀 **Start Windows 11 in about four seconds**, up to the logon screen, and run its setup to the end
+- 🪟 **Bring up the desktop**: taskbar, Start menu with search, File Explorer, Settings and signing out
+- 📦 **Run programs as they come**, with their own installers: 7-Zip, Notepad++ and PuTTY in 32 bits,
+  and a first page in Chrome, whose sandbox does not protect here yet
 - 🖥️ **Draw real windows**: the original `win32k`, `dxgkrnl` and `dwm` run unmodified, with
   rounded corners, shadows and all
 - ⌨️ **Give you a real `cmd.exe`** in your Linux terminal, through Windows' own console host
@@ -56,8 +58,8 @@ like NT; to Linux it is a handful of ordinary processes.
 |---|:---:|---|
 | Nano Server x64 | ✅ | starts completely, interactive `cmd.exe` |
 | Server Core x64 | 🟡 | starts to the logon screen |
-| Windows 11 x64 | 🟡 | setup completes, a user is logged on; the desktop comes up in development builds |
-| ARM64 | 🧪 | simple programs on an emulated machine, real hardware untried |
+| Windows 11 x64 | 🟡 | setup completes, a user is signed in and has a desktop; rough edges remain |
+| ARM64 | 🧪 | simple programs on an emulated machine |
 
 | Feature | |
 |---|:---:|
@@ -65,13 +67,13 @@ like NT; to Linux it is a handful of ordinary processes.
 | Registry, files, pipes, ALPC | ✅ |
 | TCP and UDP sockets | ✅ |
 | Windows, fonts, composition (drawn by the processor) | ✅ |
-| Programs with windows on Windows 11, started without a logon | 🟡 |
 | Keyboard and mouse | 🟡 |
-| Logging on as a user | 🟡 |
-| Taskbar, Start menu, desktop background | 🚧 |
+| Signing in and out | 🟡 |
+| Taskbar, Start menu, search, File Explorer | 🟡 |
+| Packaged apps (UWP), such as Settings | 🟡 |
 | The screen in a window on the host, or for VNC viewers | 🟡 |
-| Graphics hardware | 🚧 |
-| 32-bit programs | 🚧 |
+| Direct3D 11 on the host's Vulkan | 🚧 |
+| 32-bit programs | 🟡 |
 | x64 programs on ARM64 | 📋 |
 
 <sub>✅ works · 🟡 works in part · 🧪 barely tried · 🚧 being worked on · 📋 planned · ❌ not yet</sub>
