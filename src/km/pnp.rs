@@ -3,6 +3,7 @@
 //! firmware has set up.
 use super::{Out as _, ex, exports, image, io, miniport, mm, obj, state, work};
 use crate::{
+    screen::Frames,
     kernel::kernel,
     lock::Mutex,
     nt::{
@@ -67,6 +68,11 @@ pub struct Pnp {
     extensions: Mutex<Vec<(u64, u64, u64)>>,
     /// The section behind the screen.
     screen: AtomicU64,
+    frames: Frames,
+    /// What `counted` stands for: dxgkrnl's function that takes the table of a driver for screens
+    /// only, and that driver's functions that draw to the screen.
+    takes: AtomicU64,
+    draws: [AtomicU64; DRAWS.len()],
 }
 /// Devices by instance, each with the name of its driver, if it has one.
 pub fn devices() -> Vec<(String, String)> {
@@ -348,7 +354,7 @@ fn screen() -> u64 {
         let mut t = tables();
         if at.load(Acquire) == 0 {
             if let Some(fd) = &s.memfd {
-                crate::screen::watch(fd.as_raw_fd());
+                crate::screen::watch(fd.as_raw_fd(), &pnp().frames);
                 kernel().screen.store(fd.as_raw_fd(), Release);
             }
             let id = t.add(Object::Section(s.into()), None);
@@ -356,6 +362,38 @@ fn screen() -> u64 {
         }
     }
     at.load(Acquire)
+}
+
+/// The control code of dxgkrnl's device that returns the function to which a driver for screens only
+/// gives its table. Observed from BasicDisplay.sys.
+pub const TAKES_SCREENS: u32 = 0x23_0043;
+
+/// DxgkDdiSetPointerPosition, DxgkDdiSetPointerShape, DxgkDdiSetVidPnSourceVisibility and
+/// DxgkDdiPresentDisplayOnly, by their places in KMDDOD_INITIALIZATION_DATA.
+const DRAWS: [u64; 4] = [19, 20, 26, 32];
+
+/// Completes that request, when pictures of the screen are wanted: the driver gets to us first.
+/// BasicDisplay.sys draws before it returns, and nothing else says when a frame begins and ends.
+pub extern "efiapi" fn counted(_device: u64, _p: u64, out: u64) -> Status {
+    extern "efiapi" fn take(driver: u64, key: u64, table: u64, d: u64) -> Status {
+        let ours = [draw::<0> as *const (), draw::<1> as *const (), draw::<2> as *const (), draw::<3> as *const ()];
+        for ((own, n), f) in pnp().draws.iter().zip(DRAWS).zip(ours) {
+            let at = table + 8 * n;
+            let theirs = unsafe { vm::read(at) };
+            if theirs != 0 && own.compare_exchange(0, theirs, AcqRel, Relaxed).is_ok() {
+                unsafe { vm::write(at, image::callable(f)) };
+            }
+        }
+        super::enter(pnp().takes.load(Acquire), [driver, key, table, d]) as Status
+    }
+    extern "efiapi" fn draw<const N: usize>(adapter: u64, p: u64) -> Status {
+        pnp().frames.draw(|| super::enter(pnp().draws[N].load(Acquire), [adapter, p, 0, 0])) as Status
+    }
+    unsafe {
+        pnp().takes.store(vm::read(out), Release);
+        vm::write(out, image::callable(take as *const ()));
+    }
+    SUCCESS
 }
 
 fn map_io(at: u64, size: u64) -> u64 {

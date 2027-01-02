@@ -4,7 +4,15 @@ use crate::{
     kernel,
     km::pnp::{HEIGHT, WIDTH},
 };
-use std::{ffi::CString, os::fd::RawFd, sync::OnceLock, time::Duration};
+use std::{
+    ffi::CString,
+    os::fd::RawFd,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering::*, fence},
+    },
+    time::{Duration, Instant},
+};
 
 static FILE: OnceLock<String> = OnceLock::new();
 
@@ -12,8 +20,51 @@ pub fn want(file: String) {
     let _ = FILE.set(file);
 }
 
-/// The screen exists now, as the memory behind `fd`.
-pub fn watch(fd: RawFd) {
+pub fn wanted() -> bool {
+    FILE.get().is_some()
+}
+
+/// How many frames the driver has begun and ended, so that a picture is of a whole one. Nobody
+/// who draws waits for those who look.
+#[derive(Default)]
+pub struct Frames {
+    begun: AtomicU64,
+    ended: AtomicU64,
+}
+impl Frames {
+    pub fn draw<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.begun.fetch_add(1, Relaxed);
+        // Who sees something of the frame sees that it has begun.
+        fence(Release);
+        let r = f();
+        self.ended.fetch_add(1, Release);
+        r
+    }
+    /// Looks between two frames, again and again until none has begun meanwhile. False if that
+    /// took too long; then what was seen last may be of two frames.
+    fn look(&self, most: Duration, mut f: impl FnMut()) -> bool {
+        let start = Instant::now();
+        loop {
+            let late = start.elapsed() > most;
+            let ended = self.ended.load(Acquire);
+            let quiet = self.begun.load(Acquire) == ended;
+            if quiet || late {
+                f();
+                fence(Acquire);
+                if quiet && self.begun.load(Relaxed) == ended {
+                    return true;
+                }
+            }
+            if late {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+}
+
+/// The screen exists now, as the memory behind `fd`. `frames` counts what is drawn to it.
+pub fn watch(fd: RawFd, frames: &'static Frames) {
     let Some(file) = FILE.get() else { return };
     let size = WIDTH as usize * HEIGHT as usize * 4;
     let at = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
@@ -22,12 +73,14 @@ pub fn watch(fd: RawFd) {
     }
     let at = at as usize;
     let run = move || {
-        let mut last = vec![];
+        let (mut last, mut now) = (vec![], vec![0; size]);
         loop {
-            // Drivers write at the same time; what is torn is right in the next picture.
-            let now = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+            let copy = || unsafe { std::ptr::copy_nonoverlapping(at as *const u8, now.as_mut_ptr(), size) };
+            if !frames.look(Duration::from_secs(1), copy) {
+                gap!("a picture of the screen may be of two frames");
+            }
             if last != now {
-                last = now.to_vec();
+                last.clone_from(&now);
                 crate::clock::tell(|| "the screen has changed".into());
                 if !save(file, &png(WIDTH, HEIGHT, &last)) {
                     return gap!("cannot write {file}");
@@ -108,6 +161,36 @@ fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_frames() {
+        const SIZE: usize = 4096;
+        let (frames, done) = (Frames::default(), AtomicU64::new(0));
+        let screen: Vec<AtomicU64> = (0..SIZE).map(|_| AtomicU64::new(0)).collect();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for n in 1.. {
+                    frames.draw(|| screen.iter().for_each(|p| p.store(n, Relaxed)));
+                    if done.load(Relaxed) != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            });
+            let mut seen = [0; SIZE];
+            for _ in 0..200 {
+                let copy = || seen.iter_mut().zip(&screen).for_each(|(to, p)| *to = p.load(Relaxed));
+                assert!(frames.look(Duration::from_secs(20), copy));
+                assert!(seen.iter().all(|n| *n == seen[0]));
+            }
+            done.store(1, Relaxed);
+        });
+        // In the middle of a frame there is no whole one.
+        frames.draw(|| {
+            let mut times = 0;
+            assert!(!frames.look(Duration::from_millis(2), || times += 1));
+            assert_eq!(times, 1);
+        });
+    }
     #[test]
     fn picture() {
         // One red pixel; the checksums are those of other programs.

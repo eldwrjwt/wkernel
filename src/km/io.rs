@@ -1,6 +1,6 @@
 //! Devices of drivers and requests to them. A request is carried out by the thread that
 //! makes it, as far down as drivers call each other.
-use super::{Out as _, ex, exports, image, ke, obj, ps};
+use super::{Out as _, ex, exports, image, ke, obj, pnp, ps};
 use crate::{
     kernel::kernel,
     nt::registry,
@@ -420,6 +420,12 @@ exports! { TABLE:
             0 => {}
             3 => set(s, stack::INPUT, input),
             _ => gap!("a request with direct access to its buffer"),
+        }
+        if code == pnp::TAKES_SCREENS && crate::screen::wanted() {
+            set(s, stack::ROUTINE, pnp::counted as *const () as u64);
+            set(s, stack::CONTEXT, output);
+            // When it succeeds.
+            set(s, stack::CONTROL, 0x40u8);
         }
         set(p, irp::USER_EVENT, event);
         set(p, irp::USER_STATUS, block);
