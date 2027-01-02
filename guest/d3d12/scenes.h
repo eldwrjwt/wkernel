@@ -102,6 +102,13 @@ struct ApiWay {
   ID3D12PipelineState *pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc) {
     return made<ID3D12PipelineState>("pipeline to compute", IID_ID3D12PipelineState, [&](auto... o) { return d->CreateComputePipelineState(&desc, o...); });
   }
+  ID3D12GraphicsCommandList *bundle(auto record) {
+    constexpr auto BUNDLE = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+    auto *memory = made<ID3D12CommandAllocator>("allocator", IID_ID3D12CommandAllocator, [&](auto... o) { return d->CreateCommandAllocator(BUNDLE, o...); });
+    auto *b = made<ID3D12GraphicsCommandList>("bundle", IID_ID3D12GraphicsCommandList, [&](auto... o) { return d->CreateCommandList(0, BUNDLE, memory, nullptr, o...); });
+    record(b);
+    return must("close a bundle", b->Close()), b;
+  }
   // Does what the list has, and waits until it is done. The list is closed then.
   void run() {
     must("close", l->Close());
@@ -719,6 +726,62 @@ template <class W> Picture queries(W &w, bool apart) {
   if (memcmp(&p[0], COUNTS, sizeof COUNTS) || memcmp(&p[SIDE], VERTICES, sizeof VERTICES))
     printf("FAILED: %u and %u drawn, %u and %u, %u vertices, %u triangles\n", p[0], p[2], p[4], p[6], p[SIDE], p[SIDE + 2]), fflush(stdout), exit(1);
   return p;
+}
+
+// Lists in a list. They have vertices and a place from the one that runs them, which goes on with their indices.
+template <class W> Picture bundles(W &w) {
+  Stage s(w);
+  struct Point {
+    float place[2];
+    uint32_t color;
+  };
+  constexpr Point points[] = {{{0, 0}, 0xff0000ff}, {{1, 0}, 0xff00ff00}, {{0, 1}, 0xffff0000}, {{1, 1}, 0xff00ffff}, {{0.5f, 0.5f}, 0xffffffff}};
+  constexpr float places[][3] = {{-0.95f, -0.9f, 1.1f}, {-0.1f, -0.05f, 1}, {-0.85f, 0.1f, 0.8f}};
+  constexpr float tints[][4] = {{1, 1, 1, 1}, {0.5f, 1, 1, 1}};
+  constexpr uint16_t corners[] = {0, 1, 4, 2, 3, 4}, sides[] = {0, 2, 4, 1, 3, 4, 0, 2, 1};
+  uint64_t start = w.address(s.up);
+  auto vertices = [&](const auto &data) { return D3D12_VERTEX_BUFFER_VIEW{start + s.put(data, sizeof data), UINT(sizeof data), UINT(sizeof data[0])}; };
+  auto indices = [&](const auto &data) { return D3D12_INDEX_BUFFER_VIEW{start + s.put(data, sizeof data), UINT(sizeof data), DXGI_FORMAT_R16_UINT}; };
+  D3D12_VERTEX_BUFFER_VIEW buffers[] = {vertices(points), vertices(places), vertices(tints)};
+  auto of_corners = indices(corners), of_sides = indices(sides);
+  D3D12_INPUT_ELEMENT_DESC elements[] = {{"PLACE", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                                         {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                                         {"EACH", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1},
+                                         {"TINT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2}};
+  auto *root = w.root({0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+  auto desc = s.pipeline(root, BYTES(corners_shader), BYTES(mixed_shader));
+  desc.InputLayout = {elements, 4};
+  auto *pipeline = w.pipeline(desc);
+  auto *slopes = w.pipeline(s.pipeline(root, BYTES(slopes_shader), BYTES(colored_shader)));
+
+  auto *first = w.bundle([&](auto *b) {
+    b->SetGraphicsRootSignature(root);
+    b->SetPipelineState(pipeline);
+    b->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    b->IASetIndexBuffer(&of_corners);
+    b->DrawIndexedInstanced(6, 2, 0, 0, 0);
+    b->IASetIndexBuffer(&of_sides);
+  });
+  auto *second = w.bundle([&](auto *b) {
+    b->SetGraphicsRootSignature(root);
+    b->SetPipelineState(slopes);
+    b->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    b->DrawInstanced(3, 4, 0, 0);
+  });
+  s.begin_drawing();
+  w.l->SetGraphicsRootSignature(root);
+  w.l->IASetVertexBuffers(0, 3, buffers);
+  auto place = [&](float x, float y) {
+    D3D12_VIEWPORT v = {x, y, SIDE / 2, SIDE / 2, 0, 1};
+    w.l->RSSetViewports(1, &v);
+  };
+  place(0, 0), w.l->ExecuteBundle(first);
+  place(SIDE / 2, 0), w.l->ExecuteBundle(second);
+  place(SIDE / 2, SIDE / 2), w.l->ExecuteBundle(first);
+  w.l->SetPipelineState(pipeline);
+  w.l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  place(0, SIDE / 2), w.l->DrawIndexedInstanced(6, 3, 0, 0, 0);
+  return s.finish();
 }
 
 // Triangles whose numbers are in a buffer. The GPU writes how many of them there are, and how often it computes.

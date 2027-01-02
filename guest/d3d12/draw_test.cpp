@@ -306,7 +306,7 @@ struct Driver {
     auto *q = make(ddi::CreateCommandQueue{ALL, 1, 0, nullptr}, t.command_queue_size, t.create_command_queue, t.destroy_command_queue);
     auto *pool = make(ddi::CreateCommandPool{0}, t.command_pool_size, t.create_command_pool, t.destroy_command_pool);
     auto *recorder = make(ddi::CreateCommandRecorder{ALL, 0}, t.command_recorder_size, t.create_command_recorder, t.destroy_command_recorder);
-    auto *l = make(ddi::CreateCommandList{0, ALL, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
+    auto *l = make(ddi::CreateCommandList{ddi::CreateCommandList::DIRECT, ALL, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
     if (table_of_list != &c) printf("FAILED: a list has the table %p\n", table_of_list), exit(1);
     t.set_command_pool(d, recorder, pool);
     ddi::ResetCommandList with = {recorder};
@@ -543,7 +543,7 @@ static int surfaces() {
       auto *q = x.make(ddi::CreateCommandQueue{ddi::QUEUE_COPY, 1, 0, nullptr}, t.command_queue_size, t.create_command_queue, t.destroy_command_queue);
       auto *pool = x.make(ddi::CreateCommandPool{0}, t.command_pool_size, t.create_command_pool, t.destroy_command_pool);
       auto *recorder = x.make(ddi::CreateCommandRecorder{ALL, 0}, t.command_recorder_size, t.create_command_recorder, t.destroy_command_recorder);
-      auto *l = x.make(ddi::CreateCommandList{0, ddi::QUEUE_COPY, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
+      auto *l = x.make(ddi::CreateCommandList{ddi::CreateCommandList::DIRECT, ddi::QUEUE_COPY, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
       t.set_command_pool(x.d, recorder, pool);
       ddi::ResetCommandList with = {recorder};
       x.c.reset(l, &with);
@@ -700,6 +700,7 @@ static int pictures() {
   compare("indexed", [](auto &w) { return scenes::indexed(w); });
   compare("copies", [](auto &w) { return scenes::copies(w, true); });
   compare("queries", [](auto &w) { return scenes::queries(w, std::is_same_v<decltype(w), scenes::ApiWay &>); });
+  compare("bundles", [](auto &w) { return scenes::bundles(w); });
   compare("indirect", [](auto &w) { return scenes::indirect(w); });
   compare("compute", [](auto &w) { return scenes::compute(w); });
   d->Release();

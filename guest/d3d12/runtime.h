@@ -127,6 +127,7 @@ template <class X> struct DriverWay {
     void ResolveSubresourceRegion(ID3D12Resource *to, UINT i, UINT tx, UINT ty, ID3D12Resource *from, UINT k, const D3D12_RECT *r, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) {
       x.c.resolve_region(l, resource_of(to), i, tx, ty, resource_of(from), k, reinterpret_cast<const ddi::Rect *>(r), format, mode);
     }
+    void ExecuteBundle(List *bundle) { x.c.execute_bundle(l, bundle->l); }
     void ExecuteIndirect(ID3D12CommandSignature *s, UINT most, ID3D12Resource *arguments, uint64_t at, ID3D12Resource *count, uint64_t count_at) {
       ddi::Placement a = {resource_of(arguments), {at}}, n = {resource_of(count), {count_at}};
       x.c.execute_indirect(l, reinterpret_cast<ddi::CommandSignature *>(s), most, &a, &n);
@@ -237,7 +238,7 @@ template <class X> struct DriverWay {
     q = x.make(ddi::CreateCommandQueue{ALL, 1, 0, nullptr}, t.command_queue_size, t.create_command_queue, t.destroy_command_queue);
     auto *pool = x.make(ddi::CreateCommandPool{0}, t.command_pool_size, t.create_command_pool, t.destroy_command_pool);
     auto *recorder = x.make(ddi::CreateCommandRecorder{ALL, 0}, t.command_recorder_size, t.create_command_recorder, t.destroy_command_recorder);
-    list.l = x.make(ddi::CreateCommandList{0, ALL, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
+    list.l = x.make(ddi::CreateCommandList{ddi::CreateCommandList::DIRECT, ALL, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
     t.set_command_pool(x.d, recorder, pool);
     ddi::ResetCommandList with = {recorder};
     x.c.reset(list.l, &with);
@@ -348,6 +349,20 @@ template <class X> struct DriverWay {
     p.root = reinterpret_cast<ddi::RootSignature *>(desc.pRootSignature);
     p.compute = x.shader(static_cast<const unsigned char *>(desc.CS.pShaderBytecode), p.root, t.create_compute_shader);
     return reinterpret_cast<ID3D12PipelineState *>(x.make(p, t.pipeline_state_size, t.create_pipeline_state, t.destroy_pipeline_state));
+  }
+  List *bundle(auto record) {
+    auto &t = x.t;
+    constexpr uint32_t ALL = ddi::QUEUE_3D | ddi::QUEUE_COMPUTE | ddi::QUEUE_COPY;
+    auto *pool = x.make(ddi::CreateCommandPool{0}, t.command_pool_size, t.create_command_pool, t.destroy_command_pool);
+    auto *recorder = x.make(ddi::CreateCommandRecorder{ALL, 0}, t.command_recorder_size, t.create_command_recorder, t.destroy_command_recorder);
+    auto *b = new List{x, x.make(ddi::CreateCommandList{ddi::CreateCommandList::BUNDLE, ALL, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list)};
+    x.all.push_back([=] { delete b; });
+    t.set_command_pool(x.d, recorder, pool);
+    ddi::ResetCommandList with = {recorder};
+    x.c.reset(b->l, &with);
+    x.c.set_pipeline_state(b->l, nullptr), x.c.set_topology(b->l, 0), x.c.set_descriptor_heaps(b->l, 0, nullptr);
+    record(b);
+    return x.c.close(b->l), b;
   }
   void run() {
     x.c.close(list.l);

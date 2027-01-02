@@ -365,7 +365,8 @@ struct CreateCommandRecorder { // D3D12DDIARG_CREATE_COMMAND_RECORDER_0040
   uint32_t queue_flags, recorder_flags;
 };
 struct CreateCommandList { // D3D12DDIARG_CREATE_COMMAND_LIST_0040
-  uint32_t type, queue_flags;
+  enum Type : uint32_t { DIRECT, BUNDLE } type;
+  uint32_t queue_flags;
   uint64_t id;
   uint32_t list_flags, node_mask;
 };
@@ -577,7 +578,7 @@ struct CommandListTable {
   void *copy_tiles;
   void (*copy_buffer_region)(CommandList *, const Placement *to, const Placement *from, uint64_t size);
   void (*resolve)(CommandList *, Resource *to, uint32_t to_subresource, Resource *from, uint32_t from_subresource, uint32_t format);
-  void *execute_bundle;
+  void (*execute_bundle)(CommandList *, CommandList *bundle);
   // Observed: count has no resource if there is none.
   void (*execute_indirect)(CommandList *, CommandSignature *, uint32_t most, const Placement *arguments, const Placement *count);
   void *old_barrier, *blt, *present;

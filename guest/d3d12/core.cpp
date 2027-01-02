@@ -61,6 +61,7 @@ struct ddi::CommandList {
   void *runtime;
   Result failed; // the first thing that did, since the last reset
   Surface *shown; // what the processor has to copy after the list
+  bool bundle;    // other lists run it, with what they have set
 };
 
 ID3D12CommandQueue *queue_of(CommandQueue *q) { return q->p; }
@@ -398,8 +399,9 @@ Result create_command_recorder(Device *, const CreateCommandRecorder *, CommandR
 void set_command_pool(Device *, CommandRecorder *r, CommandPool *p) { r->pool = p; }
 
 Result create_command_list(Device *d, const CreateCommandList *c, CommandList *l, void *runtime) {
-  *l = {nullptr, d, runtime, OK, nullptr};
-  Result r = say("command list", d->p->CreateCommandList1(0, list_type(c->queue_flags), D3D12_COMMAND_LIST_FLAG_NONE, IID_ID3D12GraphicsCommandList7, address(&l->p)));
+  *l = {nullptr, d, runtime, OK, nullptr, c->type == CreateCommandList::BUNDLE};
+  D3D12_COMMAND_LIST_TYPE type = l->bundle ? D3D12_COMMAND_LIST_TYPE_BUNDLE : list_type(c->queue_flags);
+  Result r = say("command list", d->p->CreateCommandList1(0, type, D3D12_COMMAND_LIST_FLAG_NONE, IID_ID3D12GraphicsCommandList7, address(&l->p)));
   if (r >= 0) d->with.callbacks->set_command_list_table(runtime, d->list_table);
   return r;
 }
@@ -470,7 +472,10 @@ void copy_texture_region(CommandList *l, const Placement *to, const Arrangement 
   l->p->CopyTextureRegion(&t, x, y, z, &f, reinterpret_cast<const D3D12_BOX *>(box));
 }
 
-void set_topology(CommandList *l, uint32_t t) { l->p->IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY(t)); }
+// Observed: the runtime starts each list with none of it, also a bundle. There the one that runs it would lose its own.
+void set_topology(CommandList *l, uint32_t t) {
+  if (t || !l->bundle) l->p->IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY(t));
+}
 void set_viewports(CommandList *l, uint32_t count, const Viewport *v) {
   static_assert(sizeof(Viewport) == sizeof(D3D12_VIEWPORT));
   l->p->RSSetViewports(count, reinterpret_cast<const D3D12_VIEWPORT *>(v));
@@ -555,6 +560,7 @@ void set_depth_bounds(CommandList *l, float min, float max) { l->p->OMSetDepthBo
 void set_shading_rate(CommandList *l, uint32_t rate, const uint32_t *) {
   if (rate) fail(l, "shading rate", "is not written yet", NOT_IMPLEMENTED);
 }
+void execute_bundle(CommandList *l, CommandList *bundle) { l->p->ExecuteBundle(bundle->p); }
 void execute_indirect(CommandList *l, CommandSignature *s, uint32_t most, const Placement *arguments, const Placement *count) {
   bool counted = count && count->resource;
   l->p->ExecuteIndirect(s->p, most, arguments->resource->p, arguments->offset, counted ? count->resource->p : nullptr, counted ? count->offset : 0);
@@ -810,6 +816,7 @@ CommandListTable make_command_list_table() {
   t.set_two_stencil_refs = set_two_stencil_refs;
   t.set_depth_bounds = set_depth_bounds;
   t.set_shading_rate = set_shading_rate;
+  t.execute_bundle = execute_bundle;
   t.execute_indirect = execute_indirect;
   t.begin_query = begin_query;
   t.end_query = end_query;
