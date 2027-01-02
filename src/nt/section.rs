@@ -195,6 +195,7 @@ fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u
         return Err(INVALID_VIEW_SIZE);
     }
     let size = align_up(size, PAGE);
+    to_write(&s, prot)?;
     let base = p.run(move || view(&s, want, off_down, size, prot, fills, limit))??;
     note!("{base:#x}+{size:#x} protect {prot:#x}");
     put(pbase, base);
@@ -220,6 +221,34 @@ pub fn anonymous(size: u64) -> Result<Section> {
     Ok(Section { file: None, memfd, size, protect: PAGE_READWRITE, attributes: 0x800_0000, image: None, data: None })
 }
 
+/// To be called before a view with this protection is made, which may be written to. Not in the thread
+/// that runs the calls of others for a process, as that has to do its part for a copy of theirs.
+pub fn to_write(s: &Section, prot: u32) -> Result<()> {
+    match s.file.as_ref().filter(|_| s.image.is_none() && vm::writes_through(prot)) {
+        Some(f) => f.fd.to_write().map_err(super::file::from_host),
+        None => Ok(()),
+    }
+}
+
+/// What a view of a file keeps: who writes to it, and the section's data.
+type Kept = (Option<Arc<Writer>>, Option<Arc<Data>>);
+
+/// Has the views of a file be views of its copy.
+pub fn follow(file: Key, copy: i32) {
+    if !kernel().images.lock().data.contains_key(&file) {
+        return;
+    }
+    let all: Vec<_> = ob::tables().processes.values().cloned().collect();
+    for p in all {
+        let is = move |k: &Kept| k.1.as_ref().is_some_and(|d| d.1 == file);
+        match p.run(move || kernel::vm().follow(copy, is)) {
+            Ok(Err(e)) => gap!("process {} goes on seeing a file as it was: {e:#x}", p.pid),
+            // It has ended.
+            Err(_) | Ok(Ok(())) => {}
+        }
+    }
+}
+
 /// Maps a part of a data section into the calling process.
 pub fn map_view(s: &Section, want: u64, offset: u64, size: u64, prot: u32) -> Result<u64> {
     view(s, want, offset, size, prot, false, u64::MAX)
@@ -227,9 +256,6 @@ pub fn map_view(s: &Section, want: u64, offset: u64, size: u64, prot: u32) -> Re
 /// The same, and with `fills` in the place of a placeholder, or if there is no wish up to `limit`.
 fn view(s: &Section, want: u64, offset: u64, size: u64, prot: u32, fills: bool, limit: u64) -> Result<u64> {
     let size = align_up(size, PAGE);
-    if let Some(f) = s.file.as_ref().filter(|_| s.image.is_none() && matches!(prot & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) {
-        f.fd.to_write().map_err(super::file::from_host)?;
-    }
     let fd = s.descriptor().ok_or(INVALID_PARAMETER)?;
     let mut vm = kernel::vm();
     let base = if fills { vm.replace(want, size, prot, MEM_MAPPED).map(|()| want) } else { vm.reserve(want, size, prot, MEM_MAPPED, limit, 0) }?;
@@ -239,8 +265,8 @@ fn view(s: &Section, want: u64, offset: u64, size: u64, prot: u32, fills: bool, 
     }
     if let Some(f) = &s.file {
         vm.set_file(base, f.path.clone());
-        let writer = f.writer.clone().filter(|_| matches!(prot & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE));
-        vm.hold(base, Arc::new((writer, s.data.clone())));
+        let kept: Kept = (f.writer.clone().filter(|_| vm::writes_through(prot)), s.data.clone());
+        vm.hold(base, Arc::new(kept));
     }
     Ok(base)
 }

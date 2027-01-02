@@ -172,6 +172,9 @@ exports! { TABLE:
         let (want, off) = unsafe { (base.read(), read_or(offset, 0) & !(GRAIN - 1)) };
         let n = match read_or(size, 0) { 0 => s.size - off, n => align_up(n, PAGE) };
         let s: Arc<_> = s;
+        if let Err(e) = section::to_write(&s, protect) {
+            return e;
+        }
         match p.run(move || section::map_view(&s, want, off, n, protect)).and_then(|r| r) {
             Ok(at) => {
                 note!("view for process {}: {at:#x}+{n:#x}", p.pid);

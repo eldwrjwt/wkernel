@@ -71,6 +71,8 @@ pub struct Region {
     /// For memory whose writes are watched, whether each page was written to. As long as it was
     /// not, the host lets nobody write there, and the first who does marks it.
     written: Option<Vec<bool>>,
+    /// For a view that shows what becomes of its file, where in the file address 0 would be.
+    shows: Option<u64>,
     placeholder: Placeholder,
 }
 
@@ -239,6 +241,10 @@ fn host_map(addr: u64, size: u64) -> Result<()> {
 fn writable(p: u32) -> bool {
     matches!(p, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)
 }
+/// Whether what is written to a view with this protection goes to the file.
+pub fn writes_through(p: u32) -> bool {
+    writable(p & 0xFF)
+}
 fn changes_code(p: u32) -> bool {
     matches!(p, PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
 }
@@ -387,7 +393,7 @@ impl Vm {
         };
         let pages = Pages::new((size / PAGE) as usize);
         self.sizes.add(kind, size);
-        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None, placeholder: Placeholder::No });
+        self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None, shows: None, placeholder: Placeholder::No });
         Ok(base)
     }
     /// The highest free place for a range up to `limit`. Somebody may still have to be asked for it.
@@ -474,6 +480,9 @@ impl Vm {
             return Err(NOT_COMMITTED);
         }
         let writes = matches!(protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+        if matches!(protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY) {
+            r.shows = None;
+        }
         let viewed = matches!(r.protect & 0xFF, PAGE_READONLY | PAGE_EXECUTE | PAGE_EXECUTE_READ);
         if writes && viewed && r.kind == MEM_MAPPED {
             return Err(INVALID_PAGE_PROTECTION);
@@ -544,6 +553,7 @@ impl Vm {
             file: r.file.clone(),
             holds: r.holds.clone(),
             written: r.written.as_ref().map(|w| w[p].to_vec()),
+            shows: r.shows,
             placeholder: r.placeholder,
         };
         if end < all {
@@ -590,7 +600,7 @@ impl Vm {
         let pages = Pages::new((size / PAGE) as usize);
         let placeholder = Placeholder::Empty;
         self.sizes.add(MEM_PRIVATE, size);
-        self.regions.insert(addr, Region { size, protect: PAGE_NOACCESS, kind: MEM_PRIVATE, pages, file: None, holds: None, written: None, placeholder });
+        self.regions.insert(addr, Region { size, protect: PAGE_NOACCESS, kind: MEM_PRIVATE, pages, file: None, holds: None, written: None, shows: None, placeholder });
         Ok((addr, size))
     }
     /// Makes one placeholder of those that a range consists of.
@@ -610,7 +620,7 @@ impl Vm {
     pub fn map_file(&mut self, base: u64, size: u64, fd: i32, off: u64, protect: u32) -> Result<()> {
         // A view that is read-only may be made copy-on-write later, but never writable. Until
         // it is written to, a private mapping shows the file as it is.
-        let private = !matches!(protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+        let private = !writes_through(protect);
         let flags = if private { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
         let (r, pages) = self.span(base, size)?;
         let prot = host_prot(protect)?;
@@ -621,6 +631,24 @@ impl Vm {
             return Err(from_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
         }
         r.pages.fill(pages, protect);
+        r.shows = (!matches!(protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)).then(|| off.wrapping_sub(base));
+        Ok(())
+    }
+
+    /// Has views show another file, those that are for what `is` knows. Nobody finds a page
+    /// missing meanwhile. Where pages can be written to without changing the file, what there is stays.
+    pub fn follow<T: 'static>(&mut self, fd: i32, is: impl Fn(&T) -> bool) -> Result<()> {
+        let views = self.regions.iter().filter(|(_, r)| r.holds.as_ref().and_then(|h| h.downcast_ref()).is_some_and(&is));
+        for (base, r, shows) in views.filter_map(|(b, r)| Some((*b, r, r.shows?))) {
+            let flags = libc::MAP_FIXED | if writes_through(r.protect) { libc::MAP_SHARED } else { libc::MAP_PRIVATE };
+            for (pages, protect) in r.pages.runs(0..r.pages.len) {
+                let (at, size) = (base + pages.start as u64 * PAGE, pages.len() * PAGE as usize);
+                let off = at.wrapping_add(shows) as i64;
+                if unsafe { libc::mmap(at as *mut _, size, host_prot(protect)?, flags, fd, off) } == libc::MAP_FAILED {
+                    return Err(host_error());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1178,6 +1206,32 @@ mod tests {
     }
 
     /// Who maps memory of its own meanwhile keeps it.
+    #[test]
+    fn views_follow_to_another_file() {
+        let file = |text: &[u8]| {
+            let f = std::fs::File::from(crate::nt::section::memfd(4 * PAGE).unwrap());
+            (0..4).for_each(|i| f.write_all_at(text, i * PAGE).unwrap());
+            f.write_all_at(b"end", 3 * PAGE).unwrap();
+            f
+        };
+        let (old, new, mut vm) = (file(b"old"), file(b"new"), Vm::default());
+        let mut view = |protect, kept: &'static str| {
+            let at = vm.reserve(0, 3 * PAGE, protect, MEM_MAPPED, u64::MAX, 0).unwrap();
+            vm.map_file(at, 3 * PAGE, old.as_raw_fd(), PAGE, protect).unwrap();
+            vm.hold(at, Arc::new(kept));
+            at
+        };
+        let [a, copied, other] = [(PAGE_READONLY, "this"), (PAGE_WRITECOPY, "this"), (PAGE_READONLY, "other")].map(|(p, k)| view(p, k));
+        vm.protect(a + PAGE, PAGE, PAGE_NOACCESS).unwrap();
+        vm.follow(new.as_raw_fd(), |k: &&str| *k == "this").unwrap();
+        let text = |at: u64| unsafe { read::<[u8; 3]>(at) };
+        assert_eq!([a, a + 2 * PAGE, copied, other].map(text), [*b"new", *b"end", *b"old", *b"old"]);
+        assert_eq!(vm.query(a + PAGE).unwrap().protect, PAGE_NOACCESS);
+        vm.protect(a + PAGE, PAGE, PAGE_READONLY).unwrap();
+        assert_eq!(text(a + PAGE), *b"new");
+        [a, copied, other].iter().for_each(|v| _ = vm.release(*v, 0).unwrap());
+    }
+
     #[test]
     fn a_view_takes_no_place_of_others() {
         let done = std::sync::atomic::AtomicBool::new(false);

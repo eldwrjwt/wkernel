@@ -45,7 +45,7 @@ pub fn keep_apart(changes: &Path) -> std::io::Result<()> {
     // The last processes of a system that had it before may still be at their end.
     let mut tries = 50;
     let layer = loop {
-        match Layer::new(root(), &changes) {
+        match Layer::new(root(), &changes, crate::nt::section::follow) {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && tries > 0 => tries -= 1,
             r => break r?,
         }

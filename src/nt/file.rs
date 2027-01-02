@@ -652,11 +652,11 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         Some(fd) => unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map(Opened::from),
         None => host.open_to_keep(f),
     };
-    let gets_empty = before.as_ref().filter(|_| flags & libc::O_TRUNC != 0);
-    let still = gets_empty.map(super::section::emptying).transpose()?;
     if let Some(m) = before.as_ref().filter(|_| replace && attributes & catalog::READ_ONLY != 0) {
         catalog::change(&host, || host.clone(), m, attributes & !catalog::READ_ONLY).map_err(from_host)?;
     }
+    let gets_empty = before.as_ref().filter(|_| flags & libc::O_TRUNC != 0);
+    let still = gets_empty.map(super::section::emptying).transpose()?;
     let mut fd = sys(flags);
     drop(still);
     if fd.is_err() && maximum && !write {

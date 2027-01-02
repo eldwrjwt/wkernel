@@ -28,6 +28,18 @@ API H FindFirstFileW(const W *, void *);
 API int FindNextFileW(H, void *);
 API int FindClose(H);
 
+API H CreateFileMappingW(H, void *, U32, U32, U32, const W *);
+API H OpenFileMappingW(U32, int, const W *);
+API void *MapViewOfFile(H, U32, U32, U32, U64);
+API int UnmapViewOfFile(const void *);
+API H CreateEventW(void *, int, int, const W *);
+API int SetEvent(H);
+API U32 WaitForSingleObject(H, U32);
+API U32 GetModuleFileNameW(H, W *, U32);
+API W *GetCommandLineW(void);
+API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, void *, void *);
+API int GetExitCodeProcess(H, U32 *);
+
 static int bad;
 static void text(const char *s) { U32 n = 0, w; while (s[n]) n++; WriteFile(GetStdHandle(-11), s, n, &w, 0); }
 static void hex(U32 v) { char b[12]; int i = 11; b[i] = 0; do b[--i] = "0123456789abcdef"[v & 15]; while (v >>= 4); text(b + i); }
@@ -52,7 +64,47 @@ static U32 put_at(H h, int place, const char *four) { U32 n = 0; SetFilePointer(
 #define IS4(name, s) IS(begins(name), *(const U32 *)(s))
 static U32 count(const W *all) { static struct { U32 a[11]; W name[280]; } f; H h = FindFirstFileW(all, &f); U32 n = 0; if (h == (H)-1) return 0; do n++; while (FindNextFileW(h, &f)); FindClose(h); return n; }
 
+#define LICENSE L"C:\\License.txt"
+#define VIEW(h, access) ((volatile U32 *)MapViewOfFile(h, access, 0, 0, 0))
+// Another process with a view of the file as the drive came with it.
+static void other(void) {
+  H seen = CreateEventW(0, 0, 0, L"layers seen"), changed = CreateEventW(0, 0, 0, L"layers changed");
+  volatile U32 *v = VIEW(OpenFileMappingW(4, 0, L"layers view"), 4);
+  U32 was = *v;
+  SetEvent(seen); IS(WaitForSingleObject(changed, 20000), 0);
+  IS(*v == was, 0); IS(*v, *(const U32 *)"# 1#"); IS(v[1024], *(const U32 *)"# 2#");
+  SetEvent(seen); IS(WaitForSingleObject(changed, 20000), 0);
+  IS(*v, *(const U32 *)"# 3#");
+  ExitProcess(bad);
+}
+static void views(void) {
+  static W me[300], line[] = L"layers other"; U32 start[26] = {104}, code = 1; H p[3];
+  H seen = CreateEventW(0, 0, 0, L"layers seen"), changed = CreateEventW(0, 0, 0, L"layers changed");
+  H a = file(LICENSE, READ, 3, 3), all = CreateFileMappingW(a, 0, 2, 0, 0, L"layers view");
+  volatile U32 *v = VIEW(all, 4), *second = VIEW(all, 4);
+  U32 later = v[1], was = *second;
+  GetModuleFileNameW(0, me, 300);
+  IS(CreateProcessW(me, line, 0, 0, 0, 0, 0, 0, start, p), 1);
+  IS(WaitForSingleObject(seen, 20000), 0);
+  // By a write.
+  H b = file(LICENSE, READ | WRITE, 3, 3);
+  IS(*second, was); IS(put_at(b, 0, "# 1#"), 0); IS(put_at(b, 4096, "# 2#"), 0);
+  IS(*v, *(const U32 *)"# 1#"); IS(*second, *v); IS(second[1024], v[1024]); IS(v[1], later); IS(v[1024], *(const U32 *)"# 2#");
+  SetEvent(changed); IS(WaitForSingleObject(seen, 20000), 0);
+  // By another view.
+  H some = CreateFileMappingW(b, 0, 4, 0, 0, 0); volatile U32 *w = VIEW(some, 2);
+  *w = *(const U32 *)"# 3#"; IS(*v, *w); IS(at(a, 0), *w); IS(begins(LICENSE), *w);
+  SetEvent(changed); WaitForSingleObject(p[0], 20000); GetExitCodeProcess(p[0], &code); IS(code, 0);
+  UnmapViewOfFile((void *)v); UnmapViewOfFile((void *)second); CloseHandle(all); CloseHandle(a);
+  // By a view that is the first to write, with one that is read-only there.
+  UnmapViewOfFile((void *)w); CloseHandle(some); CloseHandle(b); CloseHandle(p[0]); CloseHandle(p[1]);
+  a = file(ETC L"\\services", READ | WRITE, 3, 3); all = CreateFileMappingW(a, 0, 4, 0, 0, 0);
+  v = VIEW(all, 4); was = *v; w = VIEW(all, 2); *w = ~was; IS(*v, ~was); IS(at(a, 0), ~was); *w = was; IS(*v, was);
+  UnmapViewOfFile((void *)v); UnmapViewOfFile((void *)w); CloseHandle(all); CloseHandle(a);
+}
+
 static void change(void) {
+  views();
   U64 id = number(ETC L"\\hosts"), dir = number(ETC);
   U32 many = count(ETC L"\\*");
   // Opened for writing and not written to, then written to.
@@ -97,7 +149,7 @@ static void change(void) {
   id = number(ETC L"\\lmhosts.sam");
   IS(DeleteFileW(ETC L"\\lmhosts.sam"), 1); IS(THERE(ETC L"\\lmhosts.sam"), 0); IS(count(ETC L"\\*"), many - 1);
   IS(put(ETC L"\\LMHOSTS.SAM", "new ", 1), 4); IS4(ETC L"\\lmhosts.sam", "new "); IS(number(ETC L"\\lmhosts.sam") != id, 1);
-  IS(DeleteFileW(L"C:\\License.txt"), 1);
+  IS(DeleteFileW(LICENSE), 1);
   // Moved without a change, and over another one.
   id = number(ETC L"\\services");
   was = begins(ETC L"\\services");
@@ -119,7 +171,7 @@ static void again(void) {
   IS(number(D L"\\second") == number(D L"\\etc\\networks"), 1); IS(links(D L"\\second"), 2);
   IS(number(D L"\\third") == number(D L"\\fourth"), 1); IS(links(D L"\\third"), 2); IS4(D L"\\third", "# 4#");
   IS4(D L"\\etc\\lmhosts.sam", "new "); IS4(D L"\\etc\\protocol", "# 4#"); IS(THERE(D L"\\etc\\services"), 0);
-  IS(THERE(L"C:\\License.txt"), 0);
+  IS(THERE(LICENSE), 0);
   IS(THERE(ETC), 1); IS(count(ETC L"\\*"), 2); IS(THERE(ETC L"\\hosts"), 0);
   // All of it goes, and the directory comes back to its place.
   IS(RemoveDirectoryW(ETC), 1); IS(MoveFileExW(D L"\\etc", ETC, 0), 1);
@@ -127,6 +179,8 @@ static void again(void) {
 }
 
 void start(void) {
+  W *last = GetCommandLineW(); while (*last) last++;
+  if (last[-1] == 'r') other();
   int first = CreateDirectoryW(D, 0);
   if (first) change(); else again();
   text(bad ? "layers: FAILED\r\n" : first ? "layers: all passed before the restart\r\n" : "layers: all passed\r\n");

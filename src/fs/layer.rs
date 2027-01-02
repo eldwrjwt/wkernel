@@ -33,6 +33,11 @@
 //! before he looks a second time, and who copies one looks at the notes after the name has changed, so one
 //! of them sees the other. Contents are copied without the lock, to another place; the first copy that is
 //! ready counts.
+//!
+//! A view of the image's file is made one of the copy, in all processes, before whoever had it copied goes
+//! on to write. What is still to be done of that is in a list, which the next writer goes through if
+//! somebody ended in the middle. It is done without the lock of the tree, as other processes do it themselves, and
+//! nobody may have them open files for writing in the meantime.
 //! Who has a lock of this file takes no other than one of this file, first the tree's.
 use crate::{
     catalog,
@@ -85,6 +90,11 @@ pub struct Layer {
     pub copied: Bell,
     /// Says that a system runs, or ended without being asked.
     running: PathBuf,
+    /// Copies that views of the image's files have to follow, and how that is done.
+    placed: Mutex<Vec<(Id, OwnedFd)>>,
+    follow: Follow,
+    /// Held by who does it. Who writes waits for him.
+    following: Mutex<()>,
     /// The names in directories of the image, as far as they were put together with others.
     listed: Mutex<HashMap<PathBuf, Arc<Vec<OsString>>>>,
     /// The files of the image with several names, once one of them has changed.
@@ -96,6 +106,9 @@ pub struct Layer {
     #[cfg(test)]
     steps: std::sync::atomic::AtomicI32,
 }
+
+/// Has the views of a file of the image be views of the copy, which a descriptor is open for.
+pub type Follow = fn(Id, RawFd);
 
 struct Linked {
     dirs: Vec<PathBuf>,
@@ -382,7 +395,7 @@ pub fn host_open(path: &Path, flags: i32) -> io::Result<OwnedFd> {
 
 impl Layer {
     /// `changes` is a directory that may be new, or one that an overlay of Linux had before.
-    pub fn new(image: &Path, changes: &Path) -> io::Result<Layer> {
+    pub fn new(image: &Path, changes: &Path, follow: Follow) -> io::Result<Layer> {
         let [up, work] = ["up", "work"].map(|d| changes.join(d));
         fs::create_dir_all(&up)?;
         fs::create_dir_all(&work)?;
@@ -402,6 +415,9 @@ impl Layer {
             opens: Default::default(),
             fresh: Default::default(),
             copied: Default::default(),
+            placed: Default::default(),
+            follow,
+            following: Default::default(),
             linked: Default::default(),
             links: changes.join("links"),
             running: changes.join("running"),
@@ -582,6 +598,7 @@ impl Layer {
             let of = self.ids.lock().get(&(m.dev(), m.ino())).copied();
             if let Some(of) = of.filter(|_| m.is_file() && m.nlink() > 1) {
                 self.take_place(t, &file, of, &self.names_of(of)?)?;
+                self.placed.lock().push((of, File::open(&file)?.into()));
                 fs::remove_file(&file)?;
             }
         }
@@ -763,8 +780,15 @@ impl Layer {
             t.half = true;
             self.take_place(&mut t, &new, id, &names)?;
             t.half = false;
+            if whole {
+                self.placed.lock().push((id, File::open(&new)?.into()));
+            }
             self.step(|| fs::remove_file(&new))
         });
+        // Nobody has a view of a file that is emptied.
+        if whole && done.is_ok() {
+            self.follow_copies();
+        }
         // If it has a name already, the next start goes on with it.
         if done.is_err() && fs::symlink_metadata(&new).is_ok_and(|m| m.nlink() == 1) {
             _ = self.step(|| fs::remove_file(&new));
@@ -901,6 +925,16 @@ impl Layer {
         _ = fs::remove_file(&self.running);
     }
 
+    fn follow_copies(&self) {
+        let _one = self.following.lock();
+        loop {
+            let first = self.placed.lock().first().map(|(id, fd)| (*id, fd.as_raw_fd()));
+            let Some((id, fd)) = first else { return };
+            (self.follow)(id, fd);
+            self.placed.lock().remove(0);
+        }
+    }
+
     /// Opens a file for who can wait for the copy until he writes, by calling `raise_open` before.
     /// True if it is noted that it is open; then `closes` has to be called before it is closed.
     pub fn open_noted(&self, path: &Path, flags: i32) -> io::Result<(OwnedFd, bool)> {
@@ -947,6 +981,9 @@ impl Layer {
             }
         }
         let up = self.up.join(path);
+        if flags & libc::O_TRUNC == 0 {
+            self.follow_copies();
+        }
         loop {
             let at = self.find(path);
             match at {
@@ -1165,9 +1202,9 @@ impl Layer {
     pub fn raise_open(&self, fd: RawFd) -> io::Result<()> {
         let now = fs::read_link(format!("/proc/self/fd/{fd}"))?;
         // If it is not the image's any more, somebody was faster.
-        let Ok(image) = now.strip_prefix(&self.image) else { return Ok(()) };
+        let Ok(image) = now.strip_prefix(&self.image) else { return Ok(self.follow_copies()) };
         if !self.opens.lock().contains_key(&fd) {
-            return if fs::read_link(format!("/proc/self/fd/{fd}"))? == now { Err(error(libc::EROFS)) } else { Ok(()) };
+            return if fs::read_link(format!("/proc/self/fd/{fd}"))? == now { Err(error(libc::EROFS)) } else { Ok(self.follow_copies()) };
         }
         let m = fs::symlink_metadata(&now)?;
         if m.is_dir() {
@@ -1240,7 +1277,7 @@ mod tests {
         }
         fn with(&self, changes: &str) -> Layer {
             // A child of another test may still have the one before.
-            let all = (0..200).map(|_| Layer::new(&self.0.join("image"), &self.0.join(changes)));
+            let all = (0..200).map(|_| Layer::new(&self.0.join("image"), &self.0.join(changes), |_, _| {}));
             let wait = |r: &io::Result<_>| if r.is_err() { std::thread::sleep(std::time::Duration::from_millis(10)) };
             all.inspect(wait).find_map(Result::ok).unwrap()
         }
@@ -1558,7 +1595,7 @@ mod tests {
     fn one_system_at_a_time() {
         let place = Place::new("twice");
         let _first = place.layer();
-        assert!(Layer::new(&place.0.join("image"), &place.0.join("changes")).is_err());
-        assert!(Layer::new(&place.0.join("image"), &place.0.join("others")).is_ok());
+        assert!(Layer::new(&place.0.join("image"), &place.0.join("changes"), |_, _| {}).is_err());
+        assert!(Layer::new(&place.0.join("image"), &place.0.join("others"), |_, _| {}).is_ok());
     }
 }

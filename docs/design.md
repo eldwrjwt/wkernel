@@ -45,7 +45,8 @@ directory of changes, but several can share an image.
 - All names of a file get the same copy, those that the image has for it and those that came later. To know
   the image's, all its directories are read when the first file with several names changes, and the result is kept.
 - Who has the file open sees what is written to the copy: the processes share one table of descriptors, and the
-  copy is put in the place of each one that is open. Who has a view of the file goes on seeing what the image has.
+  copy is put in the place of each one that is open. Views of the file are made views of the copy in all processes,
+  but those that are or were copy-on-write: they go on showing what the image has.
 - If power is lost, a copy whose contents the disk may not have gives way to the image's file. Who wants a file
   to be on the disk flushes it, as on Windows. If only the system ends, nothing is lost.
 

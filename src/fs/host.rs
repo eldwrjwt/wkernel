@@ -16,6 +16,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::*},
 };
 
 /// Its name: below the root of drive C:, or anywhere on the host for what is not on the drive.
@@ -72,11 +73,13 @@ pub struct Opened {
     fd: OwnedFd,
     /// Whether the changes to the drive know of it.
     noted: bool,
+    /// Whether what is open is known to be no file of the image.
+    ours: AtomicBool,
 }
 
 impl From<OwnedFd> for Opened {
     fn from(fd: OwnedFd) -> Opened {
-        Opened { fd, noted: false }
+        Opened::new(fd, false)
     }
 }
 impl AsRawFd for Opened {
@@ -85,6 +88,9 @@ impl AsRawFd for Opened {
     }
 }
 impl Opened {
+    fn new(fd: OwnedFd, noted: bool) -> Opened {
+        Opened { fd, noted, ours: (!noted).into() }
+    }
     /// A descriptor of its own for the same file.
     pub fn another(&self) -> io::Result<OwnedFd> {
         self.fd.try_clone()
@@ -98,10 +104,11 @@ impl Opened {
     }
     /// To be called before anything is written to it.
     pub fn to_write(&self) -> io::Result<()> {
-        match LAYER.get().filter(|_| self.noted) {
-            Some(l) => l.raise_open(self.as_raw_fd()),
-            None => Ok(()),
+        if let Some(l) = LAYER.get().filter(|_| !self.ours.load(Acquire)) {
+            l.raise_open(self.as_raw_fd())?;
+            self.ours.store(true, Release);
         }
+        Ok(())
     }
 }
 impl Drop for Opened {
@@ -237,7 +244,7 @@ impl Host {
     }
     /// The same for who calls `to_write` before he writes, and so has no copy made if he does not.
     pub fn open_to_keep(&self, flags: i32) -> io::Result<Opened> {
-        self.opened(flags, |l, p| l.open_noted(p, flags).map(|(fd, noted)| Opened { fd, noted }), Opened::from)
+        self.opened(flags, |l, p| l.open_noted(p, flags).map(|(fd, noted)| Opened::new(fd, noted)), Opened::from)
     }
     fn opened<R>(&self, flags: i32, kept: impl Fn(&Layer, &Path) -> io::Result<R>, plain: impl Fn(OwnedFd) -> R) -> io::Result<R> {
         let mut host = self.clone();
