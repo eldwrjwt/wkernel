@@ -118,7 +118,8 @@ pub struct Process {
     pub pid: u32,
     /// From whom it inherits, which its creator can choose.
     pub parent: u32,
-    pub creator: u32,
+    /// Whoever created it, until it connects to a console: then that one's host.
+    pub owner: AtomicU32,
     pub id: OnceLock<ObjId>,
     /// The innermost job it is in, which it holds.
     pub job: Mutex<Option<ObjId>>,
@@ -541,7 +542,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
     let p = Arc::new(Process {
         pid: if plan.system { 4 } else { new_id() },
         parent: plan.parent.as_ref().map_or(0, |p| p.pid),
-        creator: plan.parent.as_ref().map_or(0, |_| me().pid),
+        owner: plan.parent.as_ref().map_or(0, |_| me().pid).into(),
         id: OnceLock::new(),
         job: Mutex::default(),
         vm: Mutex::default(),

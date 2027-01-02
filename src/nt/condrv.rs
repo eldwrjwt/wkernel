@@ -68,7 +68,8 @@ struct State {
     readers: VecDeque<Arc<Request>>,
     /// The server has closed its end.
     gone: bool,
-    /// Open files other than the server's, and whether there have been any.
+    /// References and clients, which keep the console, and whether there have been any. Who was
+    /// only left a buffer does not keep it.
     ends: u32,
     used: bool,
     /// Signaled by the server while there is input.
@@ -234,6 +235,12 @@ impl Console {
             t.sleep(count, None);
         }
     }
+    /// A reference or a client is gone, which may have been the last.
+    fn left(&self, done: &mut Done) {
+        let mut s = self.state.lock();
+        s.ends -= 1;
+        s.serve(done);
+    }
     /// Tells the server something that it cannot refuse.
     fn tell(&self, m: Message, done: &mut Done) {
         let _ = self.state.lock().send(m, done);
@@ -269,6 +276,7 @@ fn own() -> Option<Arc<Client>> {
 fn disconnect(c: &Client, done: &mut Done) {
     if !c.gone.swap(true, AcqRel) {
         c.console.tell(Message::new(DISCONNECT, c.process, 0, vec![], 0), done);
+        c.console.left(done);
     }
 }
 
@@ -299,24 +307,17 @@ pub fn closed(t: &mut Tables, e: &End) {
             drop(s);
             event.into_iter().for_each(|e| t.unref(e));
         }
-        role => {
-            match role {
-                Role::Connection(c) => {
-                    disconnect(c, &mut done);
-                    let mut all = kernel().consoles.lock();
-                    if all.get(&c.pid).is_some_and(|x| Arc::ptr_eq(x, c)) {
-                        all.remove(&c.pid);
-                    }
-                }
-                Role::Buffer(c, object) => {
-                    e.console.tell(Message::new(CLOSE_OBJECT, c.process, *object, vec![], 0), &mut done);
-                }
-                _ => {}
+        Role::Connection(c) => {
+            disconnect(c, &mut done);
+            let mut all = kernel().consoles.lock();
+            if all.get(&c.pid).is_some_and(|x| Arc::ptr_eq(x, c)) {
+                all.remove(&c.pid);
             }
-            let mut s = e.console.state.lock();
-            s.ends -= 1;
-            s.serve(&mut done);
         }
+        Role::Buffer(c, object) => {
+            e.console.tell(Message::new(CLOSE_OBJECT, c.process, *object, vec![], 0), &mut done);
+        }
+        Role::Reference => e.console.left(&mut done),
     }
     done.iter().for_each(|r| io::finish_in(t, r));
 }
@@ -390,6 +391,7 @@ pub fn open(cx: &mut Cx, options: u32, share: u32, (ea, ea_len): (u64, u32)) -> 
             let process = u64::from_le_bytes(*process);
             let c = Arc::new(Client { console: console.clone(), pid, process, gone: AtomicBool::new(false) });
             kernel().consoles.lock().insert(pid, c.clone());
+            me().owner.store(console.server.load(Relaxed), Relaxed);
             (console, Role::Connection(c))
         }
         "input" | "currentin" => buffer(1)?,
@@ -401,7 +403,7 @@ pub fn open(cx: &mut Cx, options: u32, share: u32, (ea, ea_len): (u64, u32)) -> 
             return Err(OBJECT_NAME_NOT_FOUND);
         }
     };
-    if !matches!(role, Role::Server) {
+    if matches!(role, Role::Reference | Role::Connection(_)) {
         let mut s = console.state.lock();
         s.ends += 1;
         s.used = true;

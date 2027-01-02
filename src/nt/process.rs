@@ -290,9 +290,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
         7 => b.q(0),
         // The PEB for 32 bits, if it has one.
         26 => b.q(super::narrow::peb(&p)),
-        // Owner: whoever created it, until a console host takes over. csrss accepts new
-        // processes from their owner only.
-        49 => b.q(p.creator.into()),
+        // csrss accepts new processes from their owner only.
+        49 => b.q(p.owner.load(Relaxed).into()),
         // Sequence number: identifiers are never used twice.
         92 => b.q(p.pid.into()),
         30 => return Err(0xC000_0353),
