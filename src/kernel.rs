@@ -824,9 +824,7 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     t.close_all(p.pid);
     *p.used.lock() = crate::nt::usage::at_end(used);
     crate::nt::job::left(&mut t, &p, code);
-    if let Some(e) = crate::nt::wnf::forget(p.pid) {
-        t.unref(e);
-    }
+    crate::nt::wnf::forget(&mut t, p.pid);
     if let Some(e) = crate::nt::etw::forget(p.pid) {
         t.unref(e);
     }
