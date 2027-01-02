@@ -7,7 +7,7 @@
 use super::{
     Blob, Cx, access,
     adapter::{self, Adapter, LOOPBACK_6, Limits, adapter},
-    afd::{self, LISTENS, Seen},
+    afd::{self, LISTENS, Seen, Totals},
     echo, io, narrow,
     news::{self, Kind, Wish},
     sddl,
@@ -50,6 +50,8 @@ const BEST: u32 = 0;
 /// How the protocol is set up in a compartment, and for all of them, with counts.
 const SETUP: u32 = 2;
 const PROTOCOL: u32 = 6;
+/// Messages of ICMP that were counted.
+const MESSAGES: u32 = 3;
 /// Nothing is kept there: to write a row is to ask for an echo.
 pub const ECHOES: u32 = 4;
 const PROTOCOL_INTERFACES: u32 = 7;
@@ -57,6 +59,8 @@ const ADDRESSES: u32 = 10;
 const NEIGHBOURS: u32 = 11;
 const ROUTES: u32 = 16;
 
+/// What is counted of connections and of datagrams, by the version of the protocol.
+const TOTALS: u32 = 0;
 // Tables of connections: all of them, or those only that have another end or that have none.
 const EVERY: u32 = 3;
 const CONNECTIONS: u32 = 4;
@@ -269,7 +273,7 @@ fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &All) -> Vec<(
         // Nobody here has looked for the hardware address of another machine.
         (VERSION_4 | VERSION_6, NEIGHBOURS) => vec![],
         // These have no rows, and answer with one.
-        (VERSION_4 | VERSION_6, BEST | SETUP | PROTOCOL) => vec![],
+        (VERSION_4 | VERSION_6, BEST | SETUP | MESSAGES | PROTOCOL) => vec![],
         _ => {
             static TOLD: Mutex<Vec<(u32, u32)>> = Mutex::new(vec![]);
             let mut told = TOLD.lock();
@@ -284,7 +288,29 @@ fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &All) -> Vec<(
 
 /// The rows that have nothing to do with interfaces.
 fn standing(module: u32, table: u32) -> Option<Vec<(Vec<u8>, Row)>> {
-    compartment(module, table).map(|r| vec![r]).or_else(|| sockets(module, table))
+    compartment(module, table).map(|r| vec![r]).or_else(|| totals(module, table)).or_else(|| sockets(module, table))
+}
+
+/// What is counted of who uses the protocols. What is not known is 0: how many connections were
+/// reset, and what was sent or came in vain.
+fn totals(module: u32, table: u32) -> Option<Vec<(Vec<u8>, Row)>> {
+    let row = match (module, table) {
+        (STREAMS, TOTALS) => streams_counted,
+        (DATAGRAMS, TOTALS) => datagrams_counted,
+        _ => return None,
+    };
+    Some([(2u16, false), (23, true)].map(|(family, v6)| (family.to_le_bytes().to_vec(), row(&afd::totals(v6)))).into())
+}
+fn streams_counted(t: &Totals) -> Row {
+    let b = Blob::default().d(t.calls as u32).d(t.answers as u32).d(t.failures as u32).d(0).d(t.open).d(0);
+    let b = b.q(t.received).q(t.sent).d(t.repeated as u32).at(0x34).d(t.connections).at(0x68);
+    // How long the host waits before it sends again, in milliseconds, and no limit for connections.
+    const ANOTHER_WAY: u32 = 1;
+    [vec![], b.0, Blob::default().d(ANOTHER_WAY).d(200).d(120_000).d(u32::MAX).at(0x14).0]
+}
+fn datagrams_counted(t: &Totals) -> Row {
+    let b = Blob::default().q(t.datagrams[0]).at(0x10).q(t.datagrams[1]).d(t.ports).at(0x30);
+    [vec![], b.0, vec![]]
 }
 
 /// An address of ours, and of which interface it is.
@@ -685,6 +711,7 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     let given_key = bytes(word(5)?, word(6)? as u32 as usize);
     let found = match (module, table) {
         (VERSION_4 | VERSION_6, SETUP | PROTOCOL) => setup(module, table, a, now),
+        (VERSION_4 | VERSION_6, MESSAGES) => Some([vec![], echo::counted(module == VERSION_6), vec![]]),
         (VERSION_4, BEST) => best(&own4(a), gate4(a), &given_key),
         (VERSION_6, BEST) => best(&own6(a), gate6(a), &given_key),
         _ => all.into_iter().find(|r| r.0.is_empty() || r.0 == given_key).map(|r| r.1),
@@ -788,6 +815,17 @@ mod tests {
         let (key, [_, d, o]) = port(&s);
         assert_eq!((key.len(), d.len(), o.len()), (0x1C, 0x20, 0x20));
         assert_eq!((&d[..8], &o[..5], o[8], o[0x18]), (&s.near[..8], &[0x34, 0x12, 0, 0, 1][..], 7, 9));
+    }
+
+    #[test]
+    fn rows_of_counts() {
+        let t = Totals { calls: 1, answers: 2, failures: 3, received: 1 << 32 | 4, sent: 5, repeated: 6, connections: 7, open: 8, datagrams: [9, 10], ports: 11 };
+        let [_, d, o] = streams_counted(&t);
+        assert_eq!((d.len(), o.len(), o[4]), (0x68, 0x14, 200));
+        let words: Vec<_> = d.as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).take(15).collect();
+        assert_eq!(words, [1, 2, 3, 0, 8, 0, 4, 1, 5, 0, 6, 0, 0, 7, 0]);
+        let [_, d, o] = datagrams_counted(&t);
+        assert_eq!((d.len(), o.len(), d[0], d[8], d[0x10], d[0x18]), (0x30, 0, 9, 0, 10, 11));
     }
 
     #[test]

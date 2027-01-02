@@ -19,6 +19,7 @@ use crate::{
     status::*,
 };
 use std::{
+    collections::BTreeMap,
     os::fd::{AsRawFd, OwnedFd},
     sync::{
         Arc,
@@ -137,6 +138,26 @@ struct Echo {
 pub struct Echoes {
     last: AtomicU64,
     all: Mutex<Vec<Arc<Echo>>>,
+    /// How many messages of each kind other machines were sent, and have sent.
+    counts: Mutex<BTreeMap<(Way, u8), u32>>,
+}
+/// The version of the protocol, and whether a message goes out.
+type Way = (bool, bool);
+fn count(way: Way, kind: u8) {
+    *kernel().echoes.counts.lock().entry((way, kind)).or_default() += 1;
+}
+/// What was counted of a version, as `MIB_ICMP_EX`: first what came in. Of each the sum, how many
+/// were wrong, and the number of every kind.
+pub fn counted(v6: bool) -> Vec<u8> {
+    list(&kernel().echoes.counts.lock(), v6)
+}
+fn list(counts: &BTreeMap<(Way, u8), u32>, v6: bool) -> Vec<u8> {
+    let mut b = Blob::default();
+    for out in [false, true] {
+        let all: Vec<_> = (0..=255).map(|kind| counts.get(&((v6, out), kind)).copied().unwrap_or(0)).collect();
+        b = all.iter().fold(b.d(all.iter().sum()).d(0), |b, n| b.d(*n));
+    }
+    b.0
 }
 
 fn module(v6: bool) -> u32 {
@@ -240,7 +261,10 @@ pub fn send(v6: bool, key: &[u8], row: &[u8]) -> Result<()> {
                 return Err(s);
             }
         }
-        Ok(_) => super::news::look(),
+        Ok(_) => {
+            count((v6, true), head[0]);
+            super::news::look();
+        }
     }
     Ok(())
 }
@@ -297,6 +321,9 @@ pub fn ready(number: u64) {
     // First what others say about it.
     for queue in [libc::MSG_ERRQUEUE, 0] {
         while let Some(m) = Packet::receive(fd, queue) {
+            if let Some(kind) = m.kind() {
+                count((e.request.v6, false), kind);
+            }
             let Some(o) = m.outcome(&e, time) else { continue };
             if o.word.is_some() && kernel().filters.any(Place::Error) {
                 let end = |address| Some(End { address, v6: e.request.v6, port: None });
@@ -320,6 +347,8 @@ pub fn ready(number: u64) {
     }
 }
 
+/// An error that the host itself tells of.
+const LOCAL: u8 = 1;
 /// What came on a socket.
 struct Packet {
     data: Vec<u8>,
@@ -374,13 +403,18 @@ impl Packet {
         }
         Some(p)
     }
+    /// Its kind, if it is from another machine.
+    fn kind(&self) -> Option<u8> {
+        match self.error {
+            Some((origin, kind, ..)) => (origin != LOCAL).then_some(kind),
+            None => self.data.first().copied(),
+        }
+    }
     /// What it means for a request, if anything.
     fn outcome(&self, e: &Echo, time: u32) -> Option<Outcome> {
         self.judge(e.request.v6, e.request.data.1, time)
     }
     fn judge(&self, v6: bool, sent: u32, time: u32) -> Option<Outcome> {
-        /// The host itself says it.
-        const LOCAL: u8 = 1;
         if let Some((origin, kind, code, from)) = self.error {
             // Another way is better, or it should be slower: the message goes on all the same.
             if origin != LOCAL && !v6 && matches!(kind, 4 | 5) {
@@ -455,6 +489,12 @@ mod tests {
         assert_eq!(Request::read(true, 8, &row(false)), Err(INVALID_PARAMETER));
     }
     #[test]
+    fn counts() {
+        let b = list(&[(((false, false), 0), 2), (((false, false), 11), 1), (((false, true), 8), 4), (((true, true), 128), 9)].into(), false);
+        let at = |i: usize| b[4 * i];
+        assert_eq!((b.len(), at(0), at(2), at(2 + 11), at(258), at(260 + 8), at(260 + 128)), (0x810, 3, 2, 1, 4, 4, 0));
+    }
+    #[test]
     fn answers() {
         let p = |data: &[u8], error| Packet { data: data.into(), from: [9; 16], life: 50, error };
         let good = p(&[0, 0, 7, 7, 1, 1, 0, 1, 5, 6], None);
@@ -471,6 +511,8 @@ mod tests {
         let told = o.told(false);
         assert_eq!((told.len(), told[4], told[8], &told[0x1C..0x20]), (0x24, 1, 11, &[7; 4][..]));
         assert_eq!(o.told(true).len(), 0x30);
+        let kinds = [p(&[], Some((2, 11, 0, [7; 16]))), p(&[], Some((1, 0, 0, [0; 16]))), p(&[0, 0], None)].map(|p| p.kind());
+        assert_eq!(kinds, [Some(11), None, Some(0)]);
         // It was told of a better way, and the answer is still to come.
         assert_eq!(p(&[], Some((2, 5, 1, [7; 16]))).judge(false, 2, 3), None);
         // The host has found nobody there.

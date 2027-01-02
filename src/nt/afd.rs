@@ -104,6 +104,27 @@ pub struct Net {
     moved: AtomicBool,
     /// Sockets of both versions in the guests' namespace, to change its addresses with.
     inside: [AtomicI32; 2],
+    counts: [Counts; 2],
+}
+
+/// What is counted from the start on, for each version of the protocol.
+#[derive(Clone, Copy)]
+enum Count {
+    Calls,
+    Answers,
+    Failures,
+    /// Segments, and datagrams, exchanged with other machines. The host counts the former, and we
+    /// fetch its numbers when a connection ends; between guests there may be none at all.
+    Received,
+    Sent,
+    Repeated,
+    DatagramsIn,
+    DatagramsOut,
+}
+type Counts = [AtomicU64; 8];
+fn count(name: &[u8], what: Count, n: u64) {
+    let v6 = address(name).len() == 16;
+    kernel().net.counts[usize::from(v6)][what as usize].fetch_add(n, Relaxed);
 }
 impl Default for Net {
     fn default() -> Net {
@@ -120,6 +141,7 @@ impl Default for Net {
             host: AtomicI32::new(-1),
             moved: AtomicBool::new(false),
             inside: [const { AtomicI32::new(-1) }; 2],
+            counts: Default::default(),
         }
     }
 }
@@ -915,7 +937,14 @@ impl Socket {
             // That is the end of an earlier attempt. The host then is ready for another one.
             n = attempt();
         }
-        match checked(n) {
+        let n = checked(n);
+        if let (true, Ok(_) | Err(PENDING | CONNECTION_REFUSED)) = (self.stream(), &n) {
+            count(to, Count::Calls, 1);
+            if n == Err(CONNECTION_REFUSED) {
+                count(to, Count::Failures, 1);
+            }
+        }
+        match n {
             Ok(_) => {
                 s.phase = Phase::Connected;
                 s.since = Some(Instant::now());
@@ -949,6 +978,7 @@ impl Socket {
         } else {
             s.phase = Phase::Idle;
             s.failed = failure(e);
+            s.flow.iter().for_each(|f| count(&f.1, Count::Failures, 1));
         }
     }
 
@@ -1104,6 +1134,9 @@ impl Socket {
                     }
                     continue;
                 };
+                if flags & libc::MSG_PEEK == 0 {
+                    count(asked, Count::DatagramsIn, 1);
+                }
                 named = resolver(asked);
                 if named {
                     from[..asked.len()].copy_from_slice(asked);
@@ -1175,6 +1208,7 @@ impl Socket {
             checked(unsafe { libc::getsockname(fd.as_raw_fd(), own.as_mut_ptr().cast(), &mut n) })?;
             own.truncate(n as usize);
             if self.meet(s, Place::Accept, &name, Some(own)).is_ok() {
+                count(&name, Count::Answers, 1);
                 break (fd, name);
             }
             // Ends it at once, as if nobody had been there.
@@ -1269,6 +1303,9 @@ impl Socket {
                 Err(CONNECTION_REFUSED) if self.deaf(s) => continue,
                 n => n? as usize,
             };
+            if let (true, false, Some(p)) = (s.outside, self.stream(), s.peers.last()) {
+                count(&p.0, Count::DatagramsOut, 1);
+            }
             if g.done >= total || !self.stream() {
                 return Ok((SUCCESS, g.done as u64, vec![]));
             }
@@ -1375,6 +1412,15 @@ pub fn seen(streams: bool) -> Vec<Seen> {
 }
 
 impl Socket {
+    /// With which other machine it speaks, and how many segments the host has received from there,
+    /// sent there, and sent again.
+    fn segments<'a>(&self, s: &'a State) -> Option<(&'a [u8], [u64; 3])> {
+        let name = &s.peers.last().filter(|_| s.outside && self.stream())?.0;
+        // By their places in `tcp_info`, which only grows at its end.
+        let v = self.get(libc::IPPROTO_TCP, libc::TCP_INFO, 144).ok()?;
+        let n = [140, 136, 100].map(|at| v.get(at..at + 4).map_or(0, |b| u32::from_ne_bytes(b.try_into().unwrap()).into()));
+        Some((name, n))
+    }
     fn seen(&self) -> Vec<Seen> {
         let mut s = self.state.lock();
         let Ok(near) = self.name(false) else { return vec![] };
@@ -1404,6 +1450,52 @@ impl Socket {
     }
 }
 
+/// The counts of a version of the protocol.
+#[derive(Default, Debug, PartialEq)]
+pub struct Totals {
+    pub calls: u64,
+    pub answers: u64,
+    pub failures: u64,
+    pub received: u64,
+    pub sent: u64,
+    pub repeated: u64,
+    /// How many connections there are, and how many of them are open.
+    pub connections: u32,
+    pub open: u32,
+    pub datagrams: [u64; 2],
+    /// Sockets for datagrams that have a port.
+    pub ports: u32,
+}
+pub fn totals(v6: bool) -> Totals {
+    let of = |name: &[u8]| name.len() >= 16 && (address(name).len() == 16) == v6;
+    let mut streams = vec![];
+    for s in seen(true).into_iter().filter(|s| s.state != LISTENS) {
+        streams.extend(of(&s.near).then_some(s.state));
+    }
+    let mut live = [0; 3];
+    let all: Vec<_> = kernel().net.all.lock().values().filter_map(Weak::upgrade).collect();
+    for s in all.iter().filter(|s| s.stream()) {
+        let state = s.state.lock();
+        if let Some((_, n)) = s.segments(&state).filter(|(name, _)| of(name)) {
+            live.iter_mut().zip(n).for_each(|(all, n)| *all += n);
+        }
+    }
+    let n = |what: Count| kernel().net.counts[usize::from(v6)][what as usize].load(Relaxed);
+    Totals {
+        calls: n(Count::Calls),
+        answers: n(Count::Answers),
+        failures: n(Count::Failures),
+        received: n(Count::Received) + live[0],
+        sent: n(Count::Sent) + live[1],
+        repeated: n(Count::Repeated) + live[2],
+        connections: streams.len() as u32,
+        // Also those whose other end will send no more.
+        open: streams.iter().filter(|s| [IS_UP, 8].contains(*s)).count() as u32,
+        datagrams: [n(Count::DatagramsIn), n(Count::DatagramsOut)],
+        ports: seen(false).iter().filter(|s| of(&s.near)).count() as u32,
+    }
+}
+
 /// The last handle is gone.
 pub fn closed(t: &mut Tables, socket: &Socket) {
     let mut done = vec![];
@@ -1421,6 +1513,15 @@ pub fn closed(t: &mut Tables, socket: &Socket) {
             p.look(socket, (LOCAL_CLOSE, SUCCESS), &mut done);
         }
         s.callers.clear();
+        if s.phase == Phase::Connecting {
+            socket.arrive(s);
+        }
+        if let (Phase::Connecting, Some(f)) = (&s.phase, &s.flow) {
+            count(&f.1, Count::Failures, 1);
+        }
+        if let Some((name, n)) = socket.segments(s) {
+            [Count::Received, Count::Sent, Count::Repeated].into_iter().zip(n).for_each(|(what, n)| count(name, what, n));
+        }
         socket.shut();
         s.event.take()
     };

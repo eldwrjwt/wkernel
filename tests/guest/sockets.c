@@ -485,6 +485,8 @@ static void echoes_of(int other) {
   if (other) {
     ECHO(own, 32); ECHO(far, 32); ECHO(far, 0);
     IS(CALL(IcmpSendEcho, h, *(U32 *)none, answer, 32, 0, answer + 32, 256, 500), 0); IS(WSAGetLastError(), 11010);
+    // Came in, with the answers, and went out, with the questions.
+    static U32 all[2][258]; IS(CALL(GetIcmpStatisticsEx, all, 2), 0); IS(all[0][2] >= 2, 1); IS(all[1][2 + 8] >= 3, 1); IS(all[1][0] >= all[1][2 + 8], 1);
   }
   IS(CALL(IcmpCloseHandle, h), 1);
 }
@@ -555,6 +557,29 @@ static void tables(void) {
   IS(n, 1); closesocket(s);
 }
 
+// What the system has counted. Others may be at work too, so there may be more.
+static void counts_of(int other) {
+  static const W dll[] = u"iphlpapi.dll"; enum { CALLS = 4, ANSWERS, FAILURES, OPEN = 8, IN, OUT, ALL = 14 };
+  U32 a[15], b[15], u[5], v[5]; S c, s, d = WSASocketW(2, 2, 17, 0, 0, 1); IN4 to = at(127, 1); char t[8];
+  H l = LoadLibraryExW(dll, 0, 0x800); if (!l) { text("  no library\n"); return; }
+#define GREW(x, n) IS((int)(b[x] - a[x]) >= n, 1)
+  IS(CALL(GetTcpStatisticsEx, a, 2), 0); IS(CALL(GetUdpStatisticsEx, u, 2), 0);
+  if (!other) {
+    pair(&c, &s); IS(connect(WSASocketW(2, 1, 6, 0, 0, 1), &to, sizeof to), -1);
+    IS(CALL(GetTcpStatisticsEx, b, 2), 0); GREW(CALLS, 2); GREW(ANSWERS, 1); GREW(FAILURES, 1); IS(b[OPEN] >= 2, 1); IS(b[ALL] >= b[OPEN], 1);
+    to.port = 0; IS(bind(d, &to, sizeof to), 0); IS(CALL(GetUdpStatisticsEx, v, 2), 0); IS(v[4] >= 1, 1);
+    closesocket(s); closesocket(c); closesocket(d); return;
+  }
+  IN4 far = {2, swap(80), {10, 0, 0, 1}}; c = tcp(); IS(connect(c, &far, sizeof far), 0); IS(send(c, "here", 4, 0), 4); IS(recv(c, t, 8, 0), 4);
+  IS(CALL(GetTcpStatisticsEx, b, 2), 0); GREW(CALLS, 1); GREW(IN, 2); GREW(OUT, 3);
+  // They stay when the connection has gone.
+  closesocket(c); IS(CALL(GetTcpStatisticsEx, a, 2), 0); IS(a[IN] >= b[IN] && a[OUT] >= b[OUT], 1);
+  IS(sendto(d, "here", 4, 0, &far, sizeof far), 4); IS(recv(d, t, 8, 0), 4);
+  IS(CALL(GetUdpStatisticsEx, v, 2), 0); IS(v[0] > u[0] && v[3] > u[3], 1); closesocket(d);
+}
+static void counts_here(void) { counts_of(0); }
+static void counts(void) { counts_of(1); }
+
 // What comes beside the data: where it arrived, and the mark of a busy way.
 static void beside(void) {
   typedef struct { void *name; int len; BUF *bufs; U32 count; BUF control; U32 flags; } MSG;
@@ -613,8 +638,8 @@ void start(void) {
   IS(WSAStartup(0x202, data), 0);
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
-  if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); RUN(echoes); } else if (*w == 'r') { RUN(changes); } else {
-  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(tables); RUN(echo_here); RUN(version6); RUN(options); RUN(speed);
+  if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); RUN(counts); RUN(echoes); } else if (*w == 'r') { RUN(changes); } else {
+  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(tables); RUN(counts_here); RUN(echo_here); RUN(version6); RUN(options); RUN(speed);
 #ifdef _WIN64
   RUN(filters);
 #endif

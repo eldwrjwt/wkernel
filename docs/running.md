@@ -128,6 +128,10 @@ Windows itself then uses the network as on any other machine. To learn whether i
 access, it asks for `www.msftconnecttest.com` and `dns.msftncsi.com`, which are Microsoft's, and what
 else the image has, such as the updater of Edge, may look for its makers too.
 
+Performance counters and `netstat -s` tell of the connections that were made, of those there are, and of
+the segments, datagrams and echoes exchanged with other machines. What is not counted stays 0: packets
+of IP itself, the bytes of the adapter, resets, errors, and what guests send each other.
+
 `ping` and `tracert` use the host's own sockets for echoes, which the host allows only for the groups
 named in `net.ipv4.ping_group_range`; for others they fail, and a line in the log says so. The system
 only reports this and never changes it. What is not there yet: options such as `-r`. Windows'
