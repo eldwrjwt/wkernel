@@ -14,7 +14,6 @@ use crate::{
     nt::input,
 };
 use std::{
-    collections::HashSet,
     io::{Error, ErrorKind, Read, Result, Write},
     net::{SocketAddr, TcpListener},
     os::{
@@ -43,8 +42,8 @@ const HEXTILE: i32 = 5;
 const SCAN_CODES: i32 = -258;
 
 static LOOKING: AtomicU32 = AtomicU32::new(0);
-/// Keys and buttons that are down, as in the lines of scripts.
-static DOWN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Keys and buttons that are down, as in the lines of scripts, and the viewer that holds them.
+static DOWN: Mutex<Vec<(u32, String)>> = Mutex::new(vec![]);
 
 fn bad(why: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, why)
@@ -138,18 +137,25 @@ pub fn start(at: &str) {
     }
 }
 
+/// Notes that a viewer's key or button goes down or up. False if it is so already, as when a viewer
+/// repeats a key, which the kernel does itself, or if another viewer still holds it.
+fn changes(down: &mut Vec<(u32, String)>, who: u32, what: &str, goes_down: bool) -> bool {
+    let at = down.iter().position(|d| d.0 == who && d.1 == what);
+    match at {
+        None if goes_down => down.push((who, what.into())),
+        // Viewers say of all keys that they go up when they come to the front.
+        Some(i) if !goes_down => _ = down.swap_remove(i),
+        _ => return false,
+    }
+    !down.iter().any(|d| d.0 != who && d.1 == what)
+}
+
 /// Does something a person did, and remembers what stays down.
-fn act(what: &str, how: Option<bool>) {
+fn act(who: u32, what: &str, how: Option<bool>) {
     let mut down = DOWN.lock();
-    let down = down.get_or_insert_default();
     let line = match how {
-        Some(true) => {
-            down.insert(what.into());
-            format!("{what} down")
-        }
-        // Nothing goes up that is not down: viewers say so of all keys when they come to the front.
-        Some(false) if !down.remove(what) => return,
-        Some(false) => format!("{what} up"),
+        Some(how) if !changes(&mut down, who, what, how) => return,
+        Some(how) => format!("{what} {}", if how { "down" } else { "up" }),
         None => what.into(),
     };
     if let Err(e) = input::line(&line) {
@@ -157,20 +163,21 @@ fn act(what: &str, how: Option<bool>) {
     }
 }
 
-/// Somebody who looks. When the last one goes away, nothing stays pressed.
-struct Looking;
+/// Somebody who looks. When it goes away, nothing that it held stays down.
+struct Looking(u32);
 impl Looking {
     fn new() -> Option<Self> {
-        LOOKING.try_update(AcqRel, Acquire, |n| (n < MOST).then_some(n + 1)).is_ok().then_some(Looking)
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let room = LOOKING.try_update(AcqRel, Acquire, |n| (n < MOST).then_some(n + 1)).is_ok();
+        room.then(|| Looking(NEXT.fetch_add(1, Relaxed)))
     }
 }
 impl Drop for Looking {
     fn drop(&mut self) {
-        if LOOKING.fetch_sub(1, AcqRel) == 1 {
-            for what in DOWN.lock().take().into_iter().flatten() {
-                let _ = input::line(&format!("{what} up"));
-            }
-        }
+        let of = |d: &(u32, String)| (d.0 == self.0).then(|| d.1.clone());
+        let held: Vec<String> = DOWN.lock().iter().filter_map(of).collect();
+        held.iter().for_each(|what| act(self.0, what, Some(false)));
+        LOOKING.fetch_sub(1, AcqRel);
     }
 }
 
@@ -555,10 +562,10 @@ impl<S: Stream> Viewer<S> {
         self.s.write_all(&b)
     }
 
-    fn pointer(&mut self, buttons: u8, x: u16, y: u16) {
+    fn pointer(&mut self, who: u32, buttons: u8, x: u16, y: u16) {
         if self.at != (x, y) {
             self.at = (x, y);
-            act(&format!("move {x} {y}"), None);
+            act(who, &format!("move {x} {y}"), None);
         }
         let changed = self.buttons ^ buttons;
         self.buttons = buttons;
@@ -568,17 +575,17 @@ impl<S: Stream> Viewer<S> {
                 false => {}
                 true if what.contains("wheel") => {
                     if down {
-                        act(what, None);
+                        act(who, what, None);
                     }
                 }
-                true => act(&format!("button {what}"), Some(down)),
+                true => act(who, &format!("button {what}"), Some(down)),
             }
         }
     }
 
     fn serve(&mut self) -> Result<()> {
         self.greet()?;
-        let Some(_looking) = Looking::new() else { return Err(bad("there are too many")) };
+        let Some(looking) = Looking::new() else { return Err(bad("there are too many")) };
         let mut screen = None;
         let mut last = vec![0; SIZE];
         // What it waits for, and where it has to get what has not changed too.
@@ -607,9 +614,9 @@ impl<S: Stream> Viewer<S> {
                             anew = of.or(anew);
                         }
                     }
-                    Said::Key { down, code: Some(c) } => act(&format!("key {c:x}"), Some(down)),
+                    Said::Key { down, code: Some(c) } => act(looking.0, &format!("key {c:x}"), Some(down)),
                     Said::Key { .. } | Said::Text => {}
-                    Said::Pointer { buttons, x, y } => self.pointer(buttons, x, y),
+                    Said::Pointer { buttons, x, y } => self.pointer(looking.0, buttons, x, y),
                 }
             }
             screen = screen.or_else(Screen::new);
@@ -790,6 +797,19 @@ mod tests {
             }
         }
         assert_eq!([b'1', b'=', b'p', b'}', b'~', b'|', b'?'].map(|c| scan_code(c.into())), [2, 13, 25, 27, 0x29, 0x2B, 0x35].map(Some));
+    }
+
+    #[test]
+    fn a_key_is_down_once_and_up_when_nobody_holds_it() {
+        let mut down = vec![];
+        let mut go = |who, what, how| changes(&mut down, who, what, how);
+        assert!(!go(1, "key 1e", false));
+        assert!(go(1, "key 1e", true));
+        assert!(!go(1, "key 1e", true));
+        assert!(!go(2, "key 1e", true) && go(2, "key 1f", true));
+        assert!(!go(1, "key 1e", false));
+        assert!(go(2, "key 1e", false) && go(2, "key 1f", false));
+        assert!(down.is_empty());
     }
 
     #[test]

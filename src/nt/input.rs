@@ -4,6 +4,7 @@
 //!
 //! Whatever has events, a script, a device of the host or a window, gives them to `push`, from
 //! any host thread. Nobody looks for them in between: a reader sleeps, or has a request here.
+//! A key that is held repeats here, so a source says only when it goes down and up.
 //!
 //! Lock order: the object tables, then a device.
 use super::{
@@ -24,9 +25,9 @@ use std::{
     os::unix::fs::FileTypeExt,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,7 +76,7 @@ const TILT: u16 = 0x800;
 /// Something a person did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
-    /// A scan code of set 1, and flags. A key that is held down repeats: the source does that.
+    /// A scan code of set 1, and flags.
     Key { code: u16, flags: u16 },
     /// With `ABSOLUTE`, x and y go from 0 to 65535 across the screen; else they are steps.
     Mouse { flags: u16, buttons: u16, data: i16, x: i32, y: i32 },
@@ -127,15 +128,44 @@ impl Event {
 /// As many as the class drivers keep; what comes when nobody has read those is lost.
 const ROOM: usize = 100;
 
+/// How fast a key repeats: how often a second, and after how many milliseconds it begins.
+#[derive(Clone, Copy)]
+struct Speed {
+    rate: u16,
+    delay: u16,
+}
+const SLOWEST: Speed = Speed { rate: 2, delay: 1000 };
+const FASTEST: Speed = Speed { rate: 30, delay: 250 };
+impl Default for Speed {
+    /// What a keyboard does that nobody has told anything.
+    fn default() -> Self {
+        FASTEST
+    }
+}
+impl Speed {
+    fn delay(self) -> Duration {
+        Duration::from_millis(self.delay.clamp(FASTEST.delay, SLOWEST.delay).into())
+    }
+    fn period(self) -> Duration {
+        Duration::from_secs(1) / u32::from(self.rate.clamp(SLOWEST.rate, FASTEST.rate))
+    }
+}
+
 #[derive(Default)]
 struct State {
     events: VecDeque<Event>,
     /// Those who may read, in the order they came: their number and their session.
     readers: Vec<(u64, u32)>,
     waiting: Vec<(u64, Arc<Request>)>,
-    /// Indicators of the keyboard; delay and rate at which it would repeat.
+    /// Indicators of the keyboard.
     lights: u16,
-    repeat: [u16; 2],
+    speed: Speed,
+    /// The key that repeats, and when it does so next.
+    held: Option<(Event, Instant)>,
+    /// The last code was the first one of the pause key, which does not repeat.
+    pause: bool,
+    /// Until when `repeat` sleeps, if it does not sleep until it is called.
+    alarm: Option<Instant>,
 }
 
 impl State {
@@ -154,6 +184,35 @@ impl State {
         } else if self.events.len() < ROOM {
             self.events.push_back(e);
         }
+    }
+    /// Notes which key repeats now: the last one that went down, until it goes up. True if `repeat`
+    /// has to be called.
+    fn hold(&mut self, e: Event, now: Instant) -> bool {
+        let Event::Key { code, flags } = e else { return false };
+        let second = std::mem::replace(&mut self.pause, flags & (E1 | BREAK) == E1);
+        if flags & BREAK != 0 {
+            let key = Event::Key { code, flags: flags & !BREAK };
+            self.held = self.held.filter(|h| h.0 != key);
+            return false;
+        }
+        let due = now + self.speed.delay();
+        self.held = (!second && !self.pause).then_some((e, due));
+        self.held.is_some() && self.alarm.is_none_or(|a| a > due)
+    }
+    /// Repeats the key if it is time to. Returns when it is next.
+    fn repeat(&mut self, now: Instant) -> Option<Instant> {
+        if let Some((e, due)) = self.held
+            && due <= now
+        {
+            // Not before the last one was read: else they still come when the key is up.
+            if self.events.back() != Some(&e) {
+                self.add(e);
+            }
+            let next = due + self.speed.period();
+            self.held = Some((e, if next > now { next } else { now + self.speed.period() }));
+        }
+        self.alarm = self.held.map(|h| h.1);
+        self.alarm
     }
     fn serve(&mut self, kind: Kind, console: u32) -> Vec<Arc<Request>> {
         let mut done = vec![];
@@ -176,6 +235,9 @@ pub struct Input {
     next: AtomicU64,
     /// Rings when somebody waits for events.
     bell: Bell,
+    /// Rings for the thread that repeats keys, which is there from the first key on.
+    held: Bell,
+    repeats: AtomicBool,
     /// The DEVICE_OBJECTs, which files of drivers lead to.
     pub objects: [AtomicU64; 2],
 }
@@ -191,12 +253,32 @@ fn console() -> u32 {
 pub fn push(e: Event) {
     let kind = e.kind();
     note!("input: {e:?}");
-    let done = {
+    let (call, done) = {
         let mut s = state(kind).lock();
         s.add(e);
-        s.serve(kind, console())
+        (s.hold(e, Instant::now()), s.serve(kind, console()))
     };
     io::finish(done);
+    if call {
+        let input = &kernel().input;
+        input.held.ring();
+        if !input.repeats.swap(true, AcqRel) && !host_thread(1 << 20, repeat) {
+            gap!("there is no thread to repeat keys");
+        }
+    }
+}
+/// Repeats keys. It sleeps for as long as none is held.
+fn repeat() {
+    let bell = &kernel().input.held;
+    loop {
+        let n = bell.count();
+        let (next, done) = {
+            let mut s = state(Kind::Keyboard).lock();
+            (s.repeat(Instant::now()), s.serve(Kind::Keyboard, console()))
+        };
+        io::finish(done);
+        bell.sleep(n, next);
+    }
 }
 
 /// An open file of a device.
@@ -330,10 +412,12 @@ pub fn answer(kind: Kind, code: u32, input: &[u8]) -> Result<Vec<u8>> {
         (Kind::Keyboard, ATTRIBUTES) => {
             // An enhanced keyboard: type and subtype, scan codes of set 1, keys for functions,
             // lights, keys, queue; and the limits for repetition: unit, rate, delay.
-            b.b(4).b(0).w(1).w(12).w(3).w(104).w(0).d(ROOM as u32).w(0).w(2).w(250).w(0).w(30).w(1000).0
+            b.b(4).b(0).w(1).w(12).w(3).w(104).w(0).d(ROOM as u32).w(0).w(SLOWEST.rate).w(FASTEST.delay).w(0).w(FASTEST.rate).w(SLOWEST.delay).0
         }
         (Kind::Keyboard, SET_REPEAT) => {
-            state(kind).lock().repeat = [word(1)?, word(2)?];
+            let speed = Speed { rate: word(1)?, delay: word(2)? };
+            note!("keys repeat {} times a second after {} ms", speed.rate, speed.delay);
+            state(kind).lock().speed = speed;
             vec![]
         }
         (Kind::Keyboard, SET_LIGHTS) => {
@@ -343,7 +427,7 @@ pub fn answer(kind: Kind, code: u32, input: &[u8]) -> Result<Vec<u8>> {
             vec![]
         }
         (Kind::Keyboard, REPEAT) => {
-            let [rate, delay] = state(kind).lock().repeat;
+            let Speed { rate, delay } = state(kind).lock().speed;
             b.w(0).w(rate).w(delay).0
         }
         (Kind::Keyboard, LIGHTS) => b.w(0).w(state(kind).lock().lights).0,
@@ -448,6 +532,8 @@ fn follow(path: &str) -> std::io::Result<()> {
                 Err(why) => say!("wkernel: input, line {}: {why}: {line}", i + 1),
             }
         }
+        // Nobody is there any more to say that a key goes up.
+        state(Kind::Keyboard).lock().held = None;
         if !again {
             return Ok(());
         }
@@ -555,6 +641,57 @@ mod tests {
         // Only whole records.
         assert_eq!(s.take(Kind::Mouse, 24 * 3 + 23).len(), 24 * 3);
         assert_eq!(s.events.len(), ROOM - 3);
+    }
+
+    #[test]
+    fn a_key_repeats_while_it_is_held() {
+        let (mut s, start) = (State { speed: Speed { rate: 10, delay: 500 }, ..Default::default() }, Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        // Each line at its time; then how often a reader gets a key until the next one.
+        let mut run = |line: &str, from: u64, to: u64| {
+            s.hold(event(line), at(from));
+            let mut got = vec![];
+            for t in from..to {
+                s.repeat(at(t));
+                got.extend(s.events.drain(..).map(|e| (t, e)));
+            }
+            got
+        };
+        let (a, b) = (event("key 1e down"), event("key e048 down"));
+        assert_eq!(run("key 1e down", 0, 750), [(500, a), (600, a), (700, a)]);
+        // The last one that went down counts, whatever goes up besides.
+        assert_eq!(run("key e048 down", 750, 1300), [(1250, b)]);
+        assert_eq!(run("key 1e up", 1300, 1400), [(1350, b)]);
+        assert_eq!(run("key 48 up", 1400, 1500), [(1450, b)]);
+        assert_eq!(run("key e048 up", 1500, 5000), []);
+        for l in ["key e11d down", "key 45 down", "key e11d up", "key 45 up"] {
+            assert_eq!(run(l, 5000, 7000), [], "{l}");
+        }
+        assert_eq!(run("key 45 down", 7000, 7501).len(), 1);
+    }
+
+    #[test]
+    fn repeats_do_not_pile_up_and_nothing_wakes_without_a_key() {
+        let (mut s, start) = (State::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(s.repeat(at(0)), None);
+        assert!(s.hold(event("key 1e down"), at(0)));
+        assert_eq!(s.repeat(at(0)), Some(at(250)));
+        // It sleeps less than that already.
+        assert!(!s.hold(event("key 1f down"), at(10)));
+        for t in 250..2000 {
+            s.repeat(at(t));
+        }
+        assert_eq!(s.events.len(), 1);
+        // After a long time there is one and not all that were missed.
+        s.events.clear();
+        s.repeat(at(60000));
+        assert_eq!((s.repeat(at(60000)) >= Some(at(60000)), s.events.len()), (true, 1));
+        assert!(!s.hold(event("key 1f up"), at(60001)));
+        assert_eq!(s.repeat(at(60001)), None);
+        // What is out of range is the nearest that a keyboard can do.
+        let speed = Speed { rate: 0, delay: 1 };
+        assert_eq!((speed.period(), speed.delay()), (Duration::from_millis(500), Duration::from_millis(250)));
     }
 
     #[test]

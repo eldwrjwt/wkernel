@@ -183,6 +183,8 @@ fn run(place: &str) -> Result<()> {
                             input.key(DELETE, true);
                             input.key(DELETE, false);
                         }
+                        // The system at the other end repeats keys as it is set there.
+                        _ if repeat => {}
                         _ => _ = keys::code(at as i32).map(|c| input.key(c, true)),
                     }
                 }

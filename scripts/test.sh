@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds everything and runs the tests: $1 is a directory with Nano Server for this processor as drive C:, $2 a new
-# directory for what is built, and $3, if given, one with Server Core, for devices, sessions, states and
+# directory for what is built, and $3, if given, one with Server Core, for devices, sessions, states, keys and
 # 32-bit programs.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); nano=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); core=${3:+$(realpath "$3")}
@@ -13,7 +13,7 @@ for t in tokens unwind access names sandbox files ends; do scripts/pipes.sh $exe
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
   for t in jobs queries calls devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks rest alerts ending hives firmware disk sums sockets; do echo "$t $nano"; done
-  [ -z "$core" ] || for t in devices sessions states; do echo "$t $core"; done
+  [ -z "$core" ] || for t in devices sessions states keys; do echo "$t $core"; done
   # Nano Server has no 32-bit part, and Server Core may be without.
   if [ -e "$core/Windows/SysWOW64/ntdll.dll" ]; then echo "narrow $core"
   else echo "narrow: skipped, no Server Core with SysWOW64 was given" >&2; fi
