@@ -745,6 +745,12 @@ wk_test_end:
             let from = wk_test_stub as *const () as usize;
             let len = wk_test_end as *const () as usize - from;
             std::ptr::copy_nonoverlapping(from as *const u8, code, len);
+            if !keys {
+                // `rdpkru` is not there on every processor: `xor eax, eax` and `nop`.
+                let all = std::slice::from_raw_parts_mut(code, len);
+                let at = all.windows(3).position(|w| w == [0x0F, 0x01, 0xEE]).unwrap();
+                all[at..at + 3].copy_from_slice(&[0x31, 0xC0, 0x90]);
+            }
             if !rewrite(std::slice::from_raw_parts_mut(code, len.next_multiple_of(64)), &mut []) {
                 _exit(3);
             }
