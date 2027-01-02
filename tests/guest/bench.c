@@ -165,6 +165,8 @@ void start(PEB *p) {
   IOSB io;
   H file;
   long long zero = 0;
+  TIMES("NtOpenFile for attributes, NtClose", N / 10, (MUST(NtOpenFile(&file, 0x100080, &a, &io, 7, 0x20)), NtClose(file)));
+  TIMES("NtOpenFile to read, NtClose", N / 10, (MUST(NtOpenFile(&file, 0x80100000, &a, &io, 7, 0x20)), NtClose(file)));
   MUST(NtOpenFile(&file, 0x80100000, &a, &io, 7, 0x20));
   TIME("NtReadFile, 64 bytes", NtReadFile(file, 0, 0, 0, &io, page, 64, &zero, 0));
   TIME("NtReadFile, 4 KiB", NtReadFile(file, 0, 0, 0, &io, page, 4096, &zero, 0));

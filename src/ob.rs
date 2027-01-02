@@ -140,11 +140,13 @@ pub struct File {
     pub listing: crate::lock::Mutex<Option<(Vec<String>, usize)>>,
     /// Whether changes in the directory are of interest to who opened it.
     pub watcher: crate::lock::Mutex<Option<Arc<crate::nt::watch::Watcher>>>,
-    /// Why it is to be deleted with the last handle, if it is.
+    /// How it goes if it is deleted, as far as that is a matter of this handle.
     pub doomed: std::sync::atomic::AtomicU8,
     /// Set if it is open for writing.
     pub writer: Option<Arc<crate::nt::section::Writer>>,
     /// Released when the last handle to the file closes.
+    /// That is done with the tables locked, so nothing that takes them may run under this lock, nor
+    /// anything slow: only a look or a mark at a time.
     pub share: crate::lock::Mutex<Option<crate::nt::file::Share>>,
     pub io: Io,
 }

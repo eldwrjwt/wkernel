@@ -17,9 +17,10 @@ use crate::{
     vm,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::CString,
     fs::Metadata,
+    hash::{Hash, Hasher},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -170,6 +171,7 @@ fn by_name(oa: u64) -> Result<(Metadata, u32)> {
     let path = fs::by_letter(Attributes::read(oa).full()?.ok_or(OBJECT_NAME_INVALID)?);
     note!("path {path}");
     let (host, m) = fs::stat(&path)?;
+    kernel().shares.check(&host, m.as_ref().ok())?;
     let m = m.map_err(from_host)?;
     let attributes = shown(&m, catalog::of(&host, &m));
     Ok((m, attributes))
@@ -201,11 +203,45 @@ struct ShareEntry {
     shared_read: u32,
     shared_write: u32,
     shared_delete: u32,
+    /// Those that it is open by.
+    names: Vec<Name>,
 }
 
-/// Active NT share-access counts keyed by host `(dev, ino)`.
+/// A name of a file, as its hash. It may be marked to be deleted: then nobody else opens it, and it
+/// goes with the last that has the file open by it.
+struct Name {
+    hash: u64,
+    open: u32,
+    doomed: bool,
+}
+
+/// The files that are open, by `(dev, ino)` of the host.
 #[derive(Default)]
-pub struct Shares(HashMap<Key, ShareEntry>);
+pub struct Shares {
+    files: Mutex<HashMap<Key, ShareEntry>>,
+    /// How many names are marked.
+    doomed: AtomicU32,
+}
+
+fn hash(name: &Path) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    name.as_os_str().as_bytes().hash(&mut h);
+    h.finish()
+}
+
+impl Shares {
+    /// Whether a file, or the directory it would be in, is marked to be deleted.
+    fn check(&self, name: &Path, m: Option<&Metadata>) -> Result<()> {
+        if self.doomed.load(Acquire) == 0 {
+            return Ok(());
+        }
+        let up = || name.parent().and_then(|up| Some((up, up.metadata().ok()?)));
+        let Some((name, m)) = m.map(|m| (name, m.clone())).or_else(up) else { return Ok(()) };
+        let (files, name) = (self.files.lock(), hash(name));
+        let marked = files.get(&(m.dev(), m.ino())).is_some_and(|e| e.names.iter().any(|n| n.doomed && n.hash == name));
+        if marked { Err(DELETE_PENDING) } else { Ok(()) }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ShareMask {
@@ -238,9 +274,12 @@ impl ShareMask {
 
 /// Held while a file handle stays open; dropping it removes its share counts.
 pub struct Share {
-    shares: &'static Mutex<Shares>,
+    shares: &'static Shares,
     key: Key,
-    mask: ShareMask,
+    /// None if it reads and writes only attributes, which hinders nobody.
+    mask: Option<ShareMask>,
+    /// Which of the names it is open by.
+    name: usize,
 }
 
 impl Share {
@@ -248,46 +287,103 @@ impl Share {
         self.key == (m.dev(), m.ino())
     }
 
-    fn acquire(shares: &'static Mutex<Shares>, m: &Metadata, mask: ShareMask) -> Result<Share> {
-        let key = (m.dev(), m.ino());
-        let mut all = shares.lock();
-        if let Some(e) = all.0.get(&key)
-            && e.open > 0
-            && ((mask.read && e.shared_read < e.open)
-                || (mask.write && e.shared_write < e.open)
-                || (mask.delete && e.shared_delete < e.open)
-                || (!mask.sr && e.readers > 0)
-                || (!mask.sw && e.writers > 0)
-                || (!mask.sd && e.deleters > 0))
-        {
-            return Err(SHARING_VIOLATION);
+    fn acquire(shares: &'static Shares, m: &Metadata, name: &Path, mask: Option<ShareMask>) -> Result<Share> {
+        let (key, hash) = ((m.dev(), m.ino()), hash(name));
+        let mut all = shares.files.lock();
+        if let Some(e) = all.get(&key) {
+            if e.names.iter().any(|n| n.doomed && n.hash == hash) {
+                return Err(DELETE_PENDING);
+            }
+            if let Some(mask) = mask
+                && e.open > 0
+                && ((mask.read && e.shared_read < e.open)
+                    || (mask.write && e.shared_write < e.open)
+                    || (mask.delete && e.shared_delete < e.open)
+                    || (!mask.sr && e.readers > 0)
+                    || (!mask.sw && e.writers > 0)
+                    || (!mask.sd && e.deleters > 0))
+            {
+                return Err(SHARING_VIOLATION);
+            }
         }
-        let e = all.0.entry(key).or_default();
-        e.open += 1;
-        e.readers += u32::from(mask.read);
-        e.writers += u32::from(mask.write);
-        e.deleters += u32::from(mask.delete);
-        e.shared_read += u32::from(mask.sr);
-        e.shared_write += u32::from(mask.sw);
-        e.shared_delete += u32::from(mask.sd);
-        Ok(Share { shares, key, mask })
+        let e = all.entry(key).or_default();
+        if let Some(mask) = mask {
+            e.open += 1;
+            e.readers += u32::from(mask.read);
+            e.writers += u32::from(mask.write);
+            e.deleters += u32::from(mask.delete);
+            e.shared_read += u32::from(mask.sr);
+            e.shared_write += u32::from(mask.sw);
+            e.shared_delete += u32::from(mask.sd);
+        }
+        let name = e.names.iter().position(|n| n.hash == hash).or_else(|| e.names.iter().position(|n| n.open == 0));
+        let name = name.unwrap_or(e.names.len());
+        match e.names.get_mut(name) {
+            Some(n) => *n = Name { hash, open: n.open + 1, ..*n },
+            None => e.names.push(Name { hash, open: 1, doomed: false }),
+        }
+        Ok(Share { shares, key, mask, name })
+    }
+
+    /// What `f` makes of the name. It may be there twice, if somebody opened the file by its new name
+    /// while it was renamed.
+    fn with<R>(&self, f: impl FnOnce(&mut [&mut Name]) -> R) -> R {
+        let mut all = self.shares.files.lock();
+        let names = &mut all.get_mut(&self.key).expect("open files are listed").names;
+        let hash = names[self.name].hash;
+        f(&mut names.iter_mut().filter(|n| n.hash == hash).collect::<Vec<_>>())
+    }
+
+    fn doom(&self, on: bool) {
+        self.with(|names| {
+            for n in names.iter_mut().filter(|n| n.doomed != on) {
+                n.doomed = on;
+                if on { self.shares.doomed.fetch_add(1, Release) } else { self.shares.doomed.fetch_sub(1, Release) };
+            }
+        });
+    }
+
+    fn is_doomed(&self) -> bool {
+        self.with(|names| names.iter().any(|n| n.doomed))
+    }
+
+    fn rename(&self, to: &Path) {
+        let mut all = self.shares.files.lock();
+        all.get_mut(&self.key).expect("open files are listed").names[self.name].hash = hash(to);
+    }
+
+    /// How many names of the file are marked.
+    fn marked(&self) -> u32 {
+        let all = self.shares.files.lock();
+        let marked = all.get(&self.key).map(|e| e.names.iter().filter(|n| n.doomed).map(|n| n.hash).collect::<HashSet<_>>());
+        marked.map_or(0, |m| m.len() as u32)
+    }
+
+    /// Whether the name is to go now that this one closes it: with the last, or at once.
+    fn goes(&self, at_once: bool) -> bool {
+        self.with(|names| names.iter().any(|n| n.doomed) && (at_once || names.iter().map(|n| n.open).sum::<u32>() == 1))
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
-        let mut all = self.shares.lock();
-        if let Some(e) = all.0.get_mut(&self.key) {
+        if self.goes(false) {
+            self.doom(false);
+        }
+        let mut all = self.shares.files.lock();
+        let Some(e) = all.get_mut(&self.key) else { return };
+        e.names[self.name].open -= 1;
+        if let Some(mask) = self.mask {
             e.open -= 1;
-            e.readers -= u32::from(self.mask.read);
-            e.writers -= u32::from(self.mask.write);
-            e.deleters -= u32::from(self.mask.delete);
-            e.shared_read -= u32::from(self.mask.sr);
-            e.shared_write -= u32::from(self.mask.sw);
-            e.shared_delete -= u32::from(self.mask.sd);
-            if e.open == 0 {
-                all.0.remove(&self.key);
-            }
+            e.readers -= u32::from(mask.read);
+            e.writers -= u32::from(mask.write);
+            e.deleters -= u32::from(mask.delete);
+            e.shared_read -= u32::from(mask.sr);
+            e.shared_write -= u32::from(mask.sw);
+            e.shared_delete -= u32::from(mask.sd);
+        }
+        if e.names.iter().all(|n| n.open == 0) {
+            all.remove(&self.key);
         }
     }
 }
@@ -337,6 +433,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     let before = before.ok();
     let attributes = before.as_ref().filter(|_| dev.is_none()).map_or(0, |m| catalog::of(&host, m));
     if dev.is_none() {
+        kernel().shares.check(&host, before.as_ref())?;
         let trailing = path.ends_with('\\') && before.is_none() && options & 1 == 0;
         match &before {
             _ if trailing => return Err(OBJECT_NAME_INVALID),
@@ -374,11 +471,9 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         return Err(CANNOT_DELETE);
     }
     let share_bits = access | if options & DELETE_ON_CLOSE != 0 { 0x1_0000 } else { 0 };
-    let mask = dev.is_none().then(|| ShareMask::from(share_bits, share_access)).flatten();
-    let mut share_guard = None;
-    if let (Some(m), Some(mask)) = (before.as_ref(), mask) {
-        share_guard = Some(Share::acquire(&kernel().shares, m, mask)?);
-    }
+    let mask = ShareMask::from(share_bits, share_access);
+    let share = |m: &Metadata| Share::acquire(&kernel().shares, m, &host, mask);
+    let mut share_guard = before.as_ref().filter(|_| dev.is_none()).map(share).transpose()?;
     let mut flags = match () {
         _ if dir => libc::O_RDONLY | libc::O_DIRECTORY,
         _ if write || maximum => libc::O_RDWR,
@@ -425,11 +520,11 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         return Err(host_error());
     }
     let fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    if let Some(mask) = mask {
+    if dev.is_none() && (mask.is_some() || before.is_none()) {
         let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
         if share_guard.as_ref().is_none_or(|s| !s.is_for(&m)) {
             drop(share_guard.take());
-            share_guard = Some(Share::acquire(&kernel().shares, &m, mask)?);
+            share_guard = Some(share(&m)?);
         }
     }
     if writes(flags) {
@@ -826,27 +921,38 @@ pub fn has_locks() -> bool {
 pub fn closed(t: &mut ob::Tables, f: &File) {
     let done = kernel().file_locks.unlock_all(f as *const File as usize, None);
     done.iter().for_each(|r| io::finish_in(t, r));
-    f.share.lock().take();
+    let share = f.share.lock().take();
     watch::closed(t, f);
-    if f.doomed.load(Relaxed) != 0 && let Ok(name) = remove(f) {
+    let Some(share) = share else { return };
+    let how = f.doomed.load(Relaxed);
+    if how & ON_CLOSE != 0 {
+        share.doom(true);
+    }
+    if !share.goes(how & POSIX != 0) {
+        return;
+    }
+    if let Ok(name) = remove(f) {
         let done = watch::changed(watch::REMOVED, f.dir, &name);
         done.iter().for_each(|r| io::finish_in(t, r));
     }
+    // Not before: until the name is gone nobody may open it.
+    share.doom(false);
 }
 
-/// Why a file goes with its last handle: somebody asked for it, or it was opened that way.
-const ASKED: u8 = 1;
+/// How a file goes that is deleted: when this handle closes, or others have it open no longer; and
+/// whether it is marked only then, as it was opened that way.
+const POSIX: u8 = 2;
 const ON_CLOSE: u8 = 8;
 
-/// What is to become of a file with its last handle, from the flags of a request (DELETE and
-/// ON_CLOSE). Each of the two reasons is taken back on its own.
+/// What the flags of a request (DELETE, POSIX and ON_CLOSE) make of this for a handle. Each of the
+/// two reasons to delete a file is taken back on its own.
 fn doom(was: u8, flags: u8) -> Result<u8> {
-    let bit = if flags & ON_CLOSE != 0 { ON_CLOSE } else { ASKED };
-    match flags & 1 {
+    match flags & (1 | ON_CLOSE) {
         // Only who opened it that way has this to change.
-        _ if bit & !was & ON_CLOSE != 0 => Err(NOT_SUPPORTED),
-        0 => Ok(was & !bit),
-        _ => Ok(was | bit),
+        ON_CLOSE.. if was & ON_CLOSE == 0 => Err(NOT_SUPPORTED),
+        ON_CLOSE => Ok(was & !ON_CLOSE),
+        0 => Ok(was & !POSIX),
+        _ => Ok(was | flags & POSIX),
     }
 }
 
@@ -927,9 +1033,12 @@ fn basic(m: &Metadata, attributes: u32) -> Blob {
     times(m).into_iter().fold(Blob::default(), Blob::q).d(attributes).d(0)
 }
 
-fn standard(m: &Metadata) -> Blob {
+fn standard(f: &File, m: &Metadata) -> Blob {
     let (alloc, size) = sizes(m);
-    Blob::default().q(alloc).q(size).d(m.nlink() as u32).b(0).b(m.is_dir().into()).w(0)
+    let (marked, doomed) = f.share.lock().as_ref().map_or((0, false), |s| (s.marked(), s.is_doomed()));
+    // The links of directories of the host are others.
+    let links = if m.is_dir() { m.nlink().min(1) } else { m.nlink() } as u32;
+    Blob::default().q(alloc).q(size).d(links.saturating_sub(marked)).b((doomed || links == 0).into()).b(m.is_dir().into()).w(0)
 }
 
 fn network(m: &Metadata, attributes: u32) -> Blob {
@@ -979,7 +1088,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
     let b = Blob::default();
     let (b, partial) = match class {
         4 => (basic(&m, attributes()), false),
-        5 => (standard(&m), false),
+        5 => (standard(&f, &m), false),
         6 => (b.q(m.ino()), false),
         7 => (b.d(0), false),
         8 => (b.d(0x1F_01FF), false),
@@ -989,7 +1098,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
         17 => (b.d(0), false),
         18 => {
             let mut b = basic(&m, attributes());
-            b.0.extend(standard(&m).0);
+            b.0.extend(standard(&f, &m).0);
             (named(b.q(m.ino()).d(0).d(0x1F_01FF).q(*pos).d(0x20).d(0)), true)
         }
         // Not compressed.
@@ -1097,6 +1206,10 @@ fn set(cx: &mut Cx) -> Result<Status> {
             };
             let host = from_host;
             let (from, to) = (current(&f).map_err(host)?, fs::resolve(&to)?);
+            if f.share.lock().as_ref().is_some_and(Share::is_doomed) {
+                return Err(ACCESS_DENIED);
+            }
+            kernel().shares.check(&to, to.symlink_metadata().ok().as_ref())?;
             if link && f.dir {
                 return Err(FILE_IS_A_DIRECTORY);
             }
@@ -1127,6 +1240,9 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 }
                 catalog::moves(&from, &to).map_err(host)?;
                 std::fs::rename(&from, &to).map_err(host)?;
+                if let Some(s) = f.share.lock().as_ref() {
+                    s.rename(&to);
+                }
                 if from.parent() == to.parent() {
                     watch::report(watch::OLD_NAME, f.dir, &from);
                     watch::report(watch::NEW_NAME, f.dir, &to);
@@ -1144,20 +1260,24 @@ fn set(cx: &mut Cx) -> Result<Status> {
             if flags & 1 != 0 && flags & IGNORE_READ_ONLY == 0 && attributes_of(&f, &stat(&f)?) & catalog::READ_ONLY != 0 {
                 return Err(CANNOT_DELETE);
             }
-            let now = doom(f.doomed.load(Relaxed), flags)?;
+            let how = doom(f.doomed.load(Relaxed), flags)?;
+            let marks = flags & (1 | ON_CLOSE) == 1;
             // One that goes from its directory at once may live on in memory, if that is fine.
-            const POSIX: u8 = 2;
             const CHECK_IMAGES: u8 = 4;
             let may_live = flags & POSIX != 0 && flags & CHECK_IMAGES == 0;
-            if now & ASKED != 0 && !f.dir && !may_live && super::section::is_mapped(&stat(&f)?) {
+            if marks && !f.dir && !may_live && super::section::is_mapped(&stat(&f)?) {
                 return Err(CANNOT_DELETE);
             }
-            if now & ASKED != 0 && f.dir {
+            if marks && f.dir {
                 if current(&f).and_then(std::fs::read_dir).map_err(from_host)?.next().is_some() {
                     return Err(DIRECTORY_NOT_EMPTY);
                 }
             }
-            f.doomed.store(now, Relaxed);
+            f.doomed.store(how, Relaxed);
+            if flags & ON_CLOSE == 0 {
+                // Another thread may have closed the handle by now.
+                f.share.lock().as_ref().ok_or(INVALID_DEVICE_REQUEST)?.doom(marks);
+            }
         }
         14 => *f.pos.lock() = unsafe { vm::read(buf) },
         // The blocks are the host's affair, but what has none ends there.
@@ -1459,11 +1579,10 @@ fn control(cx: &mut Cx) -> Result<Status> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ASKED, ByteLock, DELETE_ON_CLOSE, FileLocks, Locked, ON_CLOSE, Share, ShareMask, Shares, allowed, doom, fits, is_volume, pages,
+        ByteLock, DELETE_ON_CLOSE, FileLocks, Locked, ON_CLOSE, POSIX, Share, ShareMask, Shares, allowed, doom, fits, is_volume, pages,
     };
     use crate::{
         catalog::{HIDDEN, READ_ONLY},
-        lock::Mutex,
         status::*,
     };
     #[test]
@@ -1478,13 +1597,11 @@ mod tests {
 
     #[test]
     fn a_deletion_is_taken_back_by_the_way_it_was_asked_for() {
-        assert_eq!(doom(0, 1), Ok(ASKED));
-        assert_eq!(doom(ASKED, 0), Ok(0));
-        assert_eq!(doom(ON_CLOSE, 0), Ok(ON_CLOSE));
+        assert_eq!((doom(0, 1), doom(ON_CLOSE, 0)), (Ok(0), Ok(ON_CLOSE)));
         // With POSIX semantics and no regard to the read-only attribute.
-        assert_eq!(doom(0, 0x13), Ok(ASKED));
-        assert_eq!(doom(ON_CLOSE | ASKED, ON_CLOSE), Ok(ASKED));
-        assert_eq!(doom(0, ON_CLOSE | 1), Err(crate::status::NOT_SUPPORTED));
+        assert_eq!((doom(0, 0x13), doom(POSIX, 0)), (Ok(POSIX), Ok(0)));
+        assert_eq!(doom(ON_CLOSE | POSIX, ON_CLOSE), Ok(POSIX));
+        assert_eq!(doom(0, ON_CLOSE | 1), Err(NOT_SUPPORTED));
     }
 
     #[test]
@@ -1541,10 +1658,11 @@ mod tests {
     }
     #[test]
     fn share_access_rules() {
-        let shares: &'static Mutex<Shares> = Box::leak(Box::default());
+        let shares: &'static Shares = Box::leak(Box::default());
         let path = std::env::temp_dir().join(format!("wkernel-share-test-{}", std::process::id()));
         let f = std::fs::File::create(&path).unwrap();
         let m = f.metadata().unwrap();
+        let open = |mask| Share::acquire(shares, &m, &path, Some(mask));
         let rw_excl = ShareMask::from(0xC000_0000, 0).unwrap();
         let del_all = ShareMask::from(0x1_0000, 7).unwrap();
         let r_only = ShareMask::from(0x8000_0000, 1).unwrap();
@@ -1556,34 +1674,68 @@ mod tests {
         assert!(ShareMask::from(0x80, 0).is_none());
 
         // Exclusive RW (share=0) blocks DELETE (share=7) and concurrent read/write.
-        let s = Share::acquire(shares, &m, rw_excl).unwrap();
-        assert_eq!(Share::acquire(shares, &m, del_all).err(), Some(SHARING_VIOLATION));
-        assert_eq!(Share::acquire(shares, &m, r_only).err(), Some(SHARING_VIOLATION));
-        assert_eq!(Share::acquire(shares, &m, w_sr).err(), Some(SHARING_VIOLATION));
+        let s = open(rw_excl).unwrap();
+        assert_eq!(open(del_all).err(), Some(SHARING_VIOLATION));
+        assert_eq!(open(r_only).err(), Some(SHARING_VIOLATION));
+        assert_eq!(open(w_sr).err(), Some(SHARING_VIOLATION));
         drop(s);
-        assert!(shares.lock().0.is_empty());
+        assert!(shares.files.lock().is_empty());
 
         // Dropping Share allows subsequent exclusive/delete opens and cleans up the entry.
-        let d = Share::acquire(shares, &m, del_all).unwrap();
+        let d = open(del_all).unwrap();
         drop(d);
-        assert!(shares.lock().0.is_empty());
+        assert!(shares.files.lock().is_empty());
 
         // FILE_SHARE_READ allows concurrent readers and blocks writers/deleters.
-        let r1 = Share::acquire(shares, &m, r_only).unwrap();
-        let r2 = Share::acquire(shares, &m, r_only).unwrap();
-        assert_eq!(Share::acquire(shares, &m, w_sr).err(), Some(SHARING_VIOLATION));
-        assert_eq!(Share::acquire(shares, &m, del_all).err(), Some(SHARING_VIOLATION));
+        let r1 = open(r_only).unwrap();
+        let r2 = open(r_only).unwrap();
+        assert_eq!(open(w_sr).err(), Some(SHARING_VIOLATION));
+        assert_eq!(open(del_all).err(), Some(SHARING_VIOLATION));
         drop((r1, r2));
-        assert!(shares.lock().0.is_empty());
+        assert!(shares.files.lock().is_empty());
 
         // FILE_SHARE_DELETE allows deleter when existing handles share delete and deleter shares read.
-        let r = Share::acquire(shares, &m, r_srd).unwrap();
-        assert_eq!(Share::acquire(shares, &m, r_sd).err(), Some(SHARING_VIOLATION));
-        let d = Share::acquire(shares, &m, del_all).unwrap();
+        let r = open(r_srd).unwrap();
+        assert_eq!(open(r_sd).err(), Some(SHARING_VIOLATION));
+        let d = open(del_all).unwrap();
         drop((r, d));
-        assert!(shares.lock().0.is_empty());
+        assert!(shares.files.lock().is_empty());
 
         let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    fn a_name_goes_with_the_last_who_has_it_open() {
+        let shares: &'static Shares = Box::leak(Box::default());
+        let (one, two) = (std::env::temp_dir(), std::path::Path::new("/two"));
+        let m = one.metadata().unwrap();
+        let open = |name| Share::acquire(shares, &m, name, None);
+        let (a, b, other) = (open(&one).unwrap(), open(&one).unwrap(), open(two).unwrap());
+        a.doom(true);
+        assert!(b.is_doomed() && !other.is_doomed() && b.marked() == 1);
+        assert_eq!((open(&one).err(), shares.check(&one, Some(&m)), shares.check(two, Some(&m))), (Some(DELETE_PENDING), Err(DELETE_PENDING), Ok(())));
+        // What is not there yet, in a directory that goes.
+        assert_eq!(shares.check(&one.join("new"), None), Err(DELETE_PENDING));
+        assert!(!a.goes(false));
+        drop(a);
+        assert!(b.goes(false));
+        b.doom(false);
+        assert!(!b.goes(false));
+        assert_eq!(shares.check(&one, Some(&m)), Ok(()));
+        // At once if it is asked for, whoever has it open.
+        let c = open(&one).unwrap();
+        b.doom(true);
+        assert!(b.goes(true) && !c.goes(false));
+        b.doom(false);
+        // Opened by the new name while it was renamed: one name, for whoever looks.
+        let late = open(two).unwrap();
+        c.rename(two);
+        late.doom(true);
+        assert!(c.is_doomed() && c.marked() == 1 && !c.goes(false));
+        late.doom(false);
+        drop(late);
+        other.doom(true);
+        drop((b, c, other));
+        assert!(shares.files.lock().is_empty() && shares.check(&one, Some(&m)).is_ok());
     }
     #[test]
     fn page_lists() {
