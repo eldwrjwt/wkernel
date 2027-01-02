@@ -357,12 +357,13 @@ pub fn open(cx: &mut Cx, path: &str, options: u32) -> Result<Option<Status>> {
     if !path.eq_ignore_ascii_case(PATH) {
         return Ok(None);
     }
+    let has = super::device_security::admit(path, cx.d(1))?;
     if !allowed() {
         return Err(ACCESS_DENIED);
     }
     let m = Maker { io: Io::new(options), made: Mutex::default(), stays: false.into() };
     let flags = Attributes::read(cx.a(2)).handle();
-    cx.put(0, ob::create_as(Object::Software(m.into()), None, cx.d(1), flags)?.0);
+    cx.put(0, ob::create_as(Object::Software(m.into()), None, has, flags)?.0);
     // FILE_OPENED
     cx.put(3, [0u64, 1]);
     Ok(Some(SUCCESS))

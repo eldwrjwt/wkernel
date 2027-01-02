@@ -6,7 +6,7 @@
 //!
 //! Lock order: the object tables, the clients, then a console.
 use super::{
-    Attributes, Blob, Cx,
+    Attributes, Blob, Cx, device_security,
     io::{self, Call, Device, Io, Request},
     put, reply,
 };
@@ -363,6 +363,7 @@ pub fn open(cx: &mut Cx, options: u32, share: u32, (ea, ea_len): (u64, u32)) -> 
     };
     let access = cx.d(1);
     note!("console {name}, access {access:#x}");
+    let has = if from.is_none() { device_security::admit(&a.name, access)? } else { access };
     let buffer = |kind: u32| {
         let c = match &from {
             Some(e) => e.user()?,
@@ -409,7 +410,7 @@ pub fn open(cx: &mut Cx, options: u32, share: u32, (ea, ea_len): (u64, u32)) -> 
         s.used = true;
     }
     let e = End { console, role, io: Io::new(options) };
-    cx.put(0, ob::create_as(Object::Console(e.into()), None, access, a.handle())?.0);
+    cx.put(0, ob::create_as(Object::Console(e.into()), None, has, a.handle())?.0);
     put(cx.a(3), [0u64, 1]);
     Ok(Some(SUCCESS))
 }

@@ -9,7 +9,7 @@ cargo build; cargo test --workspace
 scripts/guests.sh "$out/guests" $arch "$nano/Windows/System32/ntdll.dll"
 scripts/terminal.sh "$out/terminal" $arch "$nano/Windows/System32"
 scripts/pipes.sh $exe "$out/guests" "$nano"
-for t in tokens unwind access names sandbox files; do scripts/pipes.sh $exe "$out/guests" "$nano" $t; done
+for t in tokens unwind access names sandbox files ends; do scripts/pipes.sh $exe "$out/guests" "$nano" $t; done
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
   for t in jobs queries calls devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks rest alerts ending hives firmware disk sums sockets; do echo "$t $nano"; done

@@ -1,7 +1,7 @@
 //! Files are host files, by descriptor. What the host has no notion of gets a fixed answer:
 //! no alternate streams, no extended attributes.
 use super::{
-    Attributes, Blob, Cx, Handler, afd, condrv, devquery, file_security,
+    Attributes, Blob, Cx, Handler, afd, condrv, device_security, devquery, file_security,
     input,
     io::{self, Call, Device, Request},
     memory::Landing,
@@ -107,7 +107,11 @@ pub const TABLE: &[(&str, Handler)] = &[
         }
     }),
     ("NtDeviceIoControlFile", |cx| {
-        match ob::get(cx.a(0))? {
+        let (object, has) = opened(cx.a(0))?;
+        for right in right::to_control(cx.d(5)) {
+            needs(has, right)?;
+        }
+        match object {
             Object::Console(e) => condrv::control(cx, &e),
             Object::Socket(s) => {
                 let r = afd::control(cx, &s);
@@ -191,6 +195,11 @@ fn device(path: &str) -> Option<&'static str> {
         p if p.starts_with(r"\device\deviceapi\") => Some("/dev/null"),
         _ => None,
     }
+}
+
+/// Whether a device, the disk or a volume was opened, and not a file in one.
+pub fn is_device(f: &File) -> bool {
+    device(&f.path).is_some() || super::disk::is_disk(&f.path) || is_volume(&f.path)
 }
 
 pub(super) fn metadata(host: &Path) -> Result<Metadata> {
@@ -505,7 +514,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         return Ok(s);
     }
     no_transaction()?;
-    let mut access = cx.d(1);
+    let access = cx.d(1);
     let a = Attributes::read(cx.a(2));
     let full = a.full()?.ok_or(OBJECT_NAME_INVALID)?;
     let base = fs::by_letter(a.base(&full).into());
@@ -531,9 +540,6 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     let file = dev.is_none() && !disk;
     // These have a descriptor of their own, and not that of the directory.
     let is_device = dev.is_some() || disk || is_volume(&path);
-    if is_device && dev.is_none() {
-        access = super::disk::admit(access)?;
-    }
     if !is_device {
         if options & DELETE_ON_CLOSE != 0 && spelled("File", access) & (rights::DELETE | MAXIMUM_ALLOWED) == 0 {
             return Err(INVALID_PARAMETER);
@@ -580,7 +586,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     let mut maximum = access & MAXIMUM_ALLOWED != 0;
     let backup = options & BACKUP != 0;
     let mut has = match &before {
-        _ if is_device => spelled("File", access),
+        _ if is_device => device_security::admit(&path, access)?,
         None => file_security::admit_new(&host, dir, access, backup)?,
         Some(m) => {
             let write = access & 0x5000_0006 != 0;
@@ -1670,11 +1676,8 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
 }
 
 fn control(cx: &mut Cx) -> Result<Status> {
-    let (Object::File(f), has) = opened(cx.a(0))? else { return Err(INVALID_DEVICE_REQUEST) };
+    let Object::File(f) = ob::get(cx.a(0))? else { return Err(INVALID_DEVICE_REQUEST) };
     let code = cx.d(5);
-    for right in right::to_control(code) {
-        needs(has, right)?;
-    }
     if f.host.as_os_str() == "/dev/urandom" {
         let (status, n) = super::cng::control(cx)?;
         put(cx.a(4), [u64::from(status), n]);

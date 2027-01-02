@@ -1467,6 +1467,7 @@ pub fn open(cx: &mut Cx, options: u32, (ea, len): (u64, u32)) -> Result<Option<S
     if kernel().net.epoll.load(Acquire) < 0 {
         return Err(OBJECT_NAME_NOT_FOUND);
     }
+    let has = super::device_security::admit(&a.name, cx.d(1))?;
     let kind = if ea != 0 && len >= 0x30 && name == r"\device\afd\endpoint" {
         // The attribute's head and name, flags, a group, then the kind.
         let [f, k, p]: [u32; 3] = unsafe { read(ea + 0x20) };
@@ -1485,7 +1486,7 @@ pub fn open(cx: &mut Cx, options: u32, (ea, len): (u64, u32)) -> Result<Option<S
     };
     let socket = Socket::new(kind, options)?;
     let flags = Attributes::read(cx.a(2)).handle();
-    cx.put(0, ob::create_as(Object::Socket(socket), None, cx.d(1), flags)?.0);
+    cx.put(0, ob::create_as(Object::Socket(socket), None, has, flags)?.0);
     put(cx.a(3), [0u64, 0]);
     Ok(Some(SUCCESS))
 }

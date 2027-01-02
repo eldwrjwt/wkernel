@@ -1,7 +1,7 @@
 //! Security descriptors of objects: what they were made with, what they inherit from the
 //! directory they are in, and what is asked and set later.
 use super::{
-    Blob, Cx, Handler, file_security, rights,
+    Blob, Cx, Handler, device_security, file, file_security, pipe, rights,
     access::{MAXIMUM_ALLOWED, Mapping, specific},
     reply,
     token::{Sid, Token, effective, read_sid, sid},
@@ -487,10 +487,16 @@ pub fn of_token(x: &Token) -> Arc<Descriptor> {
 
 /// The descriptor that an object has.
 fn of_any(t: &mut Tables, id: ObjId) -> Option<Arc<Descriptor>> {
-    match t.object(id) {
-        Object::Token(x) => Some(of_token(x)),
-        _ => t.security(id).clone(),
+    let object = t.object(id);
+    match object {
+        Object::Token(x) => return Some(of_token(x)),
+        Object::Pipe(e) if let Some(d) = pipe::security(e) => return Some(d.lock().clone()),
+        Object::File(f) if !file::is_device(f) => return None,
+        _ => {}
     }
+    let device = object.kind() == "File";
+    let own = t.security(id).clone();
+    own.or_else(|| device.then(|| device_security::of(&t.name_of(id)).into()))
 }
 
 /// The directory that an object of this name is in.
@@ -500,18 +506,20 @@ fn directory(t: &Tables, path: &str) -> Option<ObjId> {
 }
 
 /// What is refused; of the rest it is only told.
-static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS | TOKENS | OBJECTS | KEYS | FILES);
+static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS | TOKENS | OBJECTS | KEYS | FILES | DEVICES);
 const PROCESSES: u32 = 1;
 const RIGHTS: u32 = 2;
 const TOKENS: u32 = 4;
 const OBJECTS: u32 = 8;
 const KEYS: u32 = 16;
-const FILES: u32 = 64;
+pub const FILES: u32 = 64;
+/// With the named pipes.
+pub const DEVICES: u32 = 128;
 /// Each refusal is told once by each process.
 const TOLD: u32 = 32;
 
 /// `--refuse`: a list of what is refused to who may not have it: processes and threads, tokens, named
-/// objects, keys, files, and calls by handles without the right.
+/// objects, keys, files, devices with pipes, and calls by handles without the right.
 pub fn set_held(list: &str) {
     let bit = |k: &str| match k {
         "processes" => PROCESSES,
@@ -520,6 +528,7 @@ pub fn set_held(list: &str) {
         "objects" => OBJECTS,
         "keys" => KEYS,
         "files" => FILES,
+        "devices" => DEVICES,
         "told" => TOLD,
         "none" => 0,
         k => {
@@ -583,9 +592,9 @@ fn allowed(t: &mut Tables, id: ObjId) -> u32 {
     if dominates(crate::kernel::me().protection, protection) { !0 } else { rest }
 }
 
-/// The same for a file, which `file_security` decides.
-pub fn settle_file(r: Result<u32>, what: impl Fn() -> String, want: u32) -> Result<u32> {
-    r.or_else(|e| settle(FILES, what(), spelled("File", want), e))
+/// The same for files and devices, which others decide.
+pub fn settle_rights(bit: u32, r: Result<u32>, what: impl Fn() -> String, want: u32) -> Result<u32> {
+    r.or_else(|e| settle(bit, what(), spelled("File", want), e))
 }
 
 /// The rights that `token` gets by a descriptor in one piece.
@@ -910,6 +919,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         }
         match t.object(id) {
             Object::Token(x) => *x.security.lock() = Some(d.into()),
+            Object::Pipe(e) if let Some(own) = pipe::security(e) => *own.lock() = d.into(),
             _ => *t.security(id) = Some(d.into()),
         }
         Ok(SUCCESS)

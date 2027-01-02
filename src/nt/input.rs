@@ -230,6 +230,11 @@ pub fn open(cx: &mut Cx, path: &str, options: u32) -> Result<Option<Status>> {
         return Ok(None);
     }
     let Some(kind) = Kind::of(&tables().follow(path, true)) else { return Ok(None) };
+    let has = super::device_security::admit(kind.device(), cx.d(1))?;
+    // The window system has it for itself.
+    if !crate::km::is_caller() && cx.d(1) & 0xC000_0003 != 0 {
+        return Err(ACCESS_DENIED);
+    }
     let e = End {
         kind,
         id: kernel().input.next.fetch_add(1, Relaxed),
@@ -240,7 +245,7 @@ pub fn open(cx: &mut Cx, path: &str, options: u32) -> Result<Option<Status>> {
     // FILE_READ_DATA: drivers also open it only to ask for its properties.
     let (id, reads) = (e.id, e.trusted && cx.d(1) & 1 != 0);
     let flags = Attributes::read(cx.a(2)).handle();
-    let h = ob::create_as(Object::Input(e.into()), None, cx.d(1), flags)?.0;
+    let h = ob::create_as(Object::Input(e.into()), None, has, flags)?.0;
     if reads {
         let mut s = state(kind).lock();
         if s.readers.is_empty() {

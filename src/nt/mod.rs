@@ -4,6 +4,7 @@ pub mod access;
 pub mod adapter;
 pub mod afd;
 mod ancillary;
+pub mod device_security;
 pub mod file_security;
 pub mod security;
 pub mod sddl;

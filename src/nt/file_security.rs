@@ -150,7 +150,7 @@ pub fn admit(host: &Path, m: &Metadata, want: u32, way: Way) -> Result<u32> {
     }
     let token = effective();
     let r = judge(host, m, want, way, &token);
-    security::settle_file(r, || format!("file {} for {want:#x}", host.display()), want)
+    security::settle_rights(security::FILES, r, || format!("file {} for {want:#x}", host.display()), want)
 }
 
 fn judge(host: &Path, m: &Metadata, want: u32, way: Way, token: &Token) -> Result<u32> {
@@ -190,7 +190,7 @@ pub fn admit_new(host: &Path, dir: bool, want: u32, backup: bool) -> Result<u32>
         }),
         _ => Ok(has),
     };
-    security::settle_file(r, || format!("the directory, to make {} in it", host.display()), want)
+    security::settle_rights(security::FILES, r, || format!("the directory, to make {} in it", host.display()), want)
 }
 
 /// Whether the caller may pass through the directories to the file `path`, from `base` on. Nearly
@@ -211,7 +211,7 @@ pub fn pass(path: &str, base: &str) -> Result<()> {
             Some(b) => security::ask("File", b, &token, right::EXECUTE),
             None => Ok(0),
         });
-        security::settle_file(r, || format!("the directory {}, to pass through it", host.display()), 0)?;
+        security::settle_rights(security::FILES, r, || format!("the directory {}, to pass through it", host.display()), 0)?;
     }
     Ok(())
 }
@@ -240,7 +240,7 @@ pub fn made(host: &Path, d: &Descriptor) -> io::Result<()> {
 /// What can have one: a file or directory of the guest, but no device of the host and nothing that
 /// wkernel was started with.
 fn place(f: &File) -> Option<(PathBuf, Metadata)> {
-    let m = file::stat(f).ok().filter(|m| !f.shared && (m.is_file() || m.is_dir()))?;
+    let m = file::stat(f).ok().filter(|m| !f.shared && !file::is_device(f) && (m.is_file() || m.is_dir()))?;
     Some((file::place_of(f), m))
 }
 

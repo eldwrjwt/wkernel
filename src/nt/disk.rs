@@ -5,14 +5,14 @@
 //! kind, and its numbers are those of the name of the volume that lasts. What is asked for is
 //! answered from that; the blocks themselves cannot be read.
 use super::{
-    Blob, Cx, access, etw::guid, sddl,
+    Blob, Cx,
+    etw::guid,
     swdevice::{Interface, Software},
-    token,
 };
 use crate::{
     fs,
     km::pnp,
-    ob::{self, File, Object, Tables},
+    ob::{File, Object, Tables},
     status::*,
 };
 use std::{
@@ -44,17 +44,6 @@ pub const VOLUME_NAMES: [&str; 4] =
 /// Whether a path names the disk.
 pub fn is_disk(path: &str) -> bool {
     DISK_NAMES.iter().any(|n| path.eq_ignore_ascii_case(n))
-}
-
-/// The rights that an open of the disk or the volume gets. Everybody may ask what they are; what is
-/// on them is for the system and administrators.
-pub fn admit(want: u32) -> Result<u32> {
-    const MAP: access::Mapping = [0x12_0089, 0x12_0116, 0x12_00A0, 0x1F_01FF];
-    if crate::km::is_caller() {
-        return Ok(want);
-    }
-    let d = sddl::parse("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GX;;;WD)(A;;GX;;;RC)")?;
-    access::granted(&d, &token::effective(), want, &MAP)
 }
 
 /// The devices and the links to them in the namespace.
@@ -321,9 +310,7 @@ pub fn control(cx: &Cx, f: &File, code: u32) -> Option<Result<Answer>> {
         v.f_blocks as u64 * v.f_frsize as u64
     };
     let input = cx.at::<[u32; 2]>(6).ok().filter(|_| cx.d(7) >= 8);
-    let answer = Asked { disk, size }.answer(code, input.as_ref().map_or(&[], |i| &i[..]))?;
-    // The code says what the handle has to be good for.
-    Some(answer.and_then(|a| ob::tables().find(cx.a(0), code >> 14 & 3).map(|_| a)))
+    Asked { disk, size }.answer(code, input.as_ref().map_or(&[], |i| &i[..]))
 }
 
 #[cfg(test)]

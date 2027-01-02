@@ -5,10 +5,14 @@
 //! Lock order: the object tables, the names, then an instance.
 use super::{
     Attributes, Blob, Cx, Handler,
+    device_security,
+    file::needs,
     io::{self, Call, Device, Io, Request},
     put, put_status,
     registry::registry,
     reply,
+    rights::file as right,
+    security::{Descriptor, of_subject, spelled},
     sync::deadline,
     token::{Token, effective},
 };
@@ -51,6 +55,7 @@ struct Pipe {
     max: u32,
     /// How long clients wait for an instance if they do not say.
     timeout: i64,
+    security: Mutex<Arc<Descriptor>>,
 }
 
 #[derive(Default)]
@@ -108,6 +113,17 @@ struct Entry {
     len: usize,
     /// The write that waits; the data is still in its buffer.
     by: Option<Arc<Request>>,
+}
+
+impl Pipe {
+    /// The rights of a new handle to it. They count before it matters whether an instance is free.
+    fn admit(&self, want: u32, new: bool) -> Result<u32> {
+        let d = self.security.lock().clone();
+        let has = device_security::admit_pipe(&d, &self.path, want, new)?;
+        let (reads, writes) = (self.config != INBOUND, self.config != OUTBOUND);
+        let missing = has & right::READ_DATA != 0 && !reads || has & right::WRITE_DATA != 0 && !writes;
+        if missing && !new { Err(ACCESS_DENIED) } else { Ok(has) }
+    }
 }
 
 /// An open end of a pipe, or the device itself or a directory in it.
@@ -347,12 +363,6 @@ impl Names {
     }
 }
 
-/// Access rights with the generic ones spelled out.
-fn rights(access: u32) -> u32 {
-    let map = [(31, 0x12_0089), (30, 0x12_0116), (29, 0x12_00A0), (28, 0x1F_01FF)];
-    map.iter().filter(|m| access >> m.0 & 1 != 0).fold(access & 0x0FFF_FFFF, |a, m| a | m.1)
-}
-
 /// What a name means to the pipe file system.
 enum Place {
     /// Below the device, as it is written.
@@ -396,7 +406,7 @@ fn new_end(cx: &Cx, path: String, options: u32, access: u32, at: Option<Link>) -
 pub fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Option<Status>> {
     let a = Attributes::read(cx.a(2));
     let Some(place) = place(&a)? else { return Ok(None) };
-    let mut access = rights(cx.d(1));
+    let access = cx.d(1);
     let opened = |info: u64| {
         put(cx.a(3), [0, info]);
         Ok(Some(SUCCESS))
@@ -408,14 +418,17 @@ pub fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Option<Status
                 return Err(INVALID_PARAMETER);
             }
             let mut done = vec![];
-            let r = connect(&l.pipe, &a, &mut access, &mut done);
+            let has = l.pipe.pipe.admit(access, false)?;
+            let r = connect(&l.pipe, &a, &mut done);
             io::finish(done);
-            new_end(cx, e.path.clone(), options, access, Some(r?))?;
+            new_end(cx, e.path.clone(), options, has, Some(r?))?;
             return opened(1);
         }
         Place::Name(n) => n,
     };
     note!("pipe {name}");
+    // What is relative to a handle has passed the device with that.
+    let of_device = if a.root == 0 { device_security::admit(&a.name, access)? } else { spelled("File", access) };
     let mut key = name.trim_end_matches('\\').to_lowercase();
     if options & 1 == 0 && !key.is_empty() {
         key = meant(key);
@@ -436,14 +449,15 @@ pub fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Option<Status
         }
         drop(names);
         let path = format!(r"\Device\NamedPipe\{}", name.trim_end_matches('\\'));
-        new_end(cx, path, options, access, None)?;
+        new_end(cx, path, options, of_device, None)?;
         return opened(if known { 1 } else { 2 });
     }
     let all = names.pipes.get(&key).ok_or(OBJECT_NAME_NOT_FOUND)?;
+    let has = all[0].pipe.admit(access, false)?;
     let mut done = vec![];
     let mut result = Err(PIPE_NOT_AVAILABLE);
     for i in all {
-        result = connect(i, &a, &mut access, &mut done);
+        result = connect(i, &a, &mut done);
         if result != Err(PIPE_NOT_AVAILABLE) {
             break;
         }
@@ -451,7 +465,7 @@ pub fn open(cx: &mut Cx, disposition: u32, options: u32) -> Result<Option<Status
     let path = all[0].pipe.path.clone();
     drop(names);
     io::finish(done);
-    new_end(cx, path, options, access, Some(result?))?;
+    new_end(cx, path, options, has, Some(result?))?;
     opened(1)
 }
 
@@ -462,17 +476,10 @@ impl PartialEq for Link {
 }
 
 /// Makes the caller the client of an instance that listens.
-fn connect(i: &Arc<Instance>, a: &Attributes, access: &mut u32, done: &mut Done) -> Result<Link> {
+fn connect(i: &Arc<Instance>, a: &Attributes, done: &mut Done) -> Result<Link> {
     let mut s = i.state.lock();
     if s.phase != LISTENING {
         return Err(PIPE_NOT_AVAILABLE);
-    }
-    let (reads, writes) = (i.pipe.config != INBOUND, i.pipe.config != OUTBOUND);
-    if *access & 0x0200_0000 != 0 {
-        *access = if reads { 0x12_0089 } else { 0x12_0080 } | if writes { 0x12_0116 } else { 0 };
-    }
-    if (*access & 1 != 0 && !reads) || (*access & 2 != 0 && !writes) {
-        return Err(ACCESS_DENIED);
     }
     // Quality of service: length, impersonation level, whether the server sees changes.
     let (level, dynamic) = match a.quality {
@@ -498,7 +505,7 @@ fn connect(i: &Arc<Instance>, a: &Attributes, access: &mut u32, done: &mut Done)
 
 fn create(cx: &mut Cx) -> Result<Status> {
     let a = Attributes::read(cx.a(2));
-    let (access, share, disposition, options) = (rights(cx.d(1)), cx.d(4), cx.d(5), cx.d(6));
+    let (access, share, disposition, options) = (cx.d(1), cx.d(4), cx.d(5), cx.d(6));
     let (message, messages, impatient) = (cx.d(7) & 1 != 0, cx.d(8) & 1 != 0, cx.d(9) & 1 != 0);
     let (max, inbound, outbound) = (cx.d(10), cx.d(11) as usize, cx.d(12) as usize);
     let Some(Place::Name(name)) = place(&a)? else { return Err(OBJECT_NAME_INVALID) };
@@ -512,14 +519,18 @@ fn create(cx: &mut Cx) -> Result<Status> {
     if (messages && !message) || max == 0 {
         return Err(INVALID_PARAMETER);
     }
+    if a.root == 0 {
+        device_security::admit(&a.name, access)?;
+    }
     let key = name.to_lowercase();
     let timeout = if cx.a(13) == 0 { -500_000 } else { cx.at(13)? };
     let mut names = kernel().pipes.lock();
     let first = names.pipes.get(&key).and_then(|v| v.first());
     let created = first.is_none();
-    let pipe = match first {
+    let (pipe, has) = match first {
         Some(i) => {
             let p = &i.pipe;
+            let has = p.admit(access, true)?;
             // FILE_CREATE asks to be the first.
             if disposition == 2 || p.config != config || p.message != message {
                 return Err(ACCESS_DENIED);
@@ -527,7 +538,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
             if names.pipes[&key].len() >= p.max as usize {
                 return Err(INSTANCE_NOT_AVAILABLE);
             }
-            p.clone()
+            (p.clone(), has)
         }
         None if disposition == 1 => return Err(OBJECT_NAME_NOT_FOUND),
         None => {
@@ -535,7 +546,10 @@ fn create(cx: &mut Cx) -> Result<Status> {
                 return Err(OBJECT_NAME_INVALID);
             }
             let path = format!(r"\Device\NamedPipe\{name}");
-            Arc::new(Pipe { key: key.clone(), path, config, message, max, timeout })
+            device_security::admit_new_pipe(&name)?;
+            // Who makes it gets what he wants.
+            let security = Mutex::new(of_subject("File", a.security, &effective(), 0));
+            (Arc::new(Pipe { key: key.clone(), path, config, message, max, timeout, security }), spelled("File", access))
         }
     };
     let queue = |quota, messages, impatient| Queue { quota, messages, impatient, ..Default::default() };
@@ -565,10 +579,14 @@ fn create(cx: &mut Cx) -> Result<Status> {
     }
     drop(names);
     io::finish(done);
-    let access = if access & 0x0200_0000 != 0 { 0x1F_01FF } else { access };
-    new_end(cx, pipe.path.clone(), options, access, Some(Link { pipe: i, side: SERVER, turn: 0 }))?;
+    new_end(cx, pipe.path.clone(), options, has, Some(Link { pipe: i, side: SERVER, turn: 0 }))?;
     cx.put(3, [0u64, if created { 2 } else { 1 }]);
     Ok(SUCCESS)
+}
+
+/// The descriptor of the pipe that an end is of: all its instances have the same.
+pub fn security(e: &End) -> Option<&Mutex<Arc<Descriptor>>> {
+    e.at.as_ref().map(|l| &l.pipe.pipe.security)
 }
 
 /// Called with the last handle: the other end can read what is there, then it is broken.
@@ -692,9 +710,7 @@ impl Link {
 pub fn transfer(cx: &mut Cx, c: Call, e: &End, write: bool) -> Result<Status> {
     let (buf, len) = (cx.a(5), cx.d(6) as usize);
     let l = e.at.as_ref().ok_or(INVALID_PARAMETER)?;
-    if rights(c.access) & if write { 6 } else { 1 } == 0 {
-        return Err(ACCESS_DENIED);
-    }
+    needs(c.access, if write { right::WRITE_DATA } else { right::READ_DATA })?;
     if !l.may(write) {
         return Err(INVALID_PARAMETER);
     }
@@ -708,6 +724,7 @@ pub fn transfer(cx: &mut Cx, c: Call, e: &End, write: bool) -> Result<Status> {
 pub fn flush(cx: &mut Cx, e: &End, iosb: u64) -> Result<Status> {
     let c = io::begin_with(cx.a(0), [0, 0, 0, iosb])?;
     let Some(l) = &e.at else { return c.end(cx, Ok((SUCCESS, 0))) };
+    needs(c.access, right::WRITE_DATA)?;
     drain(cx, c, l, true)
 }
 fn drain(cx: &mut Cx, c: Call, l: &Link, waits: bool) -> Result<Status> {
@@ -751,6 +768,9 @@ const TRANSCEIVE: u32 = 0x11_C017;
 pub fn control(cx: &mut Cx, c: Call, e: &End) -> Result<Status> {
     let (code, input, n) = (cx.d(5), cx.a(6), cx.d(7) as usize);
     let (out, room) = (cx.a(8), cx.d(9) as usize);
+    for right in right::to_control(code) {
+        needs(c.access, right)?;
+    }
     let Some(l) = &e.at else {
         return if code == WAIT { wait(cx, c, input, n) } else { Err(INVALID_DEVICE_REQUEST) };
     };
@@ -969,6 +989,10 @@ fn wait(cx: &mut Cx, c: Call, input: u64, n: usize) -> Result<Status> {
 /// NtQueryInformationFile.
 pub fn query(cx: &mut Cx, e: &End) -> Result<Status> {
     let (iosb, buf, len, class) = (cx.a(1), cx.a(2), cx.d(3), cx.d(4));
+    let has = tables().handle(ob::holder(), cx.a(0))?.access;
+    if matches!(class, 4 | 18 | 23 | 24 | 25) {
+        needs(has, right::READ_ATTRIBUTES)?;
+    }
     let b = Blob::default();
     let name = || format!("\\{}", below(&e.path).unwrap_or_default());
     let b = match (class, &e.at) {
@@ -981,7 +1005,7 @@ pub fn query(cx: &mut Cx, e: &End) -> Result<Status> {
         (5, None) => b.q(0).q(0).d(1).b(0).b(1).w(0),
         (6, _) => b.q(e as *const End as u64),
         (7, _) => b.d(0),
-        (8, _) => b.d(rights(tables().handle(crate::ob::holder(), cx.a(0))?.access)),
+        (8, _) => b.d(has),
         (9, _) => {
             let n = name();
             b.d(n.encode_utf16().count() as u32 * 2).wide(&n)
@@ -1031,6 +1055,9 @@ pub fn query(cx: &mut Cx, e: &End) -> Result<Status> {
 /// NtSetInformationFile.
 pub fn set(cx: &mut Cx, e: &End) -> Result<Status> {
     let (buf, len, class) = (cx.a(2), cx.d(3), cx.d(4));
+    if matches!(class, 4 | 23 | 25) {
+        needs(tables().handle(ob::holder(), cx.a(0))?.access, right::WRITE_ATTRIBUTES)?;
+    }
     match (class, &e.at) {
         (23, Some(l)) => {
             if len < 8 {

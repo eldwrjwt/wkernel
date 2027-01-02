@@ -39,8 +39,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               processes (who opens processes and threads), rights (calls by a handle that was
               opened without the right), tokens (who opens them), objects (named ones such as
               events, sections and ports, and what is made in a directory), keys (of the
-              registry), files, or none of it. With told, what is refused is logged too, once by each
-              process.
+              registry), files, devices (and named pipes), or none of it. With told, what is refused
+              is logged too, once by each process.
               All of these, if the option is not given
   --trace     log every system call
   --trace-from SECONDS

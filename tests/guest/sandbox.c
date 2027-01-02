@@ -44,6 +44,7 @@ API NT NtCreateKey(H *, U32, OA *, U32, USTR *, U32, U32 *);
 API NT NtOpenKeyEx(H *, U32, OA *, U32);
 API NT NtCreateFile(H *, U32, OA *, IOSB *, U64 *, U32, U32, U32, U32, void *, U32);
 API NT NtOpenFile(H *, U32, OA *, IOSB *, U32, U32);
+API NT NtCreateNamedPipeFile(H *, U32, OA *, IOSB *, U32, U32, U32, U32, U32, U32, U32, U32, U32, long long *);
 API NT NtQueryAttributesFile(OA *, void *);
 API NT NtWaitForSingleObject(H, U32, long long *);
 API NT NtResumeThread(H, void *);
@@ -98,6 +99,9 @@ static void reach(U64 parent, U32 want) {
   IS(NtOpenFile(&h, 0x120089, at(L"\\??\\C:\\sandbox\\file"), &io, 7, 0x20), want); IS(NtOpenFile(&h, 0x120116, at(L"\\??\\C:\\sandbox\\file"), &io, 7, 0x20), want); IS(NtOpenFile(&h, 0x10000, at(L"\\??\\C:\\sandbox\\file"), &io, 7, 0), want);
   IS(NtOpenFile(&h, 0x100001, at(L"\\??\\C:\\sandbox"), &io, 7, 0x21), want); IS(NtQueryAttributesFile(at(L"\\??\\C:\\sandbox\\file"), about), want);
   IS(NtCreateFile(&h, 0x100080, at(want ? L"\\??\\C:\\sandbox\\new" : L"\\??\\C:\\sandbox\\first"), &io, 0, 0x80, 7, 2, 0x60, 0, 0), want);
+  IS(NtOpenFile(&h, 0x100001, at(L"\\Device\\Null"), &io, 7, 0x20), want); IS(NtOpenFile(&h, 0x100001, at(L"\\Device\\KsecDD"), &io, 7, 0x20), want); IS(NtOpenFile(&h, 0x100080, at(L"\\Device\\DeviceApi\\CMApi"), &io, 7, 0x20), want);
+  IS(NtOpenFile(&h, 0x100080, at(L"\\??\\C:"), &io, 7, 0x20), want); IS(NtOpenFile(&h, 0x100080, at(L"\\??\\PhysicalDrive0"), &io, 7, 0x20), want);
+  IS(NtOpenFile(&h, 0x100080, at(L"\\Device\\NamedPipe\\"), &io, 7, 0x20), want); IS(NtOpenFile(&h, 0x120089, at(L"\\Device\\NamedPipe\\sandbox"), &io, 7, 0x20), want);
   if (want) IS(NtOpenKeyEx(&h, 0x20019, at(L"\\Registry\\Machine\\Software"), 0), want);
   IS(NtOpenKeyEx(&h, 0x20019, at(L"\\Registry\\Machine\\Software\\sandbox"), 0), want); IS(NtOpenKeyEx(&h, 6, at(L"\\Registry\\Machine\\Software\\sandbox"), 0), want);
   IS(NtCreateKey(&h, 6, at(L"\\Registry\\Machine\\Software\\sandbox\\new"), 0, 0, 1, &d), want);
@@ -107,7 +111,8 @@ static void within(void) {
   reach(basic[5], 0);
   IS(act(0), 0);
   reach(basic[5], DENIED);
-  IS(NtCreateEvent(&h, 0x1F0003, at(L"\\sandbox-new"), 0, 0), DENIED);
+  IS(NtCreateEvent(&h, 0x1F0003, at(L"\\sandbox-new"), 0, 0), DENIED); IOSB io; long long wait = -500000;
+  IS(NtCreateNamedPipeFile(&h, 0xC0100000, at(L"\\Device\\NamedPipe\\sandbox-new"), &io, 3, 2, 0x20, 0, 0, 0, 1, 512, 512, &wait), DENIED);
   // It sees itself at most.
   for (h = 0; !NtGetNextProcess(h, 0x1000, 0, 0, &next); h = next) { IS(NtQueryInformationProcess(next, 0, basic, 48, &n), 0); U64 id = basic[4]; IS(NtQueryInformationProcess(ME, 0, basic, 48, &n), 0); IS(id, basic[4]); }
   NtTerminateProcess(ME, bad);
@@ -132,10 +137,11 @@ void start(void) {
   IS(NtCreateToken(&his, ALL, &plain, 1, &logon, &never, &who, &in, &none, &owner, &owner, &acl, source), 0);
   // What it acts as first has to be as little as its own in these.
   IS(NtFilterToken(his, 1, 0, 0, &both, &begin), 0); IS(NtSetInformationToken(begin, 25, &label, 16), 0); IS(NtDuplicateToken(begin, ALL, &plain, 0, 2, &first), 0);
-  IS(NtFilterToken(his, 1, &deny, 0, &only, &last), 0); IS(NtSetInformationToken(last, 25, &label, 16), 0);
+  IS(NtFilterToken(his, 0, &deny, &none, &only, &last), 0); IS(NtSetInformationToken(last, 25, &label, 16), 0);
   IS(NtCreateEvent(&h, 0x1F0003, at(L"\\sandbox-event"), 0, 0), 0); IS(NtCreateSection(&h, 0xF001F, at(L"\\sandbox-section"), &size, 4, 0x8000000, 0), 0);
   IS(NtAlpcCreatePort(&h, at(L"\\sandbox-port"), 0), 0); IS(NtCreateKey(&h, 0xF003F, at(L"\\Registry\\Machine\\Software\\sandbox"), 0, 0, 1, &d), 0);
   IS(NtCreateFile(&h, 0x100080, at(L"\\??\\C:\\sandbox"), &io, 0, 0x80, 7, 2, 0x21, 0, 0), 0); IS(NtCreateFile(&h, 0x100080, at(L"\\??\\C:\\sandbox\\file"), &io, 0, 0x80, 7, 2, 0x60, 0, 0), 0);
+  long long wait = -500000; IS(NtCreateNamedPipeFile(&h, 0xC0100000, at(L"\\Device\\NamedPipe\\sandbox"), &io, 3, 2, 0x20, 0, 0, 0, 1, 512, 512, &wait), 0);
   IS(NtDuplicateObject(ME, out, ME, &out, 0, 2, 2), 0);
   // It starts as somebody who can, until all is loaded.
   IS(child(last, &m), 0); IS(NtSetInformationThread(m.thread, 5, &first, 8), 0);
