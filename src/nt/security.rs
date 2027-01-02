@@ -485,7 +485,7 @@ fn directory(t: &Tables, path: &str) -> Option<ObjId> {
 }
 
 /// What is refused; of the rest it is only told.
-static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS);
+static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS | TOKENS);
 const PROCESSES: u32 = 1;
 const RIGHTS: u32 = 2;
 const TOKENS: u32 = 4;
