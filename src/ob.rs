@@ -841,6 +841,7 @@ impl Tables {
                 self.slot(id).object.io().is_some_and(|io| io.signaled.load(Acquire))
             }
             Object::Console(e) => e.signaled(),
+            Object::Job(j) => j.signaled(),
             _ => false,
         }
     }

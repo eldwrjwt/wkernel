@@ -54,6 +54,7 @@ pub mod pcw;
 pub mod pool;
 mod power;
 pub mod process;
+pub mod quota;
 pub mod redirector;
 pub mod registry;
 pub mod reparse;

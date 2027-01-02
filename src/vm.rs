@@ -187,6 +187,7 @@ pub struct Vm {
     /// translated.
     pub native_code: u64,
     pub sizes: Sizes,
+    pub payer: crate::nt::quota::Payer,
     /// The translator wants to know who writes to code. Here are the pages where that was let be
     /// done since; the host lets nobody write to the others.
     pub open_code: Option<BTreeSet<u64>>,
@@ -362,7 +363,8 @@ impl Vm {
 
     /// Forgets all but the most that there was, as the process is gone.
     pub fn end(&mut self) {
-        let Sizes { most_space, most_charged, .. } = self.sizes;
+        let Sizes { most_space, most_charged, charged, .. } = self.sizes;
+        self.payer.leave(charged);
         *self = Vm { sizes: Sizes { most_space, most_charged, ..Sizes::default() }, ..Vm::default() };
     }
 
@@ -444,7 +446,7 @@ impl Vm {
 
     pub fn alloc(&mut self, addr: u64, size: u64, protect: u32) -> Result<u64> {
         let b = self.reserve(addr, size, protect, MEM_PRIVATE, self.highest(), 0)?;
-        self.commit(b, align_up(size, PAGE), protect)?;
+        self.commit(b, align_up(size, PAGE), protect).inspect_err(|_| _ = self.release(b, 0))?;
         Ok(b)
     }
 
@@ -480,10 +482,14 @@ impl Vm {
         let protect = protect & !PAGE_TARGETS_INVALID;
         self.is_changeable(addr, size)?;
         let (r, pages) = self.span(addr, size)?;
-        Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect)?;
-        let before = r.charge(pages.clone());
-        r.pages.fill(pages.clone(), protect);
-        let more = r.charge(pages) - before;
+        let more = if r.kind == MEM_PRIVATE { pages.len() as u64 * PAGE - r.charge(pages) } else { 0 };
+        self.payer.charge(self.sizes.charged, more)?;
+        let (r, pages) = self.span(addr, size)?;
+        if let Err(e) = Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect) {
+            self.payer.give_back(more);
+            return Err(e);
+        }
+        r.pages.fill(pages, protect);
         self.sizes.charge(more);
         self.close_code(addr, size);
         Ok(())
@@ -533,6 +539,7 @@ impl Vm {
             w[pages].fill(false);
         }
         self.sizes.charged -= less;
+        self.payer.give_back(less);
         unsafe {
             let p = libc::mmap(
                 addr as *mut _,
@@ -587,7 +594,9 @@ impl Vm {
             self.regions.insert(b, part(0..first));
         }
         self.sizes.remove(r.kind, size);
-        self.sizes.charged -= r.charge(first..end);
+        let less = r.charge(first..end);
+        self.sizes.charged -= less;
+        self.payer.give_back(less);
         Ok(part(first..end))
     }
 

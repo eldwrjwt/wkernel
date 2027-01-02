@@ -81,13 +81,19 @@ leave them. Some of what a browser asks for besides does not hold yet, and is lo
 - policies of a process but those below: only signed libraries, no requests to file systems, which
   calls for windows it may make, names of its own;
 - containers of apps with fewer rights (LPAC): what all apps may use is theirs too;
-- limits of a job on memory and time. That on the number of processes holds, and so do those on windows.
+- limits of a job on its share of the processor, working sets, priorities, and memory together with what is shared.
+  Those on the number of processes, on memory, on time and on windows hold.
 
 A process can forbid itself new code, calls to win32k, and children, or is made that way, and then it is refused
 them with the answers of Windows (`nt/policy.rs`). It can also have a system call raise an exception that is
 given a handle which the process does not have; calls for windows do not do that yet. New code is executable memory that is in no image. A program that
 is translated can ask for the first and is told that it has it, as Windows would, but it does not hold there, since the
 translator makes code; a question for it answers that it is off.
+
+A job limits what its processes commit, each and together (`nt/quota.rs`): who wants more is told that there is none
+(`STATUS_COMMITMENT_LIMIT`), and the port of the job hears of it once for each process. Its limits of user time end a
+process, or all. A host thread waits for that, and only while such a limit is set. It is not exact: it looks no more
+than twice a second.
 
 Our kernel lives in the address space of each guest process. A sandboxed process that runs its own
 machine code to call Linux, or to change the kernel's shared memory, is not stopped by this. So a sandbox

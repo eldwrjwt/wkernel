@@ -1,12 +1,14 @@
 //! Jobs: groups of processes that are counted, told of and ended together.
 //!
-//! Limits on the number of processes, breaking away and the end with the last handle hold, and
-//! the processes of a frozen job stand still. Limits on time, memory and scheduling are kept for
-//! who asks, but do not hold, and nobody is told when one is reached.
+//! Limits on the number of processes, memory, time, breaking away and the end with the last handle
+//! hold, and the processes of a frozen job stand still. Limits on scheduling and working sets are kept
+//! for who asks, but do not hold.
 use super::{
-    Blob, Cx, Handler, process, reply,
+    Blob, Cx, Handler, process,
+    quota::{self, Purse},
+    reply,
     rights::{self, job as right},
-    sync, thread, usage,
+    sync, thread, token, usage,
 };
 use crate::{
     km,
@@ -22,26 +24,44 @@ use std::{
 
 const IN_JOB: Status = 0x124;
 const NOT_IN_JOB: Status = 0x123;
-const QUOTA_EXCEEDED: Status = 0xC000_0044;
 
 // Limit flags.
+const WORKING_SET: u32 = 1;
+const EACH_TIME: u32 = 2;
+const ALL_TIME: u32 = 4;
 const ACTIVE_PROCESS: u32 = 8;
+const AFFINITY: u32 = 0x10;
+const PRIORITY: u32 = 0x20;
+/// The limit of time stays as it is, with what was used.
+const KEEP_TIME: u32 = 0x40;
+const SCHEDULING: u32 = 0x80;
+const EACH_MEMORY: u32 = 0x100;
+const ALL_MEMORY: u32 = 0x200;
 const BREAKAWAY_OK: u32 = 0x800;
 const SILENT_BREAKAWAY: u32 = 0x1000;
 const KILL_ON_CLOSE: u32 = 0x2000;
-/// Times, memory and working set.
-const NOT_HELD: u32 = 1 | 2 | 4 | 0x100 | 0x200;
+/// With what is shared.
+const TOTAL_MEMORY: u32 = 0x20_0000;
+const NOT_HELD: u32 = WORKING_SET | AFFINITY | PRIORITY | SCHEDULING | TOTAL_MEMORY;
+/// Which flags go with each form of the limits, from the shortest.
+const KNOWN: [(usize, u32); 3] = [(BASIC, 0xFF), (EXTENDED, 0x7FFF), (EXTENDED2, 0x60_7FFF)];
 
 // What a port is told.
+const JOB_TIME: u64 = 1;
+pub const PROCESS_TIME: u64 = 2;
 const TOO_MANY: u64 = 3;
 const NONE_LEFT: u64 = 4;
 const JOINED: u64 = 6;
 const EXITED: u64 = 7;
 const CRASHED: u64 = 8;
+pub const PROCESS_MEMORY: u64 = 9;
+pub const JOB_MEMORY: u64 = 10;
 
 /// Size of JOBOBJECT_BASIC_LIMIT_INFORMATION and of the extended form.
 const BASIC: usize = 0x40;
 const EXTENDED: usize = 0x90;
+/// What a job does at the end of its time, besides ending its processes.
+const TELL: u32 = 1;
 /// The same with a limit for all memory.
 const EXTENDED2: usize = 0x98;
 
@@ -56,7 +76,12 @@ const SWAP: u32 = 4;
 const APART: u32 = 8;
 
 #[derive(Default)]
-pub struct Job(crate::lock::Mutex<State>);
+pub struct Job {
+    state: crate::lock::Mutex<State>,
+    pub purse: Purse,
+    /// Rings when there is something new for who keeps the time.
+    pub bell: crate::lock::Bell,
+}
 
 /// Locked after the tables.
 struct State {
@@ -78,8 +103,13 @@ struct State {
     /// Limits that are to be told of: amounts of input, output, time, and the low and the high
     /// one of memory; then tolerance, interval and flags.
     marks: [u32; 13],
-    /// The most memory that it was seen to have.
-    peak: u64,
+    /// What happens when its time is over: the processes end, or the port is told.
+    at_end: u32,
+    /// Its time was over, and its processes have ended.
+    over: bool,
+    /// Itself, if somebody keeps the time.
+    timed: Option<ObjId>,
+    gone: bool,
     /// How the use of disks is to be counted, see class 42.
     disks: u32,
     /// Its number, given to the first who asks.
@@ -92,6 +122,8 @@ struct State {
     terminated: u32,
     /// Kernel and user time of those that have ended.
     times: [u64; 2],
+    /// What of all times was before the limit was set.
+    before: [u64; 2],
     /// What the members that are gone have read, written and so on.
     transfers: [u64; 6],
     /// Who is told, and the key for it. This and `parent` hold their objects.
@@ -107,7 +139,10 @@ impl Default for State {
             sent: 0,
             channel: 0,
             marks: [0; 13],
-            peak: 0,
+            at_end: 0,
+            over: false,
+            timed: None,
+            gone: false,
             disks: 0,
             number: 0,
             rate: None,
@@ -119,6 +154,7 @@ impl Default for State {
             total: 0,
             terminated: 0,
             times: [0; 2],
+            before: [0; 2],
             transfers: [0; 6],
             port: None,
             parent: None,
@@ -129,11 +165,65 @@ impl State {
     fn word(&self, at: usize) -> u32 {
         u32::from_le_bytes(*self.limits[at..].first_chunk().unwrap())
     }
+    fn long(&self, at: usize) -> u64 {
+        u64::from_le_bytes(*self.limits[at..].first_chunk().unwrap())
+    }
+    /// A limit, if its flag is there.
+    fn limit(&self, flag: u32, at: usize) -> Option<u64> {
+        (self.flags() & flag != 0).then(|| self.long(at))
+    }
     fn flags(&self) -> u32 {
         self.word(0x10)
     }
     fn full(&self) -> bool {
         self.flags() & ACTIVE_PROCESS != 0 && self.members.len() as u32 >= self.word(0x28)
+    }
+    /// The limits that take the place of these: what has no flag is 0. The short form says nothing of the
+    /// others.
+    fn limits(&self, new: &[u8]) -> Result<[u8; EXTENDED2]> {
+        let known = KNOWN.iter().find(|k| k.0 == new.len()).ok_or(INFO_LENGTH_MISMATCH)?.1;
+        let mut s = State { limits: self.limits, ..State::default() };
+        s.limits[..new.len()].copy_from_slice(new);
+        let mut flags = s.flags();
+        let (each, all, least, most) = (s.long(0), s.long(8), s.long(0x18), s.long(0x20));
+        let good = flags & !known == 0
+            && (flags & EACH_TIME == 0 || each != 0)
+            && (flags & ALL_TIME == 0 || all != 0)
+            && (flags & WORKING_SET == 0 || least >= 0x14000 && least <= most && most != u64::MAX)
+            && (flags & AFFINITY == 0 || s.long(0x30) != 0)
+            && (flags & PRIORITY == 0 || s.word(0x38) <= 6)
+            && (flags & SCHEDULING == 0 || s.word(0x3C) <= 9);
+        if !good {
+            return Err(INVALID_PARAMETER);
+        }
+        if flags & ALL_TIME == 0 && flags & KEEP_TIME != 0 {
+            s.limits[8..16].copy_from_slice(&self.limits[8..16]);
+            flags |= self.flags() & ALL_TIME;
+        }
+        flags = flags & !KEEP_TIME | self.flags() & !known;
+        for (flag, at, len) in [
+            (EACH_TIME, 0, 8), (ALL_TIME, 8, 8), (WORKING_SET, 0x18, 16), (ACTIVE_PROCESS, 0x28, 4),
+            (AFFINITY, 0x30, 8), (PRIORITY, 0x38, 4), (EACH_MEMORY, 0x70, 8), (ALL_MEMORY, 0x78, 8), (TOTAL_MEMORY, 0x90, 8),
+        ] {
+            if flags & flag == 0 {
+                s.limits[at..at + len].fill(0);
+            } else if at >= 0x70 {
+                let v = quota::pages(s.long(at))?;
+                s.limits[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        if flags & SCHEDULING == 0 {
+            s.limits[0x3C..0x40].copy_from_slice(&5u32.to_le_bytes());
+        }
+        s.limits[0x10..0x14].copy_from_slice(&flags.to_le_bytes());
+        // Counts of input and output, and what was used.
+        s.limits[0x40..0x70].fill(0);
+        s.limits[0x80..0x90].fill(0);
+        Ok(s.limits)
+    }
+    /// Kernel and user time of all that were ever in it.
+    fn all_times(&self) -> [u64; 2] {
+        self.members.values().map(|p| usage::of_process(p)).fold(self.times, |t, u| [t[0] + u.kernel, t[1] + u.user])
     }
     /// Takes up a JOBOBJECT_FREEZE_INFORMATION, all or nothing. Says whether the processes are
     /// to stop or to go on.
@@ -163,7 +253,51 @@ impl State {
 impl Job {
     /// What its processes may not do with windows, as JOB_OBJECT_UILIMIT numbers it.
     pub fn restricts(&self) -> u32 {
-        self.0.lock().ui
+        self.state.lock().ui
+    }
+    pub fn signaled(&self) -> bool {
+        self.state.lock().over
+    }
+    pub fn is_gone(&self) -> bool {
+        self.state.lock().gone
+    }
+    pub fn tell(&self, what: u64, pid: u32) {
+        tell(&mut tables(), self, what, pid);
+    }
+    /// The processes, the user time of those that are gone as far as it counts, and the limits for each
+    /// and for all.
+    pub fn times(&self) -> (Vec<Arc<Process>>, u64, Option<u64>, Option<u64>) {
+        let s = self.state.lock();
+        // Those that count from now on had some before.
+        let (gone, all) = (s.times[1], s.limit(ALL_TIME, 8).map(|l| l + s.before[1]));
+        (s.members.values().cloned().collect(), gone, s.limit(EACH_TIME, 0), all)
+    }
+    pub fn ended_one(&self) {
+        self.state.lock().terminated += 1;
+    }
+    /// The time for all is over.
+    pub fn out_of_time(self: &Arc<Self>) {
+        let told = {
+            let mut s = self.state.lock();
+            let told = s.at_end == TELL && s.port.is_some() && s.told & 1 << JOB_TIME != 0;
+            if told {
+                let flags = s.flags() & !ALL_TIME;
+                s.limits[0x10..0x14].copy_from_slice(&flags.to_le_bytes());
+                s.limits[8..16].fill(0);
+            }
+            told
+        };
+        if !told {
+            terminate(self, QUOTA_EXCEEDED);
+            let mut t = tables();
+            let id = {
+                let mut s = self.state.lock();
+                s.over = true;
+                s.timed.filter(|_| !s.gone)
+            };
+            id.into_iter().for_each(|id| t.changed(id));
+        }
+        self.tell(JOB_TIME, 0);
     }
 }
 
@@ -179,7 +313,7 @@ fn chain(t: &mut Tables, id: ObjId) -> Vec<(ObjId, Arc<Job>)> {
     let mut next = Some(id);
     while let Some(id) = next {
         let j = of(t, id);
-        next = j.0.lock().parent;
+        next = j.state.lock().parent;
         all.push((id, j));
     }
     all
@@ -196,14 +330,14 @@ pub fn restrict(id: ObjId, ui: u32) -> Result<()> {
     }
     let (old, body) = {
         let mut t = tables();
-        let old = std::mem::replace(&mut of(&mut t, id).0.lock().ui, ui);
+        let old = std::mem::replace(&mut of(&mut t, id).state.lock().ui, ui);
         (old, t.body(id))
     };
     if old | ui != 0 { km::tell_job(body, km::RESTRICTS, ui.into()) } else { Ok(()) }
 }
 fn tell(t: &mut Tables, j: &Job, what: u64, pid: u32) {
     let (port, told) = {
-        let mut s = j.0.lock();
+        let mut s = j.state.lock();
         let told = s.told & 1 << what != 0;
         s.sent += u64::from(told && s.port.is_some());
         (s.port, told)
@@ -213,8 +347,9 @@ fn tell(t: &mut Tables, j: &Job, what: u64, pid: u32) {
     }
 }
 
-/// Puts a process into a job; if it is in one already, that has to be around the new one.
-fn join(t: &mut Tables, p: &Arc<Process>, id: ObjId) -> Result<()> {
+/// Puts a process into a job; if it is in one already, that has to be around the new one. False if it has
+/// too much memory for it, and then it has to end.
+fn join(t: &mut Tables, p: &Arc<Process>, id: ObjId) -> Result<bool> {
     if !p.alive() {
         return Err(PROCESS_IS_TERMINATING);
     }
@@ -227,7 +362,7 @@ fn join(t: &mut Tables, p: &Arc<Process>, id: ObjId) -> Result<()> {
         (Some(_), Some(n)) => &all[..n],
         // An unused one goes into the job of its first process.
         (Some(o), None) => {
-            let s = all[0].1.0.lock();
+            let s = all[0].1.state.lock();
             if s.total != 0 || s.parent.is_some() {
                 return Err(ACCESS_DENIED);
             }
@@ -235,20 +370,20 @@ fn join(t: &mut Tables, p: &Arc<Process>, id: ObjId) -> Result<()> {
             &all[..1]
         }
     };
-    if let Some((_, j)) = new.iter().find(|(_, j)| j.0.lock().full()) {
+    if let Some((_, j)) = new.iter().find(|(_, j)| j.state.lock().full()) {
         tell(t, j, TOO_MANY, p.pid);
         return Err(QUOTA_EXCEEDED);
     }
     if new.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     if let Some(o) = nest {
         t.hold(o);
-        all[0].1.0.lock().parent = Some(o);
+        all[0].1.state.lock().parent = Some(o);
     }
     for (_, j) in new {
         {
-            let mut s = j.0.lock();
+            let mut s = j.state.lock();
             s.members.insert(p.pid, p.clone());
             s.total += 1;
             if s.frozen.is_some() {
@@ -256,13 +391,19 @@ fn join(t: &mut Tables, p: &Arc<Process>, id: ObjId) -> Result<()> {
             }
         }
         tell(t, j, JOINED, p.pid);
+        j.bell.ring();
     }
+    let fits = {
+        let mut vm = p.vm.lock();
+        let has = vm.sizes.charged;
+        new.iter().fold(true, |fits, (_, j)| vm.payer.join(p.pid, j, has) && fits)
+    };
     t.hold(id);
     *p.job.lock() = Some(id);
     if let Some(o) = old {
         t.unref(o);
     }
-    Ok(())
+    Ok(fits)
 }
 
 /// A job that stays as long as this does. Not to be let go of with the tables locked.
@@ -278,7 +419,7 @@ pub fn inherited(parent: &Process, away: bool) -> Result<Option<Held>> {
     let mut t = tables();
     let Some(id) = *parent.job.lock() else { return Ok(None) };
     for (i, (id, j)) in chain(&mut t, id).into_iter().enumerate() {
-        let f = j.0.lock().flags();
+        let f = j.state.lock().flags();
         if f & SILENT_BREAKAWAY == 0 && !(away && f & BREAKAWAY_OK != 0) {
             if away && i == 0 {
                 return Err(ACCESS_DENIED);
@@ -294,24 +435,37 @@ pub fn inherited(parent: &Process, away: bool) -> Result<Option<Held>> {
 pub fn enter(p: &Arc<Process>, inherited: Option<Held>, list: &[u64]) -> Result<()> {
     let mut t = tables();
     let list = list.iter().map(|&h| target(&mut t, h, right::ASSIGN_PROCESS)).collect::<Result<Vec<_>>>()?;
-    inherited.iter().map(|h| h.0).chain(list).try_for_each(|id| join(&mut t, p, id))
+    inherited.iter().map(|h| h.0).chain(list).try_for_each(|id| if join(&mut t, p, id)? { Ok(()) } else { Err(QUOTA_EXCEEDED) })
+}
+
+/// Whether a process that ends so had an exception that nobody handled.
+fn is_exception(code: u32) -> bool {
+    matches!(
+        code,
+        0x8000_0001..=0x8000_0004 | 0xC000_0005 | 0xC000_0006 | 0xC000_001D | 0xC000_0025 | 0xC000_0026
+            | 0xC000_008C..=0xC000_0096 | 0xC000_00FD | 0xC000_013A | 0xC000_02B4 | 0xC000_02B5 | 0xC000_02C9
+    )
 }
 
 /// A process has ended.
 pub fn left(t: &mut Tables, p: &Process, code: u32) {
     let Some(id) = p.job.lock().take() else { return };
     let [_, kernel, user] = *p.used.lock();
+    {
+        let mut vm = p.vm.lock();
+        let has = vm.sizes.charged;
+        vm.payer.leave(has);
+    }
     for (_, j) in chain(t, id) {
         let none = {
-            let mut s = j.0.lock();
+            let mut s = j.state.lock();
             s.members.remove(&p.pid);
             s.times[0] += kernel;
             s.times[1] += user;
             s.transfers.iter_mut().zip(p.transfers.now()).for_each(|(all, n)| *all += n);
             s.members.is_empty()
         };
-        // The codes of errors are those of exceptions that nobody handled.
-        tell(t, &j, if code >> 28 == 0xC { CRASHED } else { EXITED }, p.pid);
+        tell(t, &j, if is_exception(code) { CRASHED } else { EXITED }, p.pid);
         if none {
             tell(t, &j, NONE_LEFT, 0);
         }
@@ -321,7 +475,7 @@ pub fn left(t: &mut Tables, p: &Process, code: u32) {
 
 /// The last handle is gone.
 pub fn closed(j: &Arc<Job>) {
-    if j.0.lock().flags() & KILL_ON_CLOSE == 0 {
+    if j.state.lock().flags() & KILL_ON_CLOSE == 0 {
         return;
     }
     let j = j.clone();
@@ -331,16 +485,18 @@ pub fn closed(j: &Arc<Job>) {
 /// The object is gone.
 pub fn freed(t: &mut Tables, j: &Job) {
     let (port, parent) = {
-        let mut s = j.0.lock();
+        let mut s = j.state.lock();
+        s.gone = true;
         (s.port.take(), s.parent.take())
     };
+    j.bell.ring();
     port.map(|p| p.0).into_iter().chain(parent).for_each(|o| t.unref(o));
 }
 
 /// Ends all processes in a job, the caller last.
 fn terminate(j: &Job, code: u32) {
     let all: Vec<_> = {
-        let mut s = j.0.lock();
+        let mut s = j.state.lock();
         s.terminated += s.members.len() as u32;
         s.members.values().cloned().collect()
     };
@@ -425,15 +581,15 @@ fn query(cx: &mut Cx) -> Result<Status> {
     let b = match class {
         // Accounting; with that of input and output.
         1 | 8 | 19 => {
-            let (live, times, total, terminated, gone) = {
-                let s = j.0.lock();
-                (s.members.values().cloned().collect::<Vec<_>>(), s.times, s.total, s.terminated, s.transfers)
+            let (live, times, before, total, terminated, gone) = {
+                let s = j.state.lock();
+                (s.members.values().cloned().collect::<Vec<_>>(), s.times, s.before, s.total, s.terminated, s.transfers)
             };
             let u = live.iter().map(|p| usage::of_process(p)).fold((times, 0), |(t, f), u| {
                 ([t[0] + u.kernel, t[1] + u.user], f + u.faults)
             });
             let ([kernel, user], faults) = u;
-            let b = b.q(user).q(kernel).q(user).q(kernel).d(faults).d(total).d(live.len() as u32).d(terminated);
+            let b = b.q(user).q(kernel).q(user.saturating_sub(before[1])).q(kernel.saturating_sub(before[0])).d(faults).d(total).d(live.len() as u32).d(terminated);
             if class == 1 {
                 b
             } else {
@@ -443,22 +599,27 @@ fn query(cx: &mut Cx) -> Result<Status> {
                 if class == 8 { b } else { b.zero((len as usize).clamp(0x1B0, 0x1D0) - 96) }
             }
         }
-        2 => Blob(j.0.lock().limits[..BASIC].to_vec()),
-        9 if len as usize == EXTENDED2 => Blob(j.0.lock().limits.to_vec()),
-        9 => Blob(j.0.lock().limits[..EXTENDED].to_vec()),
+        2 => Blob(j.state.lock().limits[..BASIC].to_vec()),
+        9 => {
+            let mut b = j.state.lock().limits;
+            b[0x80..0x88].copy_from_slice(&j.purse.most_of_one().to_le_bytes());
+            b[0x88..0x90].copy_from_slice(&j.purse.most().to_le_bytes());
+            Blob(b[..if len as usize == EXTENDED2 { EXTENDED2 } else { EXTENDED }].to_vec())
+        }
         // The ids: how many there are, how many follow.
         3 => {
-            let all: Vec<_> = j.0.lock().members.keys().copied().collect();
+            let all: Vec<_> = j.state.lock().members.keys().copied().collect();
             let room = (len as usize).checked_sub(8).ok_or(INFO_LENGTH_MISMATCH)? / 8;
             let n = room.min(all.len());
             let b = all[..n].iter().fold(b.d(all.len() as u32).d(n as u32), |b, p| b.q((*p).into()));
             reply(buf, len, ret, &b.0)?;
             return Ok(if n < all.len() { BUFFER_OVERFLOW } else { SUCCESS });
         }
-        4 => b.d(j.0.lock().ui),
+        4 => b.d(j.state.lock().ui),
+        6 => b.d(j.state.lock().at_end),
         // In the older form there is one limit of memory, and bits for that form only.
         12 => {
-            let m = j.0.lock().marks;
+            let m = j.state.lock().marks;
             match len {
                 0x30 => {
                     let b = m[..6].iter().chain(&m[8..12]).fold(b, |b, v| b.d(*v));
@@ -469,11 +630,11 @@ fn query(cx: &mut Cx) -> Result<Status> {
         }
         // Limits that were reached: none that anybody was told of. What is used stands before each.
         13 => {
-            let live: Vec<_> = j.0.lock().members.values().cloned().collect();
+            let live: Vec<_> = j.state.lock().members.values().cloned().collect();
             let used: Vec<_> = live.iter().map(|p| usage::of_process(p)).collect();
-            let s = j.0.lock();
+            let s = j.state.lock();
             let time = s.times[1] + used.iter().map(|u| u.user).sum::<u64>();
-            let memory: u64 = live.iter().map(|p| usage::in_memory(p).now).sum();
+            let memory = j.purse.used();
             let limit = |i: usize| u64::from(s.marks[i + 1]) << 32 | u64::from(s.marks[i]);
             let (old, flags) = (len == 0x50, s.marks[12]);
             let b = b.d(if old { flags & 0x70204 } else { flags }).d(0);
@@ -482,21 +643,21 @@ fn query(cx: &mut Cx) -> Result<Status> {
             b.q(limit(8)).d(s.marks[10]).d(s.marks[10])
         }
         15 => {
-            let [flags, value] = j.0.lock().rate.unwrap_or_default();
+            let [flags, value] = j.state.lock().rate.unwrap_or_default();
             b.d(flags).d(value)
         }
-        16 => b.d(j.0.lock().told),
-        17 => b.q(j.0.lock().sent),
+        16 => b.d(j.state.lock().told),
+        17 => b.q(j.state.lock().sent),
         // The notification, and how often each of seven reasons has woken it: never, see class 18.
         20 => {
-            let mut s = j.0.lock();
+            let mut s = j.state.lock();
             if s.channel == 0 {
                 s.channel = super::wnf::temporary();
             }
             b.q(s.channel).zero(if len == 0x28 { 0x20 } else { 0x38 })
         }
         18 => {
-            let s = j.0.lock();
+            let s = j.state.lock();
             let apart = s.frozen == Some(true);
             b.d(if apart { APART } else { 0 })
                 .b(s.frozen.is_some().into())
@@ -505,22 +666,18 @@ fn query(cx: &mut Cx) -> Result<Status> {
                 .d(s.wake[0])
                 .d(s.wake[1])
         }
-        21 => b.b(j.0.lock().background.into()),
+        21 => b.b(j.state.lock().background.into()),
         // Its use of disks: whether it is to be counted, which it is not, and numbers of it.
-        42 => b.d(j.0.lock().disks).zero(0x44),
+        42 => b.d(j.state.lock().disks).zero(0x44),
         // Memory: now, the most, and shared, which is charged to nobody.
         28 => {
-            let all: Vec<_> = j.0.lock().members.values().cloned().collect();
-            let now = all.iter().map(|p| usage::in_memory(p).now).sum();
-            let mut s = j.0.lock();
-            s.peak = s.peak.max(now);
-            let b = b.q(now).q(s.peak);
+            let b = b.q(j.purse.used()).q(j.purse.most());
             if len == 16 { b } else { b.q(0) }
         }
         29 => b.q(0),
         // The ids of a container, which it is none of, and its own.
         30 => {
-            let mut s = j.0.lock();
+            let mut s = j.state.lock();
             if s.number == 0 {
                 s.number = new_id();
             }
@@ -540,7 +697,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
         2 => BASIC,
         9 if len == EXTENDED2 => len,
         9 => EXTENDED,
-        4 | 16 => 4,
+        4 | 6 | 16 => 4,
         7 | 18 => 16,
         15 => 8,
         21 | 22 | 23 => 1,
@@ -571,12 +728,12 @@ fn set(cx: &mut Cx) -> Result<Status> {
         }
         21 => {
             let on = cx.at::<u8>(2)? != 0;
-            j.0.lock().background = on;
+            j.state.lock().background = on;
             note!("a job in the background: {on}");
         }
         15 => {
             let [flags, value] = cx.at::<[u32; 2]>(2)?;
-            let mut s = j.0.lock();
+            let mut s = j.state.lock();
             s.rate = rate(flags, value, s.rate.is_some())?;
             note!("a job's share of the processor, {flags:#x} {value:#x}, is not held");
         }
@@ -585,12 +742,12 @@ fn set(cx: &mut Cx) -> Result<Status> {
             if told & !ALL != 0 {
                 return Err(INVALID_PARAMETER);
             }
-            j.0.lock().told = told;
+            j.state.lock().told = told;
         }
         18 => {
             let new = cx.at::<[u32; 4]>(2)?;
             let mut t = tables();
-            let mut s = j.0.lock();
+            let mut s = j.state.lock();
             if let Some(on) = s.freeze(new)? {
                 note!("{} processes of a job {}", s.members.len(), if on { "freeze" } else { "thaw" });
                 s.members.values().for_each(|p| thread::freeze(&mut t, p, on));
@@ -601,7 +758,7 @@ fn set(cx: &mut Cx) -> Result<Status> {
         }
         // Whether it stands back behind others that have a share of the processor too.
         22 => {
-            if j.0.lock().rate.is_none() {
+            if j.state.lock().rate.is_none() {
                 return Err(INVALID_PARAMETER);
             }
             note!("a job with a share of the processor does not stand back");
@@ -632,21 +789,28 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 cx.at::<[u32; 13]>(2)?
             };
             let new = marks(new)?;
-            j.0.lock().marks = new;
+            j.state.lock().marks = new;
             if new[12] != 0 {
                 note!("nobody is told of limits {:#x} of a job", new[12]);
             }
         }
-        // It has no end of its time that could have set it.
-        25 => {}
-        27 => j.0.lock().peak = 0,
+        6 => {
+            let what = cx.at::<u32>(2)?;
+            if what > TELL {
+                return Err(INVALID_PARAMETER);
+            }
+            j.state.lock().at_end = what;
+        }
+        // That its time was over.
+        25 => j.state.lock().over = false,
+        27 => j.purse.forget_most(),
         // Whether the use of disks is counted: bit 0 on, bit 1 off.
         42 => {
             let flags = cx.at::<u32>(2)?;
             if flags & !3 != 0 || flags == 0 {
                 return Err(INVALID_PARAMETER);
             }
-            j.0.lock().disks = flags;
+            j.state.lock().disks = flags;
             note!("the use of disks by a job is not counted");
         }
         // How its energy is counted: which of bits 2 and 3 are given, and their values.
@@ -673,16 +837,36 @@ fn set(cx: &mut Cx) -> Result<Status> {
                 }
             };
             let (old, pids) = {
-                let mut s = j.0.lock();
+                let mut s = j.state.lock();
                 (std::mem::replace(&mut s.port, new), s.members.keys().copied().collect::<Vec<_>>())
             };
             old.into_iter().for_each(|(o, _)| t.unref(o));
             pids.into_iter().for_each(|p| tell(&mut t, &j, JOINED, p));
         }
         _ => {
+            const RAISE_PRIORITY: u32 = 14;
             let new = unsafe { vm::bytes(buf, size) };
-            let mut s = j.0.lock();
-            s.limits[..size].copy_from_slice(&new);
+            let given = u32::from_le_bytes(*new[0x10..].first_chunk().unwrap());
+            let mut t = tables();
+            let id = target(&mut t, cx.a(0), rights::NONE)?;
+            let mut s = j.state.lock();
+            let new = State { limits: s.limits(&new)?, ..State::default() };
+            // High and real-time, and the longest turns.
+            if new.limit(PRIORITY, 0x38).is_some_and(|c| matches!(c as u8, 3 | 4)) || new.word(0x3C) > 5 {
+                token::demand(RAISE_PRIORITY)?;
+            }
+            let starts = given & ALL_TIME != 0;
+            if starts {
+                (s.before, s.over) = (s.all_times(), false);
+            }
+            s.limits = new.limits;
+            j.purse.limit(s.limit(ALL_MEMORY, 0x78), s.limit(EACH_MEMORY, 0x70));
+            let held = s.flags() & (EACH_TIME | ALL_TIME) != 0;
+            if held && s.timed.is_none() {
+                s.timed = Some(id);
+                quota::keep_time(j.clone());
+            }
+            j.bell.ring();
             if s.flags() & NOT_HELD != 0 {
                 note!("limits {:#x} of a job are not held", s.flags() & NOT_HELD);
             }
@@ -698,7 +882,11 @@ pub const TABLE: &[(&str, Handler)] = &[
         let p = process::target(cx.a(1), rights::process::SET_QUOTA | rights::process::TERMINATE)?;
         let mut t = tables();
         let id = target(&mut t, cx.a(0), right::ASSIGN_PROCESS)?;
-        join(&mut t, &p, id)?;
+        if !join(&mut t, &p, id)? {
+            drop(t);
+            process::end(&p, QUOTA_EXCEEDED, true);
+            return Err(QUOTA_EXCEEDED);
+        }
         if let Some((id, _)) = restricting(&mut t, &p).into_iter().find(|j| j.1 != 0) {
             t.hold(id);
             let (job, process) = (t.body(id), t.body(*p.id.get().unwrap()));
@@ -717,7 +905,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         let p = process::target(cx.a(0), rights::process::QUERY_LIMITED)?;
         let yes = match cx.a(1) {
             0 => p.job.lock().is_some(),
-            h => get(h, right::QUERY)?.0.lock().members.contains_key(&p.pid),
+            h => get(h, right::QUERY)?.state.lock().members.contains_key(&p.pid),
         };
         Ok(if yes { IN_JOB } else { NOT_IN_JOB })
     }),
@@ -745,6 +933,30 @@ mod tests {
         for what in [0, 0x10, APART, APART | FILTER] {
             assert_eq!(s.freeze([what, 0, 0, 0]), Err(INVALID_PARAMETER));
         }
+    }
+
+    #[test]
+    fn limits() {
+        let mut s = State::default();
+        let form = |flags: u32, at: usize, v: u64, len: usize| {
+            let mut b = vec![0; len];
+            b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            b[0x10..0x14].copy_from_slice(&flags.to_le_bytes());
+            b
+        };
+        assert_eq!(s.limits(&form(ALL_TIME, 8, 0, BASIC)), Err(INVALID_PARAMETER));
+        assert_eq!(s.limits(&form(ALL_MEMORY, 0x78, 0x1000, BASIC.max(0x80))), Err(INFO_LENGTH_MISMATCH));
+        assert_eq!(s.limits(&form(ALL_MEMORY, 0x78, 0xFFF, EXTENDED)), Err(INVALID_PARAMETER));
+        assert_eq!(s.limits(&form(TOTAL_MEMORY, 0x90 - 8, 0, EXTENDED)), Err(INVALID_PARAMETER));
+        s.limits = s.limits(&form(ALL_MEMORY, 0x78, 0x2345, EXTENDED)).unwrap();
+        assert_eq!((s.limit(ALL_MEMORY, 0x78), s.limit(EACH_MEMORY, 0x70), s.word(0x3C)), (Some(0x2000), None, 5));
+        // The short form leaves that on memory alone.
+        s.limits = s.limits(&form(ALL_TIME, 8, 77, BASIC)).unwrap();
+        assert_eq!((s.flags(), s.limit(ALL_TIME, 8)), (ALL_TIME | ALL_MEMORY, Some(77)));
+        s.limits = s.limits(&form(KEEP_TIME, 8, 99, EXTENDED)).unwrap();
+        assert_eq!((s.flags(), s.limit(ALL_TIME, 8), s.long(0x78)), (ALL_TIME, Some(77), 0));
+        s.limits = s.limits(&form(0, 8, 99, BASIC)).unwrap();
+        assert_eq!((s.flags(), s.long(8)), (0, 0));
     }
 
     #[test]

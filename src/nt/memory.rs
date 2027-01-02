@@ -255,7 +255,13 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
             (s, len)
         };
         if kind & MEM_COMMIT != 0 {
-            vm.commit(start, len, prot)?;
+            vm.commit(start, len, prot).inspect_err(|_| {
+                if kind & MEM_RESERVE != 0 && kind & MEM_REPLACE_PLACEHOLDER != 0 {
+                    let _ = vm.empty(start, len);
+                } else if new {
+                    let _ = vm.release(start, 0);
+                }
+            })?;
         }
         if native {
             vm.set_native(start, len, true);

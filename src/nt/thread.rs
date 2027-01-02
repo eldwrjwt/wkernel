@@ -670,8 +670,9 @@ pub fn new_stack(reserve: u64, commit: u64) -> Result<(u64, u64, u64)> {
     let highest = vm.highest();
     let base = vm.reserve(0, reserve, PAGE_READWRITE, MEM_PRIVATE, highest, 0)?;
     let top = base + reserve;
-    vm.commit(top - commit, commit, PAGE_READWRITE)?;
-    vm.commit(top - commit - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD)?;
+    vm.commit(top - commit, commit, PAGE_READWRITE)
+        .and_then(|()| vm.commit(top - commit - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD))
+        .inspect_err(|_| _ = vm.release(base, 0))?;
     Ok((top, top - commit, base))
 }
 
