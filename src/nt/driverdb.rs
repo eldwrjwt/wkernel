@@ -2,10 +2,12 @@
 //! of which one is in the SYSTEM hive and the other one has a hive of its own. An object is
 //! named alone, or after the database it is in: `@SYSTEM:disk.inf`.
 use super::{
-    devquery::{GUID, NUMBER, TEXT, TRUTH},
+    devquery::{DATE, GUID, NUMBER, TEXT, TRUTH},
+    pnp::{CONTROL, ENUM},
     registry::{self, registry},
+    swdevice, zone,
 };
-use crate::status::*;
+use crate::{km::pnp::braces, status::*};
 use wk_registry::{KeyId, Registry, utf16};
 
 const DATABASES: [&str; 2] = ["SYSTEM", "DRIVERS"];
@@ -15,7 +17,6 @@ const PARTS: [&str; 4] = ["DriverPackages", "DriverInfFiles", "DriverFiles", "De
 
 const SHORT: u32 = 0x5;
 const LONG: u32 = 0x9;
-const DATE: u32 = 0x10;
 const TEXTS: u32 = 0x2012;
 
 /// A property: its number, which value it is, and its type there.
@@ -177,10 +178,150 @@ fn look(r: &Registry, k: KeyId, kind: u32, group: &[u8; 16], number: u32) -> Res
     Ok((*kind, data))
 }
 
+/// What a package says of a device that it has the driver for.
+struct Driver {
+    /// Whether it has a service, which does the work.
+    service: bool,
+    /// The GUID of the class.
+    class: String,
+    inf: String,
+    section: String,
+    /// Each as the package refers to it, and the text.
+    device: [String; 2],
+    maker: [String; 2],
+    provider: String,
+    /// Of day and version, as in the package.
+    date: [u8; 8],
+    version: [u8; 8],
+}
+
+/// The driver for devices with an ID, as in `ROOT\BasicDisplay`.
+fn driver_for(r: &mut Registry, id: &str) -> Option<Driver> {
+    let devices = find(r, DATABASE + 4, id).ok()?;
+    let files: Vec<_> = (0..).map_while(|i| Some(String::from_utf16_lossy(&r.enum_value(devices, i).ok()?.name))).collect();
+    files.into_iter().find_map(|inf| driver_in(r, &inf, id))
+}
+fn driver_in(r: &mut Registry, inf: &str, id: &str) -> Option<Driver> {
+    let text = |r: &Registry, k, name: &str| r.value(k, &utf16(name)).ok().map(|v| registry::units_of(&v.data));
+    let k = find(r, DATABASE + 2, inf).ok()?;
+    let package = text(r, k, "Active")?;
+    let package = find(r, DATABASE + 1, &package).ok()?;
+    let mut open = |name: &str| r.open_key(Some(package), &utf16(name), false).ok();
+    let (about, strings) = (open(&format!(r"Descriptors\{id}"))?, open("Strings"));
+    let called = |name: &str| {
+        let said = text(r, about, name)?;
+        let found = said.strip_prefix('%').and_then(|s| s.strip_suffix('%')).and_then(|s| text(r, strings?, s));
+        Some([said.clone(), found.unwrap_or(said)])
+    };
+    let (device, maker, section) = (called("Description")?, called("Manufacturer")?, text(r, about, "Configuration")?);
+    let configuration = r.open_key(Some(package), &utf16(&format!(r"Configurations\{section}")), false).ok()?;
+    let v = r.value(package, &utf16("Version")).ok()?.data.to_vec();
+    Some(Driver {
+        service: text(r, configuration, "Service").is_some_and(|s| !s.is_empty()),
+        class: braces(v.get(8..0x18)?.try_into().ok()?),
+        device,
+        maker,
+        section,
+        provider: text(r, package, "Provider")?,
+        date: v.get(0x18..0x20)?.try_into().ok()?,
+        version: v.get(0x20..0x28)?.try_into().ok()?,
+        inf: inf.into(),
+    })
+}
+
+impl Driver {
+    /// A text as setup refers to it: where it is, and what it is if it is not found there.
+    fn refer(&self, [key, text]: &[String; 2]) -> String {
+        if key == text { text.clone() } else { format!("@{},{key};{text}", self.inf) }
+    }
+    /// The values of the driver's key.
+    fn values(&self, id: &str) -> Vec<(&'static str, u32, Vec<u8>)> {
+        let (year, month, day) = zone::day(u64::from_le_bytes(self.date));
+        let v: [u16; 4] = std::array::from_fn(|i| u16::from_le_bytes([self.version[2 * i], self.version[2 * i + 1]]));
+        let texts = [
+            ("DriverDesc", self.device[1].clone()),
+            ("ProviderName", self.provider.clone()),
+            ("InfPath", self.inf.clone()),
+            ("InfSection", self.section.clone()),
+            ("MatchingDeviceId", id.into()),
+            ("DriverDate", format!("{month}-{day}-{year}")),
+            ("DriverVersion", format!("{}.{}.{}.{}", v[3], v[2], v[1], v[0])),
+        ];
+        let texts = texts.map(|(name, s)| (name, 1, swdevice::text(&s)));
+        texts.into_iter().chain([("DriverDateData", 3, self.date.to_vec())]).collect()
+    }
+}
+
+/// The class that setup gives a device, by its GUID, the service that drives it, and the key of its
+/// driver among those of classes.
+pub struct Place<'a> {
+    pub class: &'a str,
+    pub service: &'a str,
+    pub key: &'a str,
+}
+
+/// Writes down what setup would when it gives a device its driver, which is that for the first of
+/// `ids` that any is for. Without a place the package says the class, and only one that needs no
+/// service fits: nobody would start it.
+pub fn set_up(ids: &[String], instance: &str, place: Option<Place>) -> Result<()> {
+    if registry::text(&format!(r"{ENUM}\{instance}"), "Driver").is_some() {
+        return Ok(());
+    }
+    let first = || ids.iter().find_map(|id| Some((id, driver_for(&mut registry(), id)?)));
+    // Most of what the kernel has is in the database that is there from the start.
+    let found = first().or_else(|| {
+        registry::mount_drivers();
+        first()
+    });
+    let (id, d) = found.ok_or(NOT_FOUND)?;
+    let text = |name, s: &str| (name, 1, swdevice::text(s));
+    let mut values = vec![
+        text("DeviceDesc", &d.refer(&d.device)),
+        text("Mfg", &d.refer(&d.maker)),
+        ("ConfigFlags", swdevice::NUMBER, vec![0; 4]),
+    ];
+    let (class, key) = match place {
+        Some(p) => {
+            values.extend([text("Service", p.service), ("HardwareID", swdevice::TEXTS, swdevice::list(ids))]);
+            (p.class.to_string(), p.key.to_string())
+        }
+        None if d.service => return Err(NOT_SUPPORTED),
+        None => {
+            let all = format!(r"{CONTROL}\Class\{}", d.class);
+            let free = (0..10_000).find(|n| registry::spelling(&format!(r"{all}\{n:04}")).is_none());
+            let key = format!(r"{}\{:04}", d.class, free.ok_or(NOT_FOUND)?);
+            (d.class.clone(), key)
+        }
+    };
+    values.extend(registry::text(&format!(r"{CONTROL}\Class\{class}"), "Class").map(|name| text("Class", &name)));
+    values.extend([text("ClassGUID", &class), text("Driver", &key)]);
+    swdevice::write(ENUM, instance, values)?;
+    swdevice::write(&format!(r"{CONTROL}\Class"), &key, d.values(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wk_registry::CreateOptions;
+
+    #[test]
+    fn a_driver_has_a_day_and_a_version() {
+        let d = Driver {
+            service: false,
+            class: String::new(),
+            inf: "a.inf".into(),
+            section: "S".into(),
+            device: ["%x%".into(), "A device".into()],
+            maker: ["Me".into(), "Me".into()],
+            provider: "P".into(),
+            date: 0x01C6_94C5_A38C_8000u64.to_le_bytes(),
+            version: 0x000A_0000_65F4_047Eu64.to_le_bytes(),
+        };
+        let all = d.values(r"ROOT\A");
+        let of = |name: &str| registry::units_of(&all.iter().find(|v| v.0 == name).unwrap().2);
+        assert_eq!((of("DriverDate"), of("DriverVersion")), ("6-21-2006".into(), "10.0.26100.1150".into()));
+        assert_eq!((d.refer(&d.device), d.refer(&d.maker)), ("@a.inf,%x%;A device".into(), "Me".into()));
+    }
 
     #[test]
     fn a_name_may_say_which_database() {

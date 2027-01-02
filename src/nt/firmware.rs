@@ -117,7 +117,7 @@ fn processor(t: &mut Vec<u8>, m: &Machine) {
     // In its socket and enabled; no numbers; 64 bits, several cores.
     let b = b.b(0x41).b(UNKNOWN).w(handle(1)).w(handle(2)).w(handle(3)).b(0).b(0).b(0).b(all as u8).b(all as u8).b(all as u8);
     let b = b.w(if n > 1 { 0xC } else { 4 }).w(UNKNOWN.into()).w(all).w(all).w(all);
-    structure(t, 4, PROCESSOR, &b.0, &["CPU 0", &m.vendor, "wkernel virtual processor"]);
+    structure(t, 4, PROCESSOR, &b.0, &["CPU 0", &m.vendor, super::sysinfo::PROCESSOR]);
     for &level in &levels {
         let total: u64 = of(level).map(|c| u64::from(c.size) * u64::from(n.div_ceil(c.shared))).sum();
         // In kilobytes, or in units of 64 of them.

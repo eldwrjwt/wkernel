@@ -8,9 +8,10 @@ use crate::{
     lock::Mutex,
     nt::{
         devquery::Query,
+        driverdb::{self, Place},
         input::{KINDS, Kind, answer},
         registry, section,
-        swdevice::Software,
+        swdevice::{self, Software},
         ustr,
     },
     ob::{Object, tables},
@@ -204,7 +205,13 @@ fn add(driver: u64, name: &str, instance: String) -> Result<u64> {
     if r != SUCCESS {
         return Err(r);
     }
-    pnp().nodes.lock().push(Node { device, driver, name: name.into(), instance, class: DISPLAY, started: false });
+    pnp().nodes.lock().push(Node { device, driver, name: name.into(), instance: instance.clone(), class: DISPLAY, started: false });
+    if let Some(id) = instance.strip_suffix(r"\0000") {
+        let key = class_key(&pnp().nodes.lock(), device).ok_or(NOT_FOUND)?;
+        if let Err(e) = driverdb::set_up(&[id.into()], &instance, Some(Place { class: DISPLAY.1, service: name, key: &key })) {
+            note!("nothing is known of {instance}: {e:#x}");
+        }
+    }
     Ok(device)
 }
 /// The same on a PCI bus; the name of its driver's key among those of classes.
@@ -300,9 +307,9 @@ pub fn add_input() {
     // GUID_DEVINTERFACE_KEYBOARD, GUID_DEVINTERFACE_MOUSE
     const TAIL: [u8; 12] = [0xEF, 0x56, 0xD1, 0x11, 0xBC, 0x8C, 0, 0xA0, 0xC9, 0x14, 0x05, 0xDD];
     let with = |head: [u8; 4]| std::array::from_fn(|i| if i < 4 { head[i] } else { TAIL[i - 4] });
-    for (kind, name, class, head) in [
-        (Kind::Keyboard, "kbdclass", KEYBOARD, [0xC3, 0x96, 0x4B, 0x88]),
-        (Kind::Mouse, "mouclass", MOUSE, [0x4C, 0xE4, 0x8D, 0x37]),
+    for (kind, name, about, class, head) in [
+        (Kind::Keyboard, "kbdclass", "wkernel keyboard", KEYBOARD, [0xC3, 0x96, 0x4B, 0x88]),
+        (Kind::Mouse, "mouclass", "wkernel mouse", MOUSE, [0x4C, 0xE4, 0x8D, 0x37]),
     ] {
         let driver = io::plain_driver(name, input);
         let (mut device, mut path) = (0, [0u64; 2]);
@@ -316,6 +323,9 @@ pub fn add_input() {
         }
         kernel().input.objects[kind as usize].store(device, Release);
         pnp().nodes.lock().push(Node { device, driver, name: name.into(), instance: in_root(name), class, started: true });
+        if let Err(e) = swdevice::describe(&in_root(name), &format!(r"ROOT\{name}"), name, class, &[("DeviceDesc", about), ("Mfg", "wkernel")]) {
+            note!("{about} is not in the registry: {e:#x}");
+        }
         if let Some(link) = interface(device, with(head), "") {
             switch(&link, true);
         }

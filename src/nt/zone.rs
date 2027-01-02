@@ -162,6 +162,11 @@ fn date(n: i64) -> (i64, i64, i64) {
     (year, month, n - days(year, month, 1) + 1)
 }
 
+/// The year, month and day of a time of NT.
+pub fn day(time: u64) -> (i64, i64, i64) {
+    date(time as i64 / DAY - EPOCH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

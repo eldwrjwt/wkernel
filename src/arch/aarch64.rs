@@ -25,6 +25,8 @@ pub const MACHINE: u16 = 0xAA64;
 pub const AUDIT_ARCH: u32 = 0xC000_00B7;
 /// PROCESSOR_ARCHITECTURE_ARM64
 pub const PROCESSOR_ARCHITECTURE: u16 = 12;
+/// What these bits are on ARM64 is not known.
+pub const NO_EXECUTE: u32 = 0;
 /// How far apart data of different processors should lie.
 pub const SHARED_ALIGNMENT: u32 = 128;
 pub const PROCESSOR_ARCHITECTURE_NAME: &str = "ARM64";

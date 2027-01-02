@@ -48,6 +48,7 @@ const REMOVED: u32 = 3;
 
 // Types of properties.
 const EMPTY: u32 = 0;
+pub const DATE: u32 = 0x10;
 pub const NUMBER: u32 = 7;
 pub const GUID: u32 = 0xD;
 pub const TRUTH: u32 = 0x11;

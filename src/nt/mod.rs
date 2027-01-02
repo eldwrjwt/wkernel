@@ -43,7 +43,7 @@ pub mod firmware;
 pub mod keywatch;
 pub mod usage;
 pub mod uuid;
-mod pnp;
+pub mod pnp;
 pub mod watch;
 pub mod pipe;
 pub mod pcw;

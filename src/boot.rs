@@ -621,6 +621,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
         let first = program.to_lowercase().ends_with("smss.exe");
         namespace(!first);
         nt::disk::report();
+        nt::pnp::report_processors();
         let (host, path) = locate(&program)?;
         let exe = section::image(&host)?;
         if !nt::narrow::runs(&exe.pe) {

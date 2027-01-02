@@ -3,11 +3,12 @@
 //!
 //! An open file is one device. It goes with the file, or stays if its maker says that it shall
 //! live as long as its parent; all parents are there until the system ends. Such a device has
-//! a name below `SWD`, properties and interfaces, but nothing behind it: no driver is ever
-//! installed, and one that cannot do without has that problem.
+//! a name below `SWD`, properties and interfaces, but nothing behind it: only what the driver
+//! store says of it is written down, and one that cannot do without a service has that problem.
 use super::{
     Attributes, Blob, Cx,
     devquery::{self, Key, Reader, Value, body},
+    driverdb,
     io::{self, Device, Io, Request},
     registry::registry,
     token,
@@ -71,6 +72,8 @@ pub struct Software {
     /// The driver and the class of one that the kernel has.
     pub driver: &'static str,
     pub class: Option<pnp::Class>,
+    /// Whether setup would have given it a driver.
+    known: bool,
     flags: u32,
     container: Option<[u8; 16]>,
     properties: Properties,
@@ -106,6 +109,7 @@ impl Software {
             parent: super::pnp::ROOT.into(),
             driver,
             class: Some(class),
+            known: !driver.is_empty(),
             flags: 0,
             container: None,
             properties: vec![],
@@ -115,13 +119,7 @@ impl Software {
     }
     /// Puts what is known of it where the setup of a device does.
     pub fn write_down(&self, hardware: &str, texts: &[(&str, &str)]) -> Result<()> {
-        let can = 0xB0u32;
-        let (name, guid) = self.class.unwrap_or_default();
-        let mut values = vec![("Capabilities", NUMBER, can.to_le_bytes().to_vec()), ("ConfigFlags", NUMBER, vec![0; 4])];
-        values.push(("HardwareID", TEXTS, list(&[hardware.into()])));
-        let own = [("Class", name), ("ClassGUID", guid), ("Service", self.driver)];
-        values.extend(own.iter().chain(texts).map(|(value, s)| (*value, TEXT, text(s))));
-        write(&self.name, values)
+        describe(&self.name, hardware, self.driver, self.class.unwrap_or_default(), texts)
     }
     /// Its state and what is wrong with it.
     pub fn condition(&self) -> (u32, u32) {
@@ -132,7 +130,7 @@ impl Software {
         const NOT_SHOWN: u32 = 0x4000_0000;
         const NOT_INSTALLED: u32 = 28;
         let shown = if self.flags & HIDDEN != 0 { NOT_SHOWN } else { 0 };
-        let loaded = if self.driver.is_empty() { 0 } else { LOADED };
+        let loaded = if self.known { LOADED } else { 0 };
         if self.flags & NEEDS_DRIVER != 0 { (NT | shown | PROBLEM, NOT_INSTALLED) } else { (NT | shown | loaded | STARTED, 0) }
     }
     pub fn container(&self) -> Option<[u8; 16]> {
@@ -202,19 +200,21 @@ fn wanted(b: &[u8]) -> Result<Wanted> {
 
 // Types of values in the registry.
 const TEXT: u32 = 1;
-const NUMBER: u32 = 4;
-const TEXTS: u32 = 7;
-fn text(s: &str) -> Vec<u8> {
+pub const NUMBER: u32 = 4;
+pub const TEXTS: u32 = 7;
+pub fn text(s: &str) -> Vec<u8> {
     Blob::default().wide(s).w(0).0
 }
-fn list(l: &[String]) -> Vec<u8> {
+pub fn list(l: &[String]) -> Vec<u8> {
     l.iter().fold(Blob::default(), |b, s| b.wide(s).w(0)).w(0).0
 }
 
-/// Writes down what is known of a device in general.
-fn record(name: &str, w: &Wanted) -> Result<()> {
-    // Removable, known by its name alone, installed without asking, and works without a driver.
-    let can = [(REMOVABLE, 4), (!0, 0x10), (SILENT, 0x20)].iter().filter(|c| w.flags & c.0 != 0 || c.0 == !0).map(|c| c.1).sum::<u32>()
+/// Writes down what is known of a device in general. With a driver it is described by that, and its
+/// maker's text is its own name.
+fn record(name: &str, w: &Wanted, known: bool) -> Result<()> {
+    // Removable, known by its name alone, may go at any time, installed without asking, and works
+    // without a driver.
+    let can = [(REMOVABLE, 4), (!0, 0x90), (SILENT, 0x20)].iter().filter(|c| w.flags & c.0 != 0 || c.0 == !0).map(|c| c.1).sum::<u32>()
         | if w.flags & NEEDS_DRIVER == 0 { 0x40 } else { 0 };
     let mut values = vec![("Capabilities", NUMBER, can.to_le_bytes().to_vec())];
     for (value, l) in [("HardwareID", &w.hardware), ("CompatibleIDs", &w.compatible)] {
@@ -222,15 +222,26 @@ fn record(name: &str, w: &Wanted) -> Result<()> {
             values.push((value, TEXTS, list(l)));
         }
     }
-    for (value, s) in [("DeviceDesc", &w.description), ("LocationInformation", &w.location)] {
+    for (value, s) in [(if known { "FriendlyName" } else { "DeviceDesc" }, &w.description), ("LocationInformation", &w.location)] {
         values.extend(s.as_ref().map(|s| (value, TEXT, text(s))));
     }
     values.extend(w.container.map(|c| ("ContainerID", TEXT, text(&braces(&c)))));
-    write(name, values)
+    write(super::pnp::ENUM, name, values)
 }
-fn write(name: &str, values: Vec<(&str, u32, Vec<u8>)>) -> Result<()> {
+/// Writes down what a device is that the kernel itself has.
+pub fn describe(name: &str, hardware: &str, driver: &str, (class, guid): pnp::Class, texts: &[(&str, &str)]) -> Result<()> {
+    // Known by its name alone, installed without asking, and may go at any time.
+    let can = 0xB0u32;
+    let mut values = vec![("Capabilities", NUMBER, can.to_le_bytes().to_vec()), ("ConfigFlags", NUMBER, vec![0; 4])];
+    values.push(("HardwareID", TEXTS, list(&[hardware.into()])));
+    let own = [("Class", class), ("ClassGUID", guid), ("Service", driver)];
+    values.extend(own.iter().chain(texts).filter(|v| !v.1.is_empty()).map(|(value, s)| (*value, TEXT, text(s))));
+    write(super::pnp::ENUM, name, values)
+}
+/// Writes values of a key below `root`, which is made if it is not there.
+pub fn write(root: &str, name: &str, values: Vec<(&str, u32, Vec<u8>)>) -> Result<()> {
     let mut r = registry();
-    let mut k = r.open_key(None, &utf16(super::pnp::ENUM), false).map_err(|e| e.ntstatus())?;
+    let mut k = r.open_key(None, &utf16(root), false).map_err(|e| e.ntstatus())?;
     for part in name.split('\\') {
         k = r.create_key(Some(k), &utf16(part), &CreateOptions::default()).map_err(|e| e.ntstatus())?.0;
     }
@@ -256,7 +267,11 @@ impl Device for Maker {
 
 impl Maker {
     fn create(&self, b: &[u8]) -> Result<Vec<u8>> {
-        let w = wanted(b)?;
+        let mut w = wanted(b)?;
+        if w.flags & NEEDS_DRIVER == 0 {
+            // What fits any that can do without a driver, and any at all.
+            w.compatible.extend([r"SWD\GenericRaw", r"SWD\Generic"].map(String::from));
+        }
         if !super::pnp::is_there(&w.parent) {
             return Err(OBJECT_NAME_NOT_FOUND);
         }
@@ -265,13 +280,16 @@ impl Maker {
         if made.is_some() {
             return Err(INVALID_DEVICE_REQUEST);
         }
-        record(&name, &w)?;
+        let ids = [&w.hardware[..], &w.compatible].concat();
+        let known = w.flags & NEEDS_DRIVER == 0 && driverdb::set_up(&ids, &name, None).is_ok();
+        record(&name, &w, known)?;
         let mut all = pnp::software().lock();
         match all.iter_mut().find(|d| d.name.eq_ignore_ascii_case(&name)) {
             Some(d) if d.held => return Err(OBJECT_NAME_COLLISION),
             // One that has stayed gets a maker again.
             Some(d) => {
                 d.held = true;
+                d.known = known;
                 set(&mut d.properties, w.properties);
                 self.stays.store(true, Release);
             }
@@ -280,6 +298,7 @@ impl Maker {
                 parent: w.parent,
                 driver: "",
                 class: None,
+                known,
                 flags: w.flags,
                 container: w.container,
                 properties: w.properties,

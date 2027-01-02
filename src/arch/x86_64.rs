@@ -27,6 +27,9 @@ pub const TRANSLATED_MACHINE: Option<u16> = None;
 pub const AUDIT_ARCH: u32 = 0xC000_003E;
 /// PROCESSOR_ARCHITECTURE_AMD64
 pub const PROCESSOR_ARCHITECTURE: u16 = 9;
+/// Among the bits of what the system makes of the processor: pages of data cannot be executed, and
+/// in 32-bit programs neither.
+pub const NO_EXECUTE: u32 = 0xA000_0000;
 /// How far apart data of different processors should lie.
 pub const SHARED_ALIGNMENT: u32 = 64;
 pub const PROCESSOR_ARCHITECTURE_NAME: &str = "AMD64";

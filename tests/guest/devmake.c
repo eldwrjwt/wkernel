@@ -20,6 +20,9 @@ API void DevCloseObjectQuery(H);
 API U32 CM_Locate_DevNodeW(U32 *, const W *, U32);
 API U32 CM_Get_DevNode_Status(U32 *, U32 *, U32, U32);
 API U32 CM_Get_DevNode_PropertyW(U32, const void *, U32 *, void *, U32 *, U32);
+API U32 CM_Get_DevNode_Property_Keys(U32, void *, U32 *, U32);
+API U32 CM_Get_First_Log_Conf(H *, U32, U32);
+API void Sleep(U32);
 API H CreateEventW(void *, int, int, const W *);
 API int SetEvent(H);
 API U32 WaitForSingleObject(H, U32);
@@ -82,7 +85,9 @@ void start(void) {
   IS(CM_Locate_DevNodeW(&node, name, 0), 0);
   IS(CM_Get_DevNode_Status(&status, &problem, node, 0), 0); IS(status & 0x408, 8); IS(problem, 0);
   size = 4; IS(CM_Get_DevNode_PropertyW(node, &key, &type, &value, &size, 0), 0); IS(type, 7); IS(value, 7);
-  size = sizeof b; IS(CM_Get_DevNode_PropertyW(node, &about, &type, b, &size, 0), 0); IS(same(b, L"A device"), 1);
+  // Setup may have made it the friendly name already.
+  size = sizeof b; IS(CM_Get_DevNode_PropertyW(node, &about, &type, b, &size, 0), 0);
+  about.n = 14; if (!same(b, L"A device")) { size = sizeof b; IS(CM_Get_DevNode_PropertyW(node, &about, &type, b, &size, 0), 0); IS(same(b, L"A device"), 1); }
   // No two with one name.
   IS((U32)make(&info, 0, 0, &twin), 0x800700B7);
   value = 8; IS(SwDevicePropertySet(h, 1, &p), 0); value = 0;
@@ -107,6 +112,28 @@ void start(void) {
   IS(CM_Locate_DevNodeW(&node, name, 0), 0);
   IS(CM_Get_DevNode_Status(&status, &problem, node, 0), 0); IS(status & 0x408, 0x400); IS(problem, 28);
   SwDeviceClose(h); DevCloseObjectQuery(q);
+  // One of a kind that the driver store knows is described by that, and its own text is its name.
+  // Setup may come later. Small systems have no such entry.
+  info.id = L"Three"; info.flags = 6; info.compatible = L"SWD\\GenericRaw\0";
+  IS(make(&info, 1, &p, &h), 0); IS(result, 0); IS(CM_Locate_DevNodeW(&node, name, 0), 0);
+  #define GET(which) (about.n = which, size = sizeof b, b[0] = 0, CM_Get_DevNode_PropertyW(node, &about, &type, b, &size, 0))
+  for (int i = 0; i < 20 && GET(9); i++) Sleep(100);
+  if (!GET(9)) {
+    IS(same(b, L"SoftwareDevice"), 1); IS(GET(2), 0); IS(same(b, L"A device"), 0); IS(GET(14), 0); IS(same(b, L"A device"), 1);
+    IS(GET(13), 0); IS(same(b, L"Microsoft"), 1); IS(GET(11), 0); IS(size, 0x58); IS(GET(10), 0); IS(size, 16);
+    struct { GUID g; U32 n; } driver = {{0xA8B865DD, 0x2E3D, 0x4094, {0xAD, 0x97, 0xE5, 0x93, 0xA7, 0x0C, 0x75, 0xD6}}, 5};
+    size = sizeof b; IS(CM_Get_DevNode_PropertyW(node, &driver, &type, b, &size, 0), 0); IS(same(b, L"c_swdevice.inf"), 1);
+    driver.n = 2; size = sizeof b; IS(CM_Get_DevNode_PropertyW(node, &driver, &type, b, &size, 0), 0); IS(type, 0x10); IS(size, 8);
+  } else { text("no driver store\r\n"); IS(GET(2), 0); IS(same(b, L"A device"), 1); }
+  // The keys of all properties, its own among them.
+  static struct { GUID g; U32 n; } keys[200]; count = 0;
+  IS(CM_Get_DevNode_Property_Keys(node, 0, (U32 *)&count, 0), 0x1A); IS(count > 5, 1);
+  U32 all = 200, found = 0; IS(CM_Get_DevNode_Property_Keys(node, keys, &all, 0), 0); IS(all, count);
+  for (U32 i = 0; i < all; i++) found += keys[i].n == 2 && keys[i].g.a == own.a;
+  IS(found, 1);
+  // It has been given no memory or interrupts.
+  H conf; IS(CM_Get_First_Log_Conf(&conf, node, 2), 0xE);
+  SwDeviceClose(h);
   text(bad ? "devmake: FAILED\r\n" : "devmake: all passed\r\n");
   ExitProcess(bad);
 }

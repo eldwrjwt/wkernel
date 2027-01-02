@@ -59,6 +59,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
 ];
 
+/// What a processor is called.
+pub const PROCESSOR: &str = "wkernel virtual processor";
 /// As many as there were at the start: processes get the answer with the fork. To ask the host each
 /// time takes a dozen calls, and would tell a thread that is bound to one processor of that alone.
 pub fn processors() -> u32 {
@@ -298,7 +300,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             static LEVEL: OnceLock<(u16, u16)> = OnceLock::new();
             let (level, revision) = *LEVEL.get_or_init(arch::processor_level);
             // To 32-bit programs it is one for x86, whatever it is.
-            b.w(if class == 1 { arch::PROCESSOR_ARCHITECTURE } else { 0 }).w(level).w(revision).w(n as u16).d(0)
+            b.w(if class == 1 { arch::PROCESSOR_ARCHITECTURE } else { 0 }).w(level).w(revision).w(n as u16).d(arch::NO_EXECUTE)
         }
         // SystemTimeOfDayInformation
         3 => {

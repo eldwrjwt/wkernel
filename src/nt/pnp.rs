@@ -2,7 +2,7 @@
 //! which stay, and those that programs make.
 use super::{
     Blob, Cx,
-    devquery::{self, GUID, Key, NUMBER, TEXT, TRUTH, Value},
+    devquery::{self, DATE, GUID, Key, NUMBER, TEXT, TRUTH, Value},
     driverdb,
     etw::guid,
     narrow, put,
@@ -24,6 +24,8 @@ const ALIAS: u32 = 0x47_083F;
 /// A property of a device or an interface by its key, and one of a device by its number.
 const PROPERTY: u32 = 0x47_0813;
 const OLD_PROPERTY: u32 = 0x47_081B;
+/// The keys of all properties that something has.
+const PROPERTY_KEYS: u32 = 0x47_080F;
 /// Whether a device works.
 const CONDITION: u32 = 0x47_0827;
 /// The objects of a kind in the driver store, and the registry key of one.
@@ -39,7 +41,7 @@ const LOCATE: u32 = 0x47_0843;
 const LISTEN: u32 = 0x47_080C;
 /// What is known about devices, by name.
 pub const ENUM: &str = r"\Registry\Machine\System\CurrentControlSet\Enum";
-const CONTROL: &str = r"\Registry\Machine\System\CurrentControlSet\Control";
+pub const CONTROL: &str = r"\Registry\Machine\System\CurrentControlSet\Control";
 /// The parent, a child or the next sibling of a device.
 const RELATION: u32 = 0x47_0823;
 /// DELETE_PENDING, which programs take for the answer that there is no such device.
@@ -59,6 +61,19 @@ const SERVICE: u32 = 2;
 const OF_CLASS: u32 = 0x80;
 /// Only what can be used now.
 const NOW: u32 = 0x1_0000;
+
+/// Has a device for each processor.
+pub fn report_processors() {
+    const CLASS: pnp::Class = ("Processor", "{50127dc3-0f36-415e-a6cc-4cb3be910b65}");
+    for i in 0..super::sysinfo::processors() {
+        let d = swdevice::Software::built_in(&format!(r"WKERNEL\PROCESSOR\{i}"), "", CLASS, vec![]);
+        let about = [("DeviceDesc", super::sysinfo::PROCESSOR), ("Mfg", "wkernel")];
+        if let Err(e) = d.write_down(r"WKERNEL\Processor", &about) {
+            note!("{} is not in the registry: {e:#x}", d.name);
+        }
+        pnp::software().lock().push(d);
+    }
+}
 
 fn answer(out: u64, data: &[u8]) -> Result<(Status, u64)> {
     unsafe { vm::store(out, data) };
@@ -123,6 +138,18 @@ const GENERAL: [u8; 16] = [0x4E, 0x25, 0x5C, 0xA4, 0x1C, 0xDF, 0xFD, 0x4E, 0x80,
 const CLASS: u32 = 10;
 /// The key of its driver, by the number of the old kind.
 const DRIVER: u32 = 10;
+/// What is in the key of its driver, by the numbers of the keys of this group.
+const ABOUT_DRIVER: [u8; 16] = [0xDD, 0x65, 0xB8, 0xA8, 0x3D, 0x2E, 0x94, 0x40, 0xAD, 0x97, 0xE5, 0x93, 0xA7, 0x0C, 0x75, 0xD6];
+const OF_A_DRIVER: [(u32, &str); 8] = [
+    (2, "DriverDateData"),
+    (3, "DriverVersion"),
+    (4, "DriverDesc"),
+    (5, "InfPath"),
+    (6, "InfSection"),
+    (7, "InfSectionExt"),
+    (8, "MatchingDeviceId"),
+    (9, "ProviderName"),
+];
 /// What is in the registry about a class, by the numbers of the keys of this group. Of some it
 /// counts only that they are there.
 const ABOUT_CLASS: [u8; 16] = [0xFC, 0xBF, 0x9A, 0x25, 0xA7, 0x50, 0xCE, 0x47, 0xAF, 8, 0x68, 0xC9, 0xA7, 0xD7, 0x33, 0x66];
@@ -210,8 +237,10 @@ fn device_key(name: &str, flags: u32, access: u32, create: bool) -> Result<u64> 
     let device = by_name(name)?;
     let path = match flags {
         0x11 => format!(r"{ENUM}\{}\Device Parameters", device.0),
-        // Without a driver there is none.
-        0x12 => format!(r"{CONTROL}\Class\{}", registry::units_of(&value(&device, DRIVER)?.1)),
+        0x12 => driver_key(&device)?,
+        // What it has been given of ports, memory and interrupts, and what it may have.
+        0x13 => format!(r"{ENUM}\{}\Control", device.0),
+        0x14 => format!(r"{ENUM}\{}\LogConf", device.0),
         _ => {
             gap!("key {flags:#x} of {name}");
             return Err(NOT_SUPPORTED);
@@ -277,16 +306,28 @@ fn of_class(class: &str, key: Key) -> Result<Value> {
     let v = r.value(k, &utf16(name)).map_err(|_| NOT_FOUND)?;
     Ok(if is { (TRUTH, vec![0xFF]) } else { typed((v.ty, v.data.to_vec())) })
 }
+fn of_driver(device: &(String, String), number: u32) -> Result<Value> {
+    let name = OF_A_DRIVER.iter().find(|p| p.0 == number).ok_or(NOT_FOUND)?.1;
+    let key = driver_key(device)?;
+    let mut r = registry();
+    let k = r.open_key(None, &utf16(&key), false).map_err(|_| NOT_FOUND)?;
+    let v = r.value(k, &utf16(name)).map_err(|_| NOT_FOUND)?;
+    Ok(if number == 2 { (DATE, v.data.to_vec()) } else { typed((v.ty, v.data.to_vec())) })
+}
+/// Where the settings of its driver are. Without a driver there is no such place.
+fn driver_key(device: &(String, String)) -> Result<String> {
+    Ok(format!(r"{CONTROL}\Class\{}", registry::units_of(&value(device, DRIVER)?.1)))
+}
 /// A property of a device by its key, with its type.
 pub fn about(device: &(String, String), key: Key) -> Result<Value> {
-    let class = || pnp::class_of(&device.0).ok_or(NOT_FOUND);
     if let Some(v) = swdevice::with(&device.0, |d| d.property(key)).flatten() {
         return Ok(v);
     }
     match key {
-        // The bus that reports it says so; the registry may know more.
-        (GENERAL, 9) => Ok((TEXT, Blob::default().wide(class()?.0).w(0).0)),
-        (GENERAL, CLASS) => Ok((GUID, guid(class()?.1).ok_or(NOT_FOUND)?.to_vec())),
+        (GENERAL, CLASS) => {
+            let class = value(device, CLASS - 1)?.1;
+            Ok((GUID, guid(&registry::units_of(&class)).ok_or(NOT_FOUND)?.to_vec()))
+        }
         INSTANCE => Ok((TEXT, Blob::default().wide(&device.0).w(0).0)),
         PRESENT => Ok((TRUTH, vec![0xFF])),
         IN_MACHINE => Ok((TRUTH, vec![if container(&device.0) == MACHINE { 0xFF } else { 0 }])),
@@ -295,6 +336,7 @@ pub fn about(device: &(String, String), key: Key) -> Result<Value> {
         STATUS => Ok((NUMBER, condition(&device.0).0.to_le_bytes().to_vec())),
         PROBLEM => Ok((NUMBER, condition(&device.0).1.to_le_bytes().to_vec())),
         NAME => value(device, 13).or_else(|_| value(device, 1)).map(typed),
+        (ABOUT_DRIVER, n) => of_driver(device, n),
         (GENERAL, n @ 2..) => value(device, n - 1).map(typed),
         _ => Err(NOT_FOUND),
     }
@@ -309,7 +351,16 @@ fn condition(name: &str) -> (u32, u32) {
 }
 /// The keys that a device can have properties for.
 pub fn keys() -> impl Iterator<Item = Key> {
-    [INSTANCE, PRESENT, CONTAINER, IN_MACHINE, STATUS, PROBLEM].into_iter().chain(VALUES.iter().map(|v| (GENERAL, v.0 + 1)))
+    [NAME, INSTANCE, PRESENT, CONTAINER, IN_MACHINE, STATUS, PROBLEM, PARENT].into_iter()
+        .chain(VALUES.iter().map(|v| (GENERAL, v.0 + 1)))
+        .chain(OF_A_DRIVER.iter().map(|v| (ABOUT_DRIVER, v.0)))
+}
+
+/// The keys of those that a device has.
+fn keys_of(device: &(String, String)) -> Vec<Key> {
+    let given = swdevice::with(&device.0, |d| d.keys()).unwrap_or_default();
+    let more: Vec<_> = keys().filter(|k| !given.contains(k) && about(device, *k).is_ok()).collect();
+    [given, more].concat()
 }
 
 /// A request to one of the devices below `\Device\DeviceApi`.
@@ -321,6 +372,7 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
         INTERFACES | ALIAS => &[0x18],
         PROPERTY => &[0xC, 0x2C],
         OLD_PROPERTY => &[0xC, 0x1C],
+        PROPERTY_KEYS => &[0xC],
         LOCATE | RELATION | DRIVERS | DRIVER_KEY | DEVICE_KEY | CONDITION => &[0xC],
         _ => &[],
     };
@@ -439,6 +491,22 @@ pub fn control(cx: &mut Cx, path: &str) -> Result<(Status, u64)> {
             };
             note!("property {group:02x?} {number} of {name}: {:x?}", found.as_ref().map(|f| f.0));
             answer(out, &property(found, room as usize))
+        }
+        // Its size, a kind, and the name.
+        ("cmapi", PROPERTY_KEYS) if given >= 0x28 && room >= 0x14 => {
+            let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
+            let found = match unsafe { read(input + 8) } {
+                1 => by_name(&name).map(|d| keys_of(&d)),
+                2 => Ok([NAME].into_iter().chain(OF_A_CLASS.map(|p| (ABOUT_CLASS, p.0))).filter(|k| of_class(&name, *k).is_ok()).collect()),
+                kind if !driverdb::is_kind(kind) && by_name(&name).is_ok() => Ok(swdevice::keys_of_interface(&name)),
+                kind => {
+                    gap!("the keys of properties of {name}, of kind {kind:#x}");
+                    Err(NOT_SUPPORTED)
+                }
+            };
+            note!("keys of {name}: {:x?}", found.as_ref().map(Vec::len));
+            let data = found.map(|all| (0, all.iter().flat_map(|k| [&k.0[..], &k.1.to_le_bytes()].concat()).collect()));
+            answer(out, &property(data, room as usize))
         }
         ("cmapi", OLD_PROPERTY) if given >= 0x38 && room >= 0x14 => {
             let name = unsafe { text(read(input + 0x10), read(input + 0x18)) };
