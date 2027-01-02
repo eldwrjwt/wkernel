@@ -44,6 +44,7 @@ pub struct Kernel {
     pub trace_due: AtomicU64,
     pub variables: Mutex<crate::nt::firmware::Variables>,
     pub wnf: Mutex<crate::nt::wnf::Wnf>,
+    pub uuids: Mutex<crate::nt::uuid::State>,
     /// The app packages that tokens were made for, each with objects it holds. The number of a
     /// package is its place, from one.
     pub packages: Mutex<Vec<(crate::nt::token::Sid, Vec<ObjId>)>>,
@@ -861,6 +862,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         trace_due: AtomicU64::new(u64::MAX),
         variables: Mutex::default(),
         wnf: Mutex::default(),
+        uuids: Mutex::default(),
         packages: Mutex::default(),
         logons: Mutex::default(),
         authority: AtomicU32::new(0),

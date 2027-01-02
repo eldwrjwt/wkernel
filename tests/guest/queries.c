@@ -92,6 +92,15 @@ static void files(void) {
   IS(NtCreateFile(&h, 0x100000, &oa, &io, 0, 0, 7, 1, 0x20, 0, 0), 0); IS(NtQueryInformationFile(h, &io, buf, 104, BASIC), 0xC0000022); NtClose(h);
 }
 
+static void identifiers(void) {
+  U64 at, next, now; U32 n, sequence, again; B node[6], same[6];
+  NtQuerySystemTime(&now); IS(NtAllocateUuids(&at, &n, &sequence, node) >> 30 & 2, 0); IS(n, 10000); IS(at < now && now - at < 20000000, 1);
+  for (int i = 0; i < 5; i++, at = next) {
+    IS(NtAllocateUuids(&next, &n, &again, same) >> 30 & 2, 0); IS(next >= at + 10000, 1); IS(again, sequence);
+    for (int k = 0; k < 6; k++) IS(same[k], node[k]);
+  }
+}
+
 static U64 used(void) { U64 t[4]; IS(NtQueryInformationThread((H)-2, 1, t, sizeof t, 0), 0); return t[2] + t[3]; }
 // What the list of processes says of this thread.
 static U64 listed(B *p, U32 class) {
@@ -113,7 +122,7 @@ static void list(void) {
 }
 
 void start(void) {
-  files(); list();
+  files(); identifiers(); list();
   text(bad ? "FAILED\r\n" : "all passed\r\n");
   ExitProcess(bad);
 }

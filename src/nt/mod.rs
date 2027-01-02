@@ -37,6 +37,7 @@ mod nsi;
 pub mod firmware;
 pub mod keywatch;
 pub mod usage;
+pub mod uuid;
 mod pnp;
 pub mod watch;
 pub mod pipe;
@@ -245,6 +246,7 @@ pub fn init(ntdll: &Pe, image: &[u8]) -> Result<()> {
         keywatch::TABLE,
         licence::TABLE,
         misc::TABLE,
+        uuid::TABLE,
         wnf::TABLE,
         power::TABLE,
         job::TABLE,

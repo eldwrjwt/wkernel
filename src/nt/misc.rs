@@ -261,7 +261,6 @@ pub const TABLE: &[(&str, Handler)] = &[
         // STATUS_NOT_SAME_OBJECT
         if which(cx.a(0))? == which(cx.a(1))? { Ok(SUCCESS) } else { Ok(0xC000_01AC) }
     }),
-    ("NtSetUuidSeed", ok),
     ("NtManageHotPatch", unsupported),
     ("NtApphelpCacheControl", |cx| match cx.d(0) {
         0..9 | 10 | 11 => Ok(crate::km::compatibility(cx.d(0), cx.a(1))),
