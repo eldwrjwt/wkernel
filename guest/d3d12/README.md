@@ -4,9 +4,10 @@
 [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), which makes Vulkan of them. All but `windows` knows
 nothing of Windows, and its tests run on Linux.
 
-It is not complete: it draws, with buffers, images and samplers for the shaders, and shows pictures in windows. Queries,
-heaps alone, tiled resources and ray tracing are not written yet. A function that is not written says so once in the log,
-and fails where it can.
+It is not complete: it draws, with buffers, images and samplers for the shaders, counts what it draws, and shows
+pictures in windows. Indirect drawing, bundles, heaps alone, tiled resources and ray tracing are not written yet, and
+how fast the clock of the GPU runs is not told. A function that is not written says so once in the log, and fails
+where it can.
 
 | File | |
 | --- | --- |

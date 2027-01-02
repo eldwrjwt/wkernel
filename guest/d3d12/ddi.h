@@ -26,6 +26,7 @@ struct PipelineState;
 struct Heap;
 struct Resource;
 struct DescriptorHeap;
+struct QueryHeap;
 struct CommandQueue;
 struct CommandPool;
 struct CommandRecorder;
@@ -253,6 +254,9 @@ struct CreateDescriptorHeap { // Observed
   uint32_t type, count, flags, node_mask;
 };
 constexpr uint32_t SHADER_VISIBLE = 2; // Observed. All heaps have 1
+struct CreateQueryHeap { // Observed. The types of a heap and of a query are those of the API.
+  uint32_t type, count, node_mask;
+};
 // What a view is of. The numbers of D3D12_RESOURCE_DIMENSION, and one more. Observed for all views below.
 // A view without a resource is allowed.
 enum ViewType : uint32_t { BUFFER = 1, IMAGE_1D, IMAGE_2D, IMAGE_3D, CUBE };
@@ -514,8 +518,10 @@ struct DeviceTable {
   void (*copy_descriptors)(Device *, uint32_t to_count, const size_t *to, const uint32_t *to_sizes, uint32_t from_count, const size_t *from,
                            const uint32_t *from_sizes, uint32_t type);
   void (*copy_descriptors_simple)(Device *, uint32_t count, size_t to, size_t from, uint32_t type);
-  void *query_heap_size, *create_query_heap, *destroy_query_heap, *command_signature_size, *create_command_signature,
-      *destroy_command_signature;
+  size_t (*query_heap_size)(Device *, const CreateQueryHeap *);
+  Result (*create_query_heap)(Device *, const CreateQueryHeap *, QueryHeap *);
+  void (*destroy_query_heap)(Device *, QueryHeap *);
+  void *command_signature_size, *create_command_signature, *destroy_command_signature;
   uint64_t (*resource_address)(Device *, Resource *);
   void (*resource_allocation_info)(Device *, const CreateResource *, uint32_t optimization, uint32_t alignment, uint32_t nodes, AllocationInfo *);
   void (*subresource_info)(Device *, Resource *, uint32_t index, SubresourceInfo *);
@@ -559,8 +565,10 @@ struct CommandListTable {
   void *copy_tiles;
   void (*copy_buffer_region)(CommandList *, const Placement *to, const Placement *from, uint64_t size);
   void (*resolve)(CommandList *, Resource *to, uint32_t to_subresource, Resource *from, uint32_t from_subresource, uint32_t format);
-  void *execute_bundle, *execute_indirect, *old_barrier, *blt, *present,
-      *begin_query, *end_query, *resolve_query_data;
+  void *execute_bundle, *execute_indirect, *old_barrier, *blt, *present;
+  void (*begin_query)(CommandList *, QueryHeap *, uint32_t type, uint32_t index);
+  void (*end_query)(CommandList *, QueryHeap *, uint32_t type, uint32_t index);
+  void (*resolve_query_data)(CommandList *, QueryHeap *, uint32_t type, uint32_t first, uint32_t count, Resource *to, uint64_t offset);
   void (*set_predication)(CommandList *, Resource *, uint64_t offset, uint32_t operation);
   void (*set_topology)(CommandList *, uint32_t);
   void (*set_viewports)(CommandList *, uint32_t count, const Viewport *);

@@ -699,6 +699,7 @@ static int pictures() {
   compare("depth", [](auto &w) { return scenes::depth(w); });
   compare("indexed", [](auto &w) { return scenes::indexed(w); });
   compare("copies", [](auto &w) { return scenes::copies(w, true); });
+  compare("queries", [](auto &w) { return scenes::queries(w, std::is_same_v<decltype(w), scenes::ApiWay &>); });
   compare("compute", [](auto &w) { return scenes::compute(w); });
   d->Release();
   return failed;

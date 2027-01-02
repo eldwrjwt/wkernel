@@ -103,9 +103,10 @@ static void too_much(Device &x, D3D12_GRAPHICS_PIPELINE_STATE_DESC p) {
     EXPECT(r < 0);
   }
   // What is not written yet cannot be made, and that is all.
-  D3D12_QUERY_HEAP_DESC queries = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4, 0};
-  ID3D12QueryHeap *heap = nullptr;
-  HRESULT r = x.d->CreateQueryHeap(&queries, IID_PPV_ARGS(&heap));
+  D3D12_INDIRECT_ARGUMENT_DESC argument = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, {}};
+  D3D12_COMMAND_SIGNATURE_DESC arguments = {sizeof(D3D12_DRAW_ARGUMENTS), 1, &argument, 0};
+  ID3D12CommandSignature *signature = nullptr;
+  HRESULT r = x.d->CreateCommandSignature(&arguments, nullptr, IID_PPV_ARGS(&signature));
   printf("something that is not written: %08lx\n", static_cast<unsigned long>(r));
   EXPECT(r < 0);
   D3D12_FEATURE_DATA_D3D12_OPTIONS3 o = {};
@@ -196,7 +197,7 @@ static void same_pictures(IDXGIAdapter *first, IDXGIAdapter *warp) {
     const char *name;
     scenes::Picture (*draw)(Way &);
     int most;
-  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"indexed", scenes::indexed<Way>, 1}, {"copies", [](Way &w) { return scenes::copies(w, false); }, 1}, {"compute", scenes::compute<Way>, 1}};
+  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"indexed", scenes::indexed<Way>, 1}, {"copies", [](Way &w) { return scenes::copies(w, false); }, 1}, {"queries", [](Way &w) { return scenes::queries(w, false); }, 1}, {"compute", scenes::compute<Way>, 1}};
   for (auto &s : all) {
     scenes::Picture pictures[2];
     for (int i = 0; i < 2; i++) {
@@ -214,6 +215,23 @@ static void same_pictures(IDXGIAdapter *first, IDXGIAdapter *warp) {
     printf("%s: %zu pixels drawn, %zu colors differ by at most %d\n", s.name, d.drawn, d.differ, d.most);
     EXPECT(d.drawn > 1000 && d.most <= s.most);
   }
+}
+
+// Times of the GPU's own clock. How fast that runs is for the kernel to say, which does not yet.
+static void times(IDXGIAdapter *adapter) {
+  Device x(adapter);
+  ID3D12QueryHeap *heap;
+  D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 3, 0};
+  DO(x.d->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap)));
+  ID3D12Resource *back = x.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+  UINT64 *times;
+  DO(back->Map(0, nullptr, reinterpret_cast<void **>(&times)));
+  for (UINT i = 0; i < 3; i++) x.l->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
+  x.l->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1, 2, back, 8);
+  x.run(), x.wait();
+  printf("times: %llu and %llu later\n", times[1], times[2] - times[1]);
+  EXPECT(times[1] && times[1] <= times[2]);
+  back->Release(), heap->Release();
 }
 
 // Work must not start before what the program lets the queue wait for, nor its signal come before its end.
@@ -371,6 +389,7 @@ int main(int argc, char **argv) {
   printf("triangle: middle %08x corner %08x, %zu pixels covered, %zu elsewhere, %zu colors differ by at most %d\n", own[SIDE / 2 * SIDE + SIDE / 2], own[0], covered, elsewhere, rounded, most);
   EXPECT(covered > 100 && !elsewhere && most <= 1 && own[0] == CLEAR);
   same_pictures(first, warp);
+  times(first), times(warp);
   order(first);
   left_waiting(first);
   killed(first);

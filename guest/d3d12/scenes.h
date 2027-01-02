@@ -65,6 +65,10 @@ struct ApiWay {
     D3D12_DESCRIPTOR_HEAP_DESC desc = {type, count, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     return made<ID3D12DescriptorHeap>("descriptor heap", IID_ID3D12DescriptorHeap, [&](auto... o) { return d->CreateDescriptorHeap(&desc, o...); });
   }
+  ID3D12QueryHeap *queries(D3D12_QUERY_HEAP_TYPE type, uint32_t count) {
+    D3D12_QUERY_HEAP_DESC desc = {type, count, 0};
+    return made<ID3D12QueryHeap>("heap of queries", IID_ID3D12QueryHeap, [&](auto... o) { return d->CreateQueryHeap(&desc, o...); });
+  }
   D3D12_CPU_DESCRIPTOR_HANDLE cpu(ID3D12DescriptorHeap *h, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t i) {
     D3D12_CPU_DESCRIPTOR_HANDLE c;
     h->GetCPUDescriptorHandleForHeapStart(&c);
@@ -646,6 +650,63 @@ template <class W> Picture copies(W &w, bool regions) {
   from.pResource = more_bytes, from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, from.PlacedFootprint = {1024, {FORMAT, HALF, HALF / 2, 1, PITCH}};
   w.l->CopyTextureRegion(&to, HALF, HALF, 0, &from, nullptr);
   return s.finish(s.target, TO);
+}
+
+// Counts what is drawn, and draws or not as the counts say. The corner at the top left shows the numbers.
+// `apart`: with no condition for a moment before each, which vkd3d-proton itself needs: see set_predication in core.cpp.
+template <class W> Picture queries(W &w, bool apart) {
+  Stage s(w);
+  constexpr auto TO = D3D12_RESOURCE_STATE_COPY_DEST, FROM = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  constexpr uint32_t STATISTICS = 512; // where they are in the buffer
+  auto *counts = w.queries(D3D12_QUERY_HEAP_TYPE_OCCLUSION, 6), *statistics = w.queries(D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 2);
+  auto *numbers = w.resource(D3D12_HEAP_TYPE_DEFAULT, buffer_desc(1024), TO);
+  auto *root = w.root({0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  auto *pipeline = w.pipeline(s.pipeline(root, BYTES(slopes_shader), BYTES(colored_shader)));
+  s.begin_drawing();
+  w.l->SetGraphicsRootSignature(root);
+  w.l->SetPipelineState(pipeline);
+  // The first triangle covers all of `some`.
+  D3D12_RECT some = {38, 26, 48, 36}, nothing = {0, 0, 0, 0}, all = {0, 0, SIDE, SIDE};
+  auto count = [&](D3D12_QUERY_TYPE type, uint32_t i, const D3D12_RECT &where) {
+    w.l->RSSetScissorRects(1, &where);
+    w.l->BeginQuery(counts, type, i), w.l->DrawInstanced(3, 1, 0, 0), w.l->EndQuery(counts, type, i);
+  };
+  count(D3D12_QUERY_TYPE_OCCLUSION, 2, some), count(D3D12_QUERY_TYPE_OCCLUSION, 3, nothing);
+  count(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 4, some), count(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 5, nothing);
+  w.l->BeginQuery(statistics, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 1);
+  w.l->DrawInstanced(3, 5, 0, 2), w.l->DrawInstanced(6, 1, 0, 0);
+  w.l->EndQuery(statistics, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 1);
+  w.l->ResolveQueryData(counts, D3D12_QUERY_TYPE_OCCLUSION, 2, 2, numbers, 0);
+  w.l->ResolveQueryData(counts, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 4, 2, numbers, 16);
+  w.l->ResolveQueryData(statistics, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 1, 1, numbers, STATISTICS);
+
+  s.barrier({change(numbers, TO, D3D12_RESOURCE_STATE_PREDICATION)});
+  w.l->RSSetScissorRects(1, &all);
+  // Two places for each count: the left one is not drawn if it is 0, the right one if it is not.
+  for (uint32_t i = 0; i < 8; i++) {
+    D3D12_VIEWPORT place = {float(i % 4 * 16), float(i / 4 * 32), 16, 32, 0, 1};
+    w.l->RSSetViewports(1, &place);
+    if (apart) w.l->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    w.l->SetPredication(numbers, i / 2 * 8, i % 2 ? D3D12_PREDICATION_OP_NOT_EQUAL_ZERO : D3D12_PREDICATION_OP_EQUAL_ZERO);
+    w.l->DrawInstanced(3, 12, 0, i + 1);
+  }
+  w.l->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+  D3D12_VIEWPORT middle = {8, 8, 48, 48, 0, 1};
+  w.l->RSSetViewports(1, &middle);
+  w.l->DrawInstanced(3, 2, 0, 1);
+
+  s.barrier({change(numbers, D3D12_RESOURCE_STATE_PREDICATION, FROM), change(s.target, D3D12_RESOURCE_STATE_RENDER_TARGET, TO)});
+  D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
+  to.pResource = s.target, from.pResource = numbers, from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  from.PlacedFootprint = {0, {FORMAT, 8, 1, 1, PITCH}};
+  w.l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  from.PlacedFootprint = {STATISTICS, {FORMAT, 4, 1, 1, PITCH}}; // vertices and triangles; of the rest a GPU may do more or less
+  w.l->CopyTextureRegion(&to, 0, 1, 0, &from, nullptr);
+  Picture p = s.finish(s.target, TO);
+  constexpr uint32_t COUNTS[] = {100, 0, 0, 0, 1, 0, 0, 0}, VERTICES[] = {21, 0, 7, 0};
+  if (memcmp(&p[0], COUNTS, sizeof COUNTS) || memcmp(&p[SIDE], VERTICES, sizeof VERTICES))
+    printf("FAILED: %u and %u drawn, %u and %u, %u vertices, %u triangles\n", p[0], p[2], p[4], p[6], p[SIDE], p[SIDE + 2]), fflush(stdout), exit(1);
+  return p;
 }
 
 // As a file that common programs show, for who wants to see it.

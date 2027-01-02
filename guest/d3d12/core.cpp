@@ -38,6 +38,9 @@ struct ddi::Heap {
 struct ddi::DescriptorHeap {
   ID3D12DescriptorHeap *p;
 };
+struct ddi::QueryHeap {
+  ID3D12QueryHeap *p;
+};
 struct ddi::CommandQueue {
   ID3D12CommandQueue *p;
   Order *order; // null: nobody else is there
@@ -296,6 +299,11 @@ uint64_t gpu_descriptor_start(Device *, DescriptorHeap *h) {
   D3D12_GPU_DESCRIPTOR_HANDLE start;
   return h->p->GetGPUDescriptorHandleForHeapStart(&start)->ptr;
 }
+Result create_query_heap(Device *d, const CreateQueryHeap *c, QueryHeap *h) {
+  h->p = nullptr;
+  D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE(c->type), c->count, 0};
+  return say("heap of queries", d->p->CreateQueryHeap(&desc, IID_ID3D12QueryHeap, address(&h->p)));
+}
 // Creating a view cannot fail in the interface, and a program would use what is not there.
 void no_view(Device *d, const char *what) { d->fail(refuse(what, "of a kind that is not written yet", NOT_IMPLEMENTED)); }
 bool can_view(const Resource *r) { return !r || !r->surface; }
@@ -538,7 +546,15 @@ void set_depth_bounds(CommandList *l, float min, float max) { l->p->OMSetDepthBo
 void set_shading_rate(CommandList *l, uint32_t rate, const uint32_t *) {
   if (rate) fail(l, "shading rate", "is not written yet", NOT_IMPLEMENTED);
 }
+void begin_query(CommandList *l, QueryHeap *h, uint32_t type, uint32_t index) { l->p->BeginQuery(h->p, D3D12_QUERY_TYPE(type), index); }
+void end_query(CommandList *l, QueryHeap *h, uint32_t type, uint32_t index) { l->p->EndQuery(h->p, D3D12_QUERY_TYPE(type), index); }
+void resolve_query_data(CommandList *l, QueryHeap *h, uint32_t type, uint32_t first, uint32_t count, Resource *to, uint64_t offset) {
+  l->p->ResolveQueryData(h->p, D3D12_QUERY_TYPE(type), first, count, to->p, offset);
+}
 void set_predication(CommandList *l, Resource *r, uint64_t offset, uint32_t operation) {
+  // Observed with vkd3d-proton 3.2 on llvmpipe: after a draw that was left out, the next condition has no effect unless
+  // there was none for a moment.
+  if (r) l->p->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
   l->p->SetPredication(r ? r->p : nullptr, offset, D3D12_PREDICATION_OP(operation));
 }
 // Of the list before. A list starts without.
@@ -724,6 +740,9 @@ DeviceTable make_device_table() {
   t.existing_resource_allocation_info = existing_resource_allocation_info;
   t.implicit_adapter_mask = implicit_adapter_mask;
   t.query_node_map = query_node_map;
+  t.query_heap_size = size_of<QueryHeap>;
+  t.create_query_heap = Answered<create_query_heap>::call;
+  t.destroy_query_heap = release;
   return fill_missing(t);
 }
 
@@ -775,6 +794,9 @@ CommandListTable make_command_list_table() {
   t.set_two_stencil_refs = set_two_stencil_refs;
   t.set_depth_bounds = set_depth_bounds;
   t.set_shading_rate = set_shading_rate;
+  t.begin_query = begin_query;
+  t.end_query = end_query;
+  t.resolve_query_data = resolve_query_data;
   t.set_predication = set_predication;
   t.clear_root_arguments = clear_root_arguments;
   t.set_marker = reinterpret_cast<void *>(set_marker);

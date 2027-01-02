@@ -127,6 +127,12 @@ template <class X> struct DriverWay {
     void ResolveSubresourceRegion(ID3D12Resource *to, UINT i, UINT tx, UINT ty, ID3D12Resource *from, UINT k, const D3D12_RECT *r, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) {
       x.c.resolve_region(l, resource_of(to), i, tx, ty, resource_of(from), k, reinterpret_cast<const ddi::Rect *>(r), format, mode);
     }
+    void BeginQuery(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT i) { x.c.begin_query(l, reinterpret_cast<ddi::QueryHeap *>(h), type, i); }
+    void EndQuery(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT i) { x.c.end_query(l, reinterpret_cast<ddi::QueryHeap *>(h), type, i); }
+    void ResolveQueryData(ID3D12QueryHeap *h, D3D12_QUERY_TYPE type, UINT first, UINT count, ID3D12Resource *to, uint64_t offset) {
+      x.c.resolve_query_data(l, reinterpret_cast<ddi::QueryHeap *>(h), type, first, count, resource_of(to), offset);
+    }
+    void SetPredication(ID3D12Resource *r, uint64_t offset, D3D12_PREDICATION_OP op) { x.c.set_predication(l, resource_of(r), offset, op); }
     void DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *region) { x.c.discard(l, resource_of(r), region); }
     void WriteBufferImmediate(UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *what, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) { x.c.write_immediate(l, count, what, modes); }
     // What the runtime makes of each state. Observed.
@@ -142,6 +148,7 @@ template <class X> struct DriverWay {
                                       {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0x9000, 0x10, 3},
                                       {D3D12_RESOURCE_STATE_DEPTH_WRITE, 0x20, 0x20, 4},
                                       {uint32_t(D3D12_RESOURCE_STATE_DEPTH_READ) | uint32_t(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), 0x30, 0xc0, 0x13},
+                                      {D3D12_RESOURCE_STATE_PREDICATION, 0x800, 0x200, ~0u}, // and for indirect arguments
                                       {D3D12_RESOURCE_STATE_RESOLVE_DEST, 0x400, 0x1000, 10},
                                       {D3D12_RESOURCE_STATE_RESOLVE_SOURCE, 0x400, 0x2000, 9},
                                       {D3D12_RESOURCE_STATE_RENDER_TARGET, 0x40, 8, 2}};
@@ -254,6 +261,9 @@ template <class X> struct DriverWay {
   ID3D12DescriptorHeap *heap(D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t count, bool visible) {
     ddi::CreateDescriptorHeap c = {uint32_t(type), count, 1u | (visible ? ddi::SHADER_VISIBLE : 0), 1};
     return reinterpret_cast<ID3D12DescriptorHeap *>(x.make(c, x.t.descriptor_heap_size, x.t.create_descriptor_heap, x.t.destroy_descriptor_heap));
+  }
+  ID3D12QueryHeap *queries(D3D12_QUERY_HEAP_TYPE type, uint32_t count) {
+    return reinterpret_cast<ID3D12QueryHeap *>(x.make(ddi::CreateQueryHeap{uint32_t(type), count, 1}, x.t.query_heap_size, x.t.create_query_heap, x.t.destroy_query_heap));
   }
   D3D12_CPU_DESCRIPTOR_HANDLE cpu(ID3D12DescriptorHeap *h, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t i) { return {x.t.cpu_descriptor_start(x.d, of(h)) + i * x.t.descriptor_size(x.d, type)}; }
   D3D12_GPU_DESCRIPTOR_HANDLE gpu(ID3D12DescriptorHeap *h, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t i) { return {x.t.gpu_descriptor_start(x.d, of(h)) + i * x.t.descriptor_size(x.d, type)}; }
