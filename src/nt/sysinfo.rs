@@ -59,8 +59,11 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
 ];
 
+/// As many as there were at the start: processes get the answer with the fork. To ask the host each
+/// time takes a dozen calls, and would tell a thread that is bound to one processor of that alone.
 pub fn processors() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(64) as u32)
+    static ALL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(64) as u32))
 }
 
 /// SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records: one package, node and group, and

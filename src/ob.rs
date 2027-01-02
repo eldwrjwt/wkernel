@@ -11,14 +11,14 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::{Deref, DerefMut},
     os::fd::OwnedFd,
     sync::{Arc, atomic::Ordering::*},
     time::Instant,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct ObjId(pub u32);
 
 /// An I/O completion entry: key, APC context, status, information.
@@ -326,7 +326,8 @@ pub struct Tables {
     news: VecDeque<(u32, Option<ObjId>, News)>,
     /// The process that is gone and whose things are being cleaned up by the host's.
     pub behalf: Option<ObjId>,
-    timers: Vec<ObjId>,
+    /// Those that are set, by when they are due.
+    timers: BTreeSet<(u64, ObjId)>,
     /// When requests that do not wait for ever are given up.
     pub deadlines: Vec<(u64, Arc<Request>)>,
     pub threads: HashMap<u32, Arc<Thread>>,
@@ -507,8 +508,8 @@ impl Tables {
         }
         let s = self.objects[id.0 as usize].take().unwrap();
         self.free.push(id.0);
-        if let Object::Timer { .. } = s.object {
-            self.timers.retain(|t| *t != id);
+        if let Object::Timer { due, .. } = s.object {
+            due.map(|w| self.timers.remove(&(w, id)));
             // The number will be another object's.
             crate::km::work::on_timer(id, None);
         }
@@ -967,11 +968,11 @@ impl Tables {
             return false;
         };
         let was = std::mem::replace(signaled, false);
-        *due = when;
+        let old = std::mem::replace(due, when);
         *period = every;
-        self.timers.retain(|t| *t != id);
+        old.map(|w| self.timers.remove(&(w, id)));
         if let Some(w) = when {
-            self.timers.push(id);
+            self.timers.insert((w, id));
             kernel().ticker.expect(&kernel().next_timer, w);
         }
         was
@@ -980,29 +981,28 @@ impl Tables {
     pub fn run_timers(&mut self) {
         let now = uptime();
         kernel().next_timer.store(u64::MAX, Release);
-        let (due, rest) = std::mem::take(&mut self.deadlines).into_iter().partition(|d| d.0 <= now);
-        self.deadlines = rest;
+        let due: Vec<_> = self.deadlines.extract_if(.., |d| d.0 <= now).collect();
         for (d, _) in &self.deadlines {
             kernel().next_timer.fetch_min(*d, AcqRel);
         }
         for (_, r) in due {
             crate::nt::io::expire(self, &r, IO_TIMEOUT);
         }
-        for id in self.timers.clone() {
+        while let Some(&(when, id)) = self.timers.first()
+            && when <= now
+        {
+            self.timers.pop_first();
             let Object::Timer { signaled, due, period, .. } = &mut self.slot(id).object else { continue };
-            let fire = due.is_some_and(|d| d <= now);
-            if fire {
-                *signaled = true;
-                *due = (*period != 0).then(|| now + u64::from(*period) * 10_000);
+            *signaled = true;
+            *due = (*period != 0).then(|| now + u64::from(*period) * 10_000);
+            if let Some(d) = *due {
+                self.timers.insert((d, id));
             }
-            match *due {
-                Some(d) => drop(kernel().next_timer.fetch_min(d, AcqRel)),
-                None => self.timers.retain(|t| *t != id),
-            }
-            if fire {
-                crate::km::work::fired(id);
-                self.changed(id);
-            }
+            crate::km::work::fired(id);
+            self.changed(id);
+        }
+        if let Some((d, _)) = self.timers.first() {
+            kernel().next_timer.fetch_min(*d, AcqRel);
         }
     }
 
