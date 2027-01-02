@@ -18,7 +18,8 @@ run() {
   sleep 90 | timeout -k 5 80 "$exe" ${OPTS:-} "$@" --root root 'C:\Windows\System32\smss.exe' 2>&1 | cat
 }
 export -f run; export exe out win terminal
-start='mount -t overlay overlay -o lowerdir="$win/..",upperdir=up,workdir=work,userxattr root &&
+# A working directory is good for one such mount only.
+start='rm -rf work && mkdir work && mount -t overlay overlay -o lowerdir="$win/..",upperdir=up,workdir=work,userxattr,volatile root &&
   cp sockets.exe root/ && cp "$terminal" root/Windows/System32/'
 unshare -Urm bash -c "$start && run --run 'C:\\sockets.exe'" || true
 # The other machine is a namespace, connected to one that stands for this machine.

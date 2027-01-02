@@ -27,7 +27,7 @@ build libraries libraries32 i686 SysWOW64
 build sockets sockets32 i686 SysWOW64
 chmod -R u+rwX up work 2> /dev/null || :; rm -rf up work root; mkdir -p up work root
 export exe win terminal
-unshare -Urm bash -c 'mount -t overlay overlay -o lowerdir="$win/..",upperdir=up,workdir=work,userxattr root &&
+unshare -Urm bash -c 'mount -t overlay overlay -o lowerdir="$win/..",upperdir=up,workdir=work,userxattr,volatile root &&
   cp narrow.exe libraries64.exe libraries32.exe sockets32.exe root/ && cp "$terminal" root/Windows/System32/ &&
   timeout -k 5 60 "$exe" ${OPTS:-} --root root "C:\\narrow.exe" < /dev/null 2>&1 | cat &&
   sleep 150 | timeout -k 5 140 "$exe" ${OPTS:-} --run "C:\\Windows\\System32\\cmd.exe /c C:\\libraries64.exe & C:\\libraries32.exe & C:\\sockets32.exe" --root root "C:\\Windows\\System32\\smss.exe" 2>&1 | cat'
