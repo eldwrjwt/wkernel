@@ -668,7 +668,7 @@ impl Vm {
         let done = (start..end).step_by(PAGE as usize).all(|p| {
             let to = to as u64 + (p - start);
             // What is written to a view of a file would be in the file.
-            let own = self.query(p).is_ok_and(|i| i.kind != MEM_MAPPED);
+            let own = self.query(p).is_ok_and(|i| i.state == MEM_COMMIT && i.kind != MEM_MAPPED);
             own && (twice(p, to) || self.own(p) && twice(p, to))
         });
         if done && unsafe { libc::mprotect(to, len, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
