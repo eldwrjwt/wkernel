@@ -195,10 +195,10 @@ the path of the host's `libvulkan.so.1`.
 
 ## Address space on ARM64
 
-Programs have 64 TB for their addresses, as on x64, if the host's kernel has 48 bits for a process. With 39 bits, as
-many Android kernels have, they have 256 GB, and are told so. That is enough for the desktop, but not for
-programs that want to reserve more. Known ones are those with V8's sandbox, for which V8 checks that there is more
-than a terabyte: Chromium for ARM64 opens its window, and each page ends with `STATUS_BREAKPOINT`.
+Programs have half of the addresses that the host's kernel has for a process, and are told so: 64 TB as on x64, which
+is the most, with 47 or 48 bits, and 256 GB with 39, as many Android kernels have. That is enough for the desktop, but
+not for programs that want to reserve more. Known ones are those with V8's sandbox, for which V8 checks that there is
+more than a terabyte: Chromium for ARM64 opens its window, and each page ends with `STATUS_BREAKPOINT`.
 
 What counts is the host's kernel alone, which is asked at the start. A limit for addresses (`ulimit -v`) does not
 make it less: then the first reservation that is too much fails, as on x64, and that may be the kernel's own.

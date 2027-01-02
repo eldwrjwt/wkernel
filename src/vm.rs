@@ -19,18 +19,17 @@ pub const GUEST_END: u64 = WIDE;
 pub const fn guest_end() -> u64 {
     GUEST_END
 }
-/// On ARM64 it is as much only if the host has 48 bits for addresses, as most servers. Many Android
-/// kernels have 39: then programs get half of that, and some want more, as Chromium for ARM64. It is
-/// the same with WKERNEL_39_BITS in the host's environment, to try that out.
+/// On ARM64 it is as much only if the host has 47 bits for addresses or more, as most servers with 48.
+/// Many Android kernels have 39: then programs get half of that, and some want more, as Chromium for
+/// ARM64. It is the same with WKERNEL_39_BITS in the host's environment, to try that out.
 #[cfg(target_arch = "aarch64")]
 pub fn guest_end() -> u64 {
     static END: AtomicU64 = AtomicU64::new(0);
     match END.load(Relaxed) {
         0 => {
-            // The heap asks first, before `main`. The host puts this at the end of what it has.
-            let at = unsafe { libc::getauxval(libc::AT_RANDOM) };
-            let narrow = at >> 39 == 0 || !unsafe { libc::getenv(c"WKERNEL_39_BITS".as_ptr()) }.is_null();
-            let end = if narrow { 1 << 38 } else { WIDE };
+            // The heap asks first, before `main`.
+            let narrow = !unsafe { libc::getenv(c"WKERNEL_39_BITS".as_ptr()) }.is_null();
+            let end = end_below(if narrow { (1 << 39) - 1 } else { unsafe { libc::getauxval(libc::AT_RANDOM) } });
             END.store(end, Relaxed);
             end
         }
@@ -38,6 +37,12 @@ pub fn guest_end() -> u64 {
     }
 }
 const WIDE: u64 = 1 << 46;
+/// Where guest addresses end on a host that has put something at `top`, close below the end of its own:
+/// half of those that the host has are the guest's.
+#[cfg(any(target_arch = "aarch64", test))]
+fn end_below(top: u64) -> u64 {
+    WIDE.min(1 << top.ilog2())
+}
 pub const PAGE: u64 = 0x1000;
 /// Whether the host's pages are the guest's. Programs protect and map single pages of 4 KiB, and
 /// bigger ones cannot be divided.
@@ -1072,6 +1077,16 @@ fn missing(p: u64) -> ! {
 mod tests {
     use super::*;
     use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+    #[test]
+    fn half_of_the_hosts_addresses() {
+        // The host puts its stack up to 16 GB below the end.
+        for (bits, end) in [(39, 38), (42, 41), (47, 46), (48, 46), (52, 46)] {
+            for below in [1, 16 << 30] {
+                assert_eq!(end_below((1 << bits) - below), 1 << end, "{bits} bits");
+            }
+        }
+    }
 
     #[test]
     fn from_the_top_down() {

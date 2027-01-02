@@ -946,7 +946,7 @@ mod tests {
             std::arch::asm!(".inst {}", ".inst {}", ".inst {}", const USER_END | 3, const mov_bit(38) | 4, const mov_bit(46) | 5,
                 out("x3") theirs, out("x4") narrow, out("x5") wide);
             assert_eq!([theirs, narrow, wide], [0x7FFF_FFFF_0000, 1 << 38, 1 << 46]);
-            assert!([narrow, wide].contains(&vm::guest_end()));
+            assert!((narrow..=wide).contains(&vm::guest_end()));
         }
         let mut code = [USER_END | 9, USER_END | 8, 0xD65F_03C0].map(u32::to_le_bytes).concat();
         lower_immediates(&mut code, |at| at == 4);
