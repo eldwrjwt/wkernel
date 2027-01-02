@@ -308,6 +308,8 @@ pub struct Tables {
     free: Vec<u32>,
     /// By lower-case path; the original spelling is kept for listings.
     names: BTreeMap<String, (ObjId, String)>,
+    /// Directories, in lower case, with another one that has what they lack.
+    shadows: BTreeMap<String, String>,
     handles: HashMap<u32, Vec<Option<Handle>>>,
     bodies: HashMap<u64, ObjId>,
     /// What drivers have yet to be told of their objects, and the thread that does so.
@@ -439,6 +441,7 @@ impl Tables {
         }
         if let Some(n) = s.name {
             self.names.remove(&n);
+            self.shadows.remove(&n);
         }
         if let Object::Packet(p) = &s.object {
             p.forget(id);
@@ -643,7 +646,19 @@ impl Tables {
         self.table(pid).iter().enumerate().filter(|h| h.1.is_some()).map(|h| 4 * (h.0 as u32 + 1)).collect()
     }
 
-    /// Follows symbolic links in a path; the last component only if `last`.
+    /// What is not in the directory `dir` is looked for in `shadow`; new names go into `dir`.
+    pub fn shade(&mut self, dir: &str, shadow: &str) {
+        self.shadows.insert(dir.to_lowercase(), shadow.to_lowercase());
+    }
+    /// Where the shadow of its directory has an object that the directory lacks.
+    fn shaded(&self, name: &str) -> Option<String> {
+        let (dir, leaf) = name.rsplit_once('\\')?;
+        let other = format!("{}\\{leaf}", self.shadows.get(dir)?.trim_end_matches('\\'));
+        (!self.names.contains_key(name) && self.names.contains_key(&other)).then_some(other)
+    }
+
+    /// Follows symbolic links in a path, and directories to their shadows; the last component
+    /// only if `last`.
     pub fn follow(&self, path: &str, last: bool) -> String {
         let mut path = path.to_string();
         'again: for _ in 0..16 {
@@ -657,6 +672,13 @@ impl Tables {
                     && let Some(rest) = path.get(end..)
                 {
                     path = format!("{}{rest}", target.trim_end_matches('\\'));
+                    continue 'again;
+                }
+                if !self.shadows.is_empty()
+                    && let Some(there) = self.shaded(&low[..end])
+                    && let Some(rest) = path.get(end..)
+                {
+                    path = format!("{there}{rest}");
                     continue 'again;
                 }
             }
@@ -1196,6 +1218,22 @@ mod tests {
         assert_eq!(t.missing(r"\Device\Missing"), OBJECT_NAME_NOT_FOUND);
         assert_eq!(t.missing(r"\??\D:"), OBJECT_NAME_NOT_FOUND);
         assert_eq!(t.missing(r"\??\D:\file"), OBJECT_PATH_NOT_FOUND);
+    }
+    #[test]
+    fn looks_behind_a_directory() {
+        let mut t = Tables::default();
+        for d in [r"\RPC", r"\Box", r"\Box\RPC"] {
+            t.add(Object::Directory { path: d.into() }, Some(d));
+        }
+        let old = t.add(Object::Event { manual: true, signaled: false }, Some(r"\RPC\Mapper"));
+        assert_eq!(t.follow(r"\Box\RPC\mapper", true), r"\Box\RPC\mapper");
+        t.shade(r"\Box\RPC", r"\RPC");
+        assert_eq!(t.lookup(&t.follow(r"\Box\RPC\mapper", true)), Some(old));
+        // What is made goes into the directory itself and comes first.
+        assert_eq!(t.follow(r"\Box\RPC\mapper", false), r"\Box\RPC\mapper");
+        let new = t.add(Object::Event { manual: true, signaled: false }, Some(r"\Box\RPC\Mapper"));
+        assert_eq!(t.lookup(&t.follow(r"\Box\RPC\mapper", true)), Some(new));
+        assert_eq!(t.follow(r"\Box\RPC\Other", true), r"\Box\RPC\Other");
     }
     #[test]
     fn a_packet_is_free_again_when_its_entry_is_taken() {

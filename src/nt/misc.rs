@@ -139,7 +139,26 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtOpenDirectoryObject", |cx| sync::open(cx, "Directory")),
     ("NtCreateDirectoryObject", make_directory),
-    ("NtCreateDirectoryObjectEx", make_directory),
+    // With a directory that has what this one lacks.
+    ("NtCreateDirectoryObjectEx", |cx| {
+        let shadow = match cx.a(3) {
+            0 => None,
+            h => match ob::get_for(h, rights::directory::QUERY | rights::directory::TRAVERSE)? {
+                Object::Directory { path } => Some(path),
+                _ => return Err(OBJECT_TYPE_MISMATCH),
+            },
+        };
+        let made = make_directory(cx)?;
+        if let (SUCCESS, Some(s)) = (made, shadow)
+            && let Object::Directory { path } = ob::get(cx.at(0)?)?
+        {
+            note!("directory {path} has {s} behind it");
+            let mut t = tables();
+            let (path, s) = (t.follow(&path, true), t.follow(&s, true));
+            t.shade(&path, &s);
+        }
+        Ok(made)
+    }),
     ("NtQueryDirectoryObject", |cx| {
         let (buf, len, single, restart) = (cx.a(1), cx.d(2) as usize, cx.d(3) & 0xFF != 0, cx.d(4) & 0xFF != 0);
         let Object::Directory { path } = ob::get_for(cx.a(0), rights::directory::QUERY)? else { return Err(OBJECT_TYPE_MISMATCH) };
