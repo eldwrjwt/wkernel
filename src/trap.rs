@@ -12,6 +12,10 @@ use std::{
 };
 
 pub const STACK: usize = 1 << 20;
+/// What comes with a trap of a filter of ours. The host may have put us under one of its own, as
+/// Android does with apps, and that says something else or nothing.
+const OURS: u32 = 0x574B;
+pub const TRAP: u32 = SECCOMP_RET_TRAP | OURS;
 /// Sent by a thread to itself to become a guest thread.
 const SIG_ENTER: c_int = SIGUSR2;
 
@@ -47,14 +51,15 @@ pub fn rewrite(pe: &crate::pe::Pe, image: &mut [u8]) -> Vec<usize> {
     changed
 }
 
+const fn stmt(code: u32, k: u32) -> sock_filter {
+    sock_filter { code: code as u16, jt: 0, jf: 0, k }
+}
+const fn jump(code: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
+    sock_filter { code: code as u16, jt, jf, k }
+}
+
 /// Allows host system calls and traps guest ones, by where the instruction is.
 fn install_filter() {
-    const fn stmt(code: u32, k: u32) -> sock_filter {
-        sock_filter { code: code as u16, jt: 0, jf: 0, k }
-    }
-    const fn jump(code: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
-        sock_filter { code: code as u16, jt, jf, k }
-    }
     const { assert!(GUEST_END.is_multiple_of(1 << 32)) };
     let mut f = [
         // seccomp_data: nr, arch, instruction_pointer (low, high)
@@ -63,7 +68,7 @@ fn install_filter() {
         stmt(BPF_LD | BPF_W | BPF_ABS, 12),
         jump(BPF_JMP | BPF_JGE | BPF_K, (GUEST_END >> 32) as u32, 0, 1),
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        stmt(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        stmt(BPF_RET | BPF_K, TRAP),
     ];
     let prog = sock_fprog { len: f.len() as u16, filter: f.as_mut_ptr() };
     unsafe {
@@ -168,8 +173,32 @@ extern "C" fn on_enter(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
     }
 }
 
-extern "C" fn on_syscall(_: c_int, _: *mut siginfo_t, uc: *mut c_void) {
+/// Whether another filter than ours does not let a system call through. It then fails as on a host
+/// that does not have it, which everybody has to expect. This makes no calls, as they could be
+/// stopped as well.
+fn forbidden(info: *mut siginfo_t, uc: *mut c_void) -> bool {
+    /// SYS_SECCOMP, in place of which a signal that was sent has another.
+    const BY_FILTER: c_int = 1;
+    let (code, data) = unsafe { ((*info).si_code, (*info).si_errno) };
+    let other = code == BY_FILTER && data != OURS as c_int;
+    if other {
+        unsafe { arch::HostCall::new(uc) }.set_result(-i64::from(ENOSYS));
+    }
+    other
+}
+extern "C" fn on_forbidden(_: c_int, info: *mut siginfo_t, uc: *mut c_void) {
+    forbidden(info, uc);
+}
+/// For programs of the host's that we are before there is a guest. To be called first.
+pub fn expect_filters() {
+    handle(&[SIGSYS], on_forbidden);
+}
+
+extern "C" fn on_syscall(_: c_int, info: *mut siginfo_t, uc: *mut c_void) {
     arch::open_kernel();
+    if forbidden(info, uc) {
+        return;
+    }
     let mut f = unsafe { Frame::new(uc) };
     if f.is_narrow() {
         crate::nt::exception::refused_call(&mut f);
@@ -235,4 +264,45 @@ extern "C" fn on_fault(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         }
     }
     unsafe { arch::sigreturn(uc) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A filter of somebody else's for the calling thread, which stops `nr` and says `data`.
+    fn stop(nr: i64, data: u32) {
+        let mut f = [
+            stmt(BPF_LD | BPF_W | BPF_ABS, 0),
+            jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, 0, 1),
+            stmt(BPF_RET | BPF_K, SECCOMP_RET_TRAP | data),
+            stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        ];
+        let prog = sock_fprog { len: f.len() as u16, filter: f.as_mut_ptr() };
+        unsafe {
+            assert_eq!(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog), 0);
+        }
+    }
+
+    #[test]
+    fn what_others_stop_is_as_if_the_host_did_not_have_it() {
+        expect_filters();
+        std::thread::spawn(|| {
+            let ask = || unsafe {
+                *__errno_location() = 0;
+                (syscall(SYS_getpriority, PRIO_PROCESS, 0), *__errno_location())
+            };
+            assert!(ask().0 > 0);
+            stop(SYS_getpriority, 0);
+            assert_eq!(ask(), (-1, ENOSYS));
+            // Newer filters are asked first, and of two that stop a call the first counts.
+            stop(SYS_getpriority, 7);
+            assert_eq!(ask(), (-1, ENOSYS));
+            // A signal that somebody sends changes nothing.
+            assert_eq!(unsafe { raise(SIGSYS) }, 0);
+        })
+        .join()
+        .unwrap();
+    }
 }

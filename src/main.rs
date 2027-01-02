@@ -132,6 +132,7 @@ fn lend_terminal() {
 }
 
 fn main() {
+    trap::expect_filters();
     large::own_code();
     if let Err(why) = vm::check_host(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64) {
         eprintln!("wkernel: {why}");

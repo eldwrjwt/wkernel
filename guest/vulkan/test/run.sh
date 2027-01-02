@@ -3,11 +3,11 @@
 # an overlay; OUT is where the two build.sh have put what they make. Kills only programs it has
 # started.
 set -u
-w=$1 root=$2 vulkan=$3 out=$4 bad=0; log=$(mktemp); trap 'rm -f "$log"*' EXIT
+w=$1 root=$2 vulkan=$3 out=$4 bad=0 under=; log=$(mktemp); trap 'rm -f "$log"*' EXIT
 cp "$out"/{test.exe,vulkan-1.dll} "$root/"
 result() { if [ "$1" = "$2" ]; then echo "ok    $3"; else echo "WRONG $3: exit code $1 and not $2"; tail -5 "$log"; bad=1; fi; }
 one() { # exit code, library, arguments
-  timeout 60 "$w" --root "$root" --vulkan "$2" 'C:\test.exe' $3 > "$log" 2>&1; result $? "$1" "$3"
+  timeout 60 $under "$w" --root "$root" --vulkan "$2" 'C:\test.exe' $3 > "$log" 2>&1; result $? "$1" "$under $3"
 }
 fds() { for f in /proc/$1/fd/*; do echo "${f##*/} $(readlink "$f")"; done | sort; }
 # No descriptor of the kernel's is without the flag to be closed on exec, by which those are known
@@ -44,4 +44,8 @@ killed "$out/libfake.so" libfake "100 7"
 for t in "run 1 3" "run 8 20" pair refuse speed; do one 0 "$vulkan" "$t"; done
 one 5 "$vulkan" bad
 killed "$vulkan" libvulkan_ 100
+# The same where the host stops some calls with a signal.
+under=$out/sandbox
+one 0 "$out/libfake.so" descriptors
+for t in "run 8 20" pair refuse; do one 0 "$vulkan" "$t"; done
 exit $bad

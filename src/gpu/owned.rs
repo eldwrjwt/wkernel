@@ -408,7 +408,7 @@ const fn jump(code: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
     sock_filter { code: (BPF_JMP | BPF_K | code) as u16, jt, jf, k }
 }
 const ALLOW: sock_filter = stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-const TRAP: sock_filter = stmt(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+const TRAP: sock_filter = stmt(BPF_RET | BPF_K, crate::trap::TRAP);
 /// The call fails. That needs no signal: the C library blocks them all while it makes a thread.
 const fn fail(e: i32) -> sock_filter {
     stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | e as u32)
@@ -538,7 +538,7 @@ mod tests {
                 Kind::Fcntl | Kind::Ioctl => SECCOMP_RET_ALLOW,
                 Kind::Refused | Kind::Clone => SECCOMP_RET_ERRNO | EPERM as u32,
                 Kind::Unknown => SECCOMP_RET_ERRNO | ENOSYS as u32,
-                _ => SECCOMP_RET_TRAP,
+                _ => crate::trap::TRAP,
             };
             assert_eq!(of(*nr, 0, 0x4010_0000_0005), want, "{nr} {k:?}");
             assert_eq!(verdict(&p, *nr, arch::host_gate(), [0; 6]), SECCOMP_RET_ALLOW);
@@ -547,9 +547,9 @@ mod tests {
         for nr in [SYS_read, SYS_write, SYS_close, SYS_mmap, SYS_futex, SYS_exit_group] {
             assert_eq!(of(nr, 1, 2), SECCOMP_RET_ALLOW);
         }
-        assert_eq!(of(SYS_fcntl, 3, F_DUPFD as u64), SECCOMP_RET_TRAP);
-        assert_eq!(of(SYS_fcntl, 3, F_DUPFD_CLOEXEC as u64), SECCOMP_RET_TRAP);
-        assert_eq!(of(SYS_ioctl, 3, 0xC00C_642D), SECCOMP_RET_TRAP);
+        assert_eq!(of(SYS_fcntl, 3, F_DUPFD as u64), crate::trap::TRAP);
+        assert_eq!(of(SYS_fcntl, 3, F_DUPFD_CLOEXEC as u64), crate::trap::TRAP);
+        assert_eq!(of(SYS_ioctl, 3, 0xC00C_642D), crate::trap::TRAP);
         assert_eq!(of(SYS_clone, 0x3D_0F00, 0), SECCOMP_RET_ALLOW);
         assert_eq!(of(SYS_clone, 0x3D_1F00, 0), SECCOMP_RET_ERRNO | EPERM as u32);
         assert_eq!(of(arch::LAST_HOST_CALL as i64 + 1, 0, 0), SECCOMP_RET_ERRNO | ENOSYS as u32);
