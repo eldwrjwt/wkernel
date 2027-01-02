@@ -687,7 +687,9 @@ pub fn spawn(mut plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         Ok(())
     };
     let made = || {
-        if in_guest() { in_first(begin)? } else { begin()? }
+        // Other threads of the first process are not the one that may fork either.
+        let here = !in_guest() && unsafe { libc::gettid() == libc::getpid() };
+        if here { begin()? } else { in_first(begin)? }
         loop {
             let n = ready.bell.count();
             if let Some(r) = ready.value.lock().take() {
@@ -944,8 +946,49 @@ pub fn halt() {
 /// Where a request of the host to end is told.
 static ENDING: AtomicI32 = AtomicI32::new(-1);
 
-/// The host wants the system to end (SIGTERM to the first process): what it has changed in the
-/// registry is kept, as after a power failure that came when all was written.
+/// How many seconds the system has to end by itself when the host wants that.
+static PATIENCE: AtomicU32 = AtomicU32::new(0);
+pub fn set_patience(seconds: u32) {
+    PATIENCE.store(seconds, Relaxed)
+}
+
+/// Asks Windows to shut down and waits for that, but not for longer than so many seconds, and not
+/// once the host wants it again, of which `more` is the pipe. Within a second that is the same wish:
+/// who signals a process and then its group tells us twice.
+fn shut_down(seconds: u32, more: i32) {
+    if seconds == 0 {
+        return;
+    }
+    say!("wkernel: the host wants the system to end, which has {seconds} s for it");
+    let began = Instant::now();
+    let asked: Arc<OnceLock<Result<Arc<Process>>>> = Arc::default();
+    let to = asked.clone();
+    // Not from here, as even that may take too long.
+    host_thread(1 << 20, move || _ = to.set(crate::boot::shut_down()));
+    let mut p = libc::pollfd { fd: more, events: libc::POLLIN, revents: 0 };
+    while began.elapsed().as_secs() < seconds.into() {
+        if unsafe { libc::poll(&mut p, 1, 50) } > 0 {
+            unsafe { libc::read(more, (&raw mut p.revents).cast(), 1) };
+            if began.elapsed().as_secs() > 0 {
+                return;
+            }
+        }
+        let code = match asked.get() {
+            None => RUNNING,
+            Some(Ok(p)) => p.exit.load(Acquire),
+            Some(Err(e)) => (*e).into(),
+        };
+        if code != RUNNING && code != 0 {
+            say!("wkernel: it does not shut down: {code:#x}");
+            return;
+        }
+    }
+}
+
+/// The host wants the system to end (SIGTERM to the first process). If there is time for it,
+/// Windows is asked to shut down, which ends the host process too. Otherwise, or with a second
+/// signal, what it has changed in the registry is kept, as after a power failure that came when all
+/// was written.
 fn end_when_asked() {
     extern "C" fn asked(_: i32) {
         unsafe { libc::write(ENDING.load(Relaxed), b"!".as_ptr().cast(), 1) };
@@ -959,7 +1002,10 @@ fn end_when_asked() {
         unsafe { libc::signal(libc::SIGTERM, asked as *const () as usize) };
         let mut b = 0u8;
         while unsafe { libc::read(ends[0], (&raw mut b).cast(), 1) } != 1 {}
+        shut_down(PATIENCE.load(Relaxed), ends[0]);
         say!("wkernel: the host ends the system");
+        // Even if somebody has died with a lock that the rest needs.
+        unsafe { libc::alarm(20) };
         crate::clock::sums();
         crate::nt::registry::keep_all();
         unsafe { libc::_exit(0) }

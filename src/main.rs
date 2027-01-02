@@ -29,7 +29,7 @@ mod win32k;
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--trace-in PROGRAM] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--host-lrcpc] [--pku] [--run COMMAND]
-               [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--refuse LIST] [--bare]
+               [--input PATH] [--shut-down SECONDS] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--refuse LIST] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
   --files TABLE
@@ -72,6 +72,10 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
   --kill NAME@SECONDS[:SIGNAL]
               end the first process of a program NAME so long after it has started: in order, or by
               a signal of the host's; to see what becomes of the others
+  --shut-down SECONDS
+              when the host wants the system to end (SIGTERM), have Windows shut down, which may
+              take so long; without it, or after that, or with a second signal, it ends at once,
+              and only what was changed in the registry is still written
   --screen FILE
               keep a picture of the screen in this PNG file
   --vnc PLACE let VNC viewers show the screen and give keyboard and mouse. PLACE is a path with a
@@ -194,6 +198,7 @@ fn main() {
             gpu::host::OPTION => return gpu::host::tell(&it.next().unwrap_or_default()),
             gpu::time::OPTION => return gpu::time::tell(&it.next().unwrap_or_default()),
             "--input" => o.input = it.next(),
+            "--shut-down" => kernel::set_patience(it.next().and_then(|s| s.parse().ok()).unwrap_or(0)),
             "--vnc" => o.vnc = it.next(),
             "--bare" => o.bare = true,
             _ => {

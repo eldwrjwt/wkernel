@@ -85,6 +85,13 @@ and the picture stays black. They need one more option:
 
     --set 'SYSTEM\ControlSet001\Control\Session Manager\NumberOfInitialSessions=2'
 
+When `wkernel` gets a SIGTERM, it writes the registry and ends. Programs and services hear nothing of
+it. With `--shut-down 60` Windows is shut down instead and has 60 seconds for that: programs are
+closed and services stopped. What is still there then ends as without the option, and a second
+SIGTERM does not wait. Windows waits for each of them that does not answer: an evaluation of Windows
+11 with a desktop took 36 s, 10 of them for its telemetry service, which can be left out with
+`--set 'SYSTEM\ControlSet001\Services\DiagTrack\Start=4'`.
+
 `boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`; it needs user namespaces. Paths
 in the options count from `STATE`. `wkernel` without arguments lists all options.
 

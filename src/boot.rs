@@ -336,8 +336,11 @@ fn environment() -> Vec<u16> {
         ("TMP", r"C:\Windows\Temp"),
         ("windir", r"C:\Windows"),
     ];
+    const NAME: &str = r"\Registry\Machine\System\CurrentControlSet\Control\ComputerName\ComputerName";
+    let name = nt::registry::text(NAME, "ComputerName");
     let mut e: Vec<u16> = vec![];
-    for (k, v) in vars {
+    // Programs such as shutdown.exe do not run without the last one.
+    for (k, v) in vars.into_iter().chain(name.as_deref().map(|n| ("COMPUTERNAME", n))) {
         e.extend(format!("{k}={v}\0").encode_utf16());
     }
     e.push(0);
@@ -603,6 +606,46 @@ fn kill(what: &str) {
     }
 }
 
+/// A process that nobody in the guest has started.
+fn plan(program: &str, args: Vec<String>, first: bool, bare: bool) -> Result<Plan> {
+    let (host, path) = locate(program)?;
+    let exe = section::image(&host)?;
+    if !nt::narrow::runs(&exe.pe) {
+        return Err(INVALID_IMAGE_FORMAT);
+    }
+    // The session manager starts copies of itself by the name it was given.
+    let line = if first { r"\SystemRoot\System32\smss.exe".into() } else { path.clone() };
+    // It is a protected process, light, of signer WinTcb.
+    let protection = if first { 0x61 } else { 0 };
+    Ok(Plan {
+        host,
+        path,
+        exe: exe.pe.clone(),
+        file: exe.key(),
+        parent: None,
+        inherit: false,
+        bare,
+        system: false,
+        suspended: true,
+        session: 0,
+        protection,
+        token: Arc::new(nt::token::Token::system()).of_process(protection),
+        policies: Default::default(),
+        params: Box::new(move || {
+            std_handles()?;
+            parameters(&line, &args)
+        }),
+    })
+}
+
+/// Has Windows shut down, by the program that it has for that; the process.
+pub fn shut_down() -> Result<Arc<kernel::Process>> {
+    let args = ["/s", "/f", "/t", "0"].map(String::from).to_vec();
+    let (p, t) = kernel::spawn(plan(r"C:\Windows\System32\shutdown.exe", args, false, false)?)?;
+    thread::resume(&t);
+    Ok(p)
+}
+
 pub fn start(o: &Options) -> Result<Infallible> {
     let net = o.net;
     fs::set_root(&o.root.canonicalize().map_err(|_| OBJECT_PATH_NOT_FOUND)?);
@@ -623,33 +666,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
         nt::disk::report();
         nt::pnp::report_processors();
         nt::pnp::report_adapter();
-        let (host, path) = locate(&program)?;
-        let exe = section::image(&host)?;
-        if !nt::narrow::runs(&exe.pe) {
-            return Err(INVALID_IMAGE_FORMAT);
-        }
-        // The session manager starts copies of itself by the name it was given.
-        let line = if first { r"\SystemRoot\System32\smss.exe".into() } else { path.clone() };
-        let plan = Plan {
-            host,
-            path,
-            exe: exe.pe.clone(),
-            file: exe.key(),
-            parent: None,
-            inherit: false,
-            bare,
-            system: false,
-            suspended: true,
-            session: 0,
-            // The session manager is a protected process, light, of signer WinTcb.
-            protection: if first { 0x61 } else { 0 },
-            token: Arc::new(nt::token::Token::system()).of_process(if first { 0x61 } else { 0 }),
-            policies: Default::default(),
-            params: Box::new(move || {
-                std_handles()?;
-                parameters(&line, &args)
-            }),
-        };
+        let plan = plan(&program, args, first, bare)?;
         if crate::km::loaded() {
             crate::km::work::start_system()?;
         }
