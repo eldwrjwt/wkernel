@@ -26,6 +26,7 @@ API U32 NtQueryInformationThread(H, U32, void *, U32, U32 *);
 API U32 NtQueryInformationProcess(H, U32, void *, U32, U32 *);
 API U32 NtQuerySystemInformation(U32, void *, U32, U32 *);
 API U32 NtQuerySystemTime(U64 *);
+API U32 NtPowerInformation(U32, const void *, U32, void *, U32);
 API U32 NtAlpcCreatePort(H *, OA *, PORT *);
 API U32 NtAlpcConnectPort(H *, STR *, OA *, PORT *, U32, void *, MESSAGE *, U64 *, void *, void *, void *);
 API U32 NtAlpcAcceptConnectPort(H *, H, U32, OA *, PORT *, void *, MESSAGE *, void *, U32);
@@ -218,8 +219,17 @@ static void machines(void) {
     at = 0; size = 0; IS(NtMapViewOfSectionEx(plain, (H)-1, &at, &from, &size, 0, 4, p, 1), i ? 0xC000000D : 0);
   }
 }
+// The speed of each processor: its number, the most it can, what it does, its limit.
+static void speeds(void) {
+  static struct { U32 number, most, now, limit, idle[2]; } p[64];
+  U32 v[16], n; IS(NtQuerySystemInformation(0, v, 64, &n), 0);
+  U32 count = ((B *)v)[56], size = count * sizeof *p;
+  IS(NtPowerInformation(11, 0, 0, p, size - 1), 0xC0000023);
+  IS(NtPowerInformation(11, 0, 0, p, size), 0);
+  for (U32 i = 0; i < count; i++) { IS(p[i].number, i); IS(p[i].most > 100 && p[i].limit > 100 && p[i].now > 0, 1); }
+}
 void start(void) {
-  files(); pipes(); identifiers(); list(); processes(); spending(); ports(); machines();
+  files(); pipes(); identifiers(); list(); processes(); spending(); ports(); machines(); speeds();
   text(bad ? "FAILED\r\n" : "all passed\r\n");
   ExitProcess(bad);
 }

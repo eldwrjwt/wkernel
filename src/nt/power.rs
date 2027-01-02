@@ -3,7 +3,7 @@
 //!
 //! Who wants to follow a setting asks for the name of its state (see `wnf`), whose data are
 //! its values: for each source of power a stamp, a length and the value.
-use super::{Blob, Cx, Handler, put, registry, reply, wnf};
+use super::{Blob, Cx, Handler, put, registry, reply, sysinfo, usage, wnf};
 use crate::{
     ob::{self, Object},
     status::*,
@@ -154,6 +154,18 @@ fn information(cx: &mut Cx) -> Result<Status> {
             let mut b = Blob::default().d(e.len() as u32);
             b.0.extend(e);
             return reply(to, n as u32, 0, &b.0);
+        }
+        // ProcessorInformation, of each: the most that it can and what it does. The host's speed
+        // is the one that is known, and it tells of no states while idle.
+        11 => {
+            let mhz = usage::megahertz();
+            let each = (0..sysinfo::processors()).flat_map(|i| [i, mhz, mhz, mhz, 0, 0]);
+            let b = each.fold(Blob::default(), |b, v| b.d(v)).0;
+            if to == 0 || n < b.len() {
+                return Err(BUFFER_TOO_SMALL);
+            }
+            unsafe { vm::store(to, &b) };
+            return Ok(SUCCESS);
         }
         // A new request, and one that is set or cleared.
         0x2B if n < 8 => return Err(BUFFER_TOO_SMALL),
