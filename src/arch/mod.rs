@@ -213,13 +213,20 @@ mod tests {
             c.set_ret(r[0] * 10 + r[1]);
             unsafe { restore(c) }
         }
+        // As in the kernel, the handler has a stack of its own: what it puts below the thread's would
+        // otherwise overwrite itself, where the host keeps few registers for a signal.
+        let mut own = vec![0u128; 1 << 12];
+        let mut before: libc::stack_t = unsafe { std::mem::zeroed() };
         unsafe {
+            let stack = libc::stack_t { ss_sp: own.as_mut_ptr().cast(), ss_flags: 0, ss_size: size_of_val(&own[..]) };
+            assert_eq!(libc::sigaltstack(&stack, &mut before), 0);
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
             sa.sa_sigaction = handler as *const () as usize;
             assert_eq!(libc::sigaction(libc::SIGTRAP, &sa, std::ptr::null_mut()), 0);
         }
         let f = place(&BREAKPOINT.to_le_bytes());
         assert_eq!(unsafe { call(f, [0]) }, 78);
+        assert_eq!(unsafe { libc::sigaltstack(&before, std::ptr::null_mut()) }, 0);
     }
 }
