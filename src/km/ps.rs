@@ -258,6 +258,9 @@ fn of_windows() -> bool {
 
 /// Tells win32k of a thread, and first of its process, that makes graphics calls.
 pub fn make_graphical() -> Status {
+    if let Err(e) = crate::nt::policy::admit_windows() {
+        return e;
+    }
     let (this, process) = current();
     if me().graphical.load(Acquire) == 0 {
         let _one = me().starting.lock();

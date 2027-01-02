@@ -110,6 +110,7 @@ pub fn start_system() -> Result<()> {
         session: 0,
         protection: 0x72,
         token: Arc::new(Token::system()),
+        policies: Default::default(),
         params: Box::new(|| Ok(0)),
     };
     // The reference stays: drivers may ask for it at any time.

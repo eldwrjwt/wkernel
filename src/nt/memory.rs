@@ -1,5 +1,5 @@
 use super::{
-    Blob, Cx, Handler, reply,
+    Blob, Cx, Handler, policy, reply,
     rights::{NONE, process as right},
 };
 use crate::{
@@ -48,7 +48,13 @@ pub const TABLE: &[(&str, Handler)] = &[
         let start = addr & !(PAGE - 1);
         let len = align_up(addr + size, PAGE) - start;
         let new = cx.d(3);
-        let old = in_process(cx.a(0), move |vm| vm.protect(start, len, new))?;
+        let strict = policy::forbids_code(&*super::process::target(cx.a(0), right::VM_OPERATION)?);
+        let old = in_process(cx.a(0), move |vm| {
+            if strict {
+                policy::admit_protection(vm, start, len, new)?;
+            }
+            vm.protect(start, len, new)
+        })?;
         cx.put(1, start);
         cx.put(2, len);
         cx.put(4, old);
@@ -214,6 +220,12 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
         // MEM_RESET: the content may be thrown away, or not.
         return Ok(SUCCESS);
     }
+    let p = super::process::target(h, right::VM_OPERATION)?;
+    let new = kind & MEM_RESERVE != 0 || addr == 0;
+    if new {
+        policy::admit_code(&p, prot)?;
+    }
+    let strict = !new && policy::forbids_code(&p);
     let (start, len) = in_process(h, move |vm| {
         let (start, len) = if kind & MEM_RESERVE != 0 && kind & MEM_REPLACE_PLACEHOLDER != 0 {
             vm.replace(addr, align_up(size, PAGE), prot, MEM_PRIVATE)?;
@@ -236,7 +248,11 @@ fn allocate(h: u64, pbase: u64, psize: u64, kind: u32, prot: u32, limit: u64, al
             (at, align_up(if addr == 0 { size } else { addr + size - at }, PAGE))
         } else {
             let s = addr & !(PAGE - 1);
-            (s, align_up(addr + size, PAGE) - s)
+            let len = align_up(addr + size, PAGE) - s;
+            if strict {
+                policy::admit_protection(vm, s, len, prot)?;
+            }
+            (s, len)
         };
         if kind & MEM_COMMIT != 0 {
             vm.commit(start, len, prot)?;

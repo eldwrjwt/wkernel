@@ -64,6 +64,7 @@ const SE_CREATE_TOKEN: u32 = 2;
 const SE_ASSIGN_PRIMARY: u32 = 3;
 const SE_TCB: u32 = 7;
 const SE_IMPERSONATE: u32 = 29;
+pub const SE_DEBUG: u32 = 20;
 /// The level from which on a token is good for more than to look at it.
 const IMPERSONATION: u32 = 2;
 const DENY_ONLY: u32 = 0x10;
@@ -113,6 +114,7 @@ pub struct State {
     pub claims: Vec<Claim>,
     /// May drive the windows of processes with more integrity: screen readers, input methods.
     pub ui_access: bool,
+    pub children: super::policy::Children,
 }
 
 fn is_label(g: &(Sid, u32)) -> bool {
@@ -378,6 +380,7 @@ impl Token {
                 group: user.clone(),
                 claims: vec![],
                 ui_access: false,
+                children: Default::default(),
             }),
             user,
             kind: 1,
@@ -404,6 +407,7 @@ impl Token {
             group: user.clone(),
             claims: vec![],
             ui_access: false,
+            children: Default::default(),
         };
         Token { logon: 0x3E6, user, state: Mutex::new(state), kind: 2, level: 2, ..Token::system() }
     }
@@ -717,7 +721,7 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
         id: new_luid(),
         logon: cx.at(4)?,
         user,
-        state: Mutex::new(State { groups, privileges, session: 0, owner, group, dacl, claims: vec![], ui_access: false }),
+        state: Mutex::new(State { groups, privileges, session: 0, owner, group, dacl, claims: vec![], ui_access: false, children: Default::default() }),
         kind: cx.d(3),
         level: 2,
         source: cx.at(last + 3)?,

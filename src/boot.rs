@@ -644,6 +644,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
             // The session manager is a protected process, light, of signer WinTcb.
             protection: if first { 0x61 } else { 0 },
             token: Arc::new(nt::token::Token::system()).of_process(if first { 0x61 } else { 0 }),
+            policies: Default::default(),
             params: Box::new(move || {
                 std_handles()?;
                 parameters(&line, &args)

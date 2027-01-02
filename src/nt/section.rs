@@ -1,6 +1,6 @@
 //! Sections: data files, anonymous memory, and images laid out the way the loader expects.
 use super::{
-    Blob, Cx, Handler, put, reply,
+    Blob, Cx, Handler, policy, put, reply,
     rights::{self, section as right},
 };
 use crate::{
@@ -167,6 +167,10 @@ fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u
     let p = super::process::target(process, rights::process::VM_OPERATION)?;
     let want: u64 = unsafe { vm::read(pbase) };
     if let (Some(i), Some(f)) = (s.image.clone(), &s.file) {
+        const CODE_AND_WRITE: u32 = 0xA000_0000;
+        if i.pe.sections.iter().any(|s| s.flags & CODE_AND_WRITE == CODE_AND_WRITE) {
+            policy::admit_code(&p, PAGE_EXECUTE_READWRITE)?;
+        }
         let (path, size) = (f.path.clone(), u64::from(i.pe.image_size));
         let limit = if s.attributes & BELOW != 0 { limit.min(u32::MAX.into()) } else { limit };
         let (base, status) = p.run(move || map_image(&i, &path, want, limit))??;
@@ -174,6 +178,7 @@ fn map(process: u64, h: u64, pbase: u64, poff: u64, psize: u64, (kind, prot): (u
         put(psize, size);
         return Ok(status);
     }
+    policy::admit_code(&p, prot)?;
     let off: u64 = if poff == 0 { 0 } else { unsafe { vm::read(poff) } };
     let fills = kind & MEM_REPLACE_PLACEHOLDER != 0;
     let off_down = off & !(if fills { PAGE } else { GRAIN } - 1);

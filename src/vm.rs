@@ -459,6 +459,13 @@ impl Vm {
         Ok(())
     }
 
+    /// Whether the protection of all these pages is such a one. What is not committed has 0.
+    pub fn all_pages(&self, addr: u64, size: u64, is: impl Fn(u32) -> bool) -> bool {
+        let Some((base, r)) = self.find(addr).filter(|(b, r)| addr + size <= b + r.size) else { return true };
+        let first = ((addr - base) / PAGE) as usize;
+        r.pages.runs(first..first + (size / PAGE) as usize).all(|(_, p)| is(p))
+    }
+
     pub fn protect(&mut self, addr: u64, size: u64, protect: u32) -> Result<u32> {
         let protect = protect & !PAGE_TARGETS_INVALID;
         self.is_changeable(addr, size)?;

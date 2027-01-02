@@ -57,9 +57,14 @@ What is refused can be switched off by kind while it is young (`--refuse`); then
 So the processes that a browser makes for web pages get from the calls of Windows what their token, job and desktop
 leave them. Some of what a browser asks for besides does not hold yet, and is logged as a gap or noted:
 
-- policies of a process: no calls for windows, no code made while it runs, only signed libraries, no further programs,
-  names of its own;
+- policies of a process but those below: only signed libraries, strict handles, no requests to file systems, which
+  calls for windows it may make, names of its own;
+- containers of apps with fewer rights (LPAC): what all apps may use is theirs too;
 - limits of a job on memory and time. That on the number of processes holds, and so do those on windows.
+
+A process can forbid itself new code, calls to win32k, and children, or is made that way, and then it is refused
+them with the answers of Windows (`nt/policy.rs`). New code is executable memory that is in no image. In a program that
+is translated the first does not hold, as its translator makes code.
 
 Our kernel lives in the address space of each guest process. A sandboxed process that runs its own
 machine code to call Linux, or to change the kernel's shared memory, is not stopped by this. So a sandbox

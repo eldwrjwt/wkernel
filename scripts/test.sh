@@ -13,14 +13,14 @@ for t in tokens unwind access names sandbox files ends; do scripts/pipes.sh $exe
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
   for t in jobs queries calls devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks rest alerts ending hives firmware disk sums sockets; do echo "$t $nano"; done
-  [ -z "$core" ] || for t in devices sessions states keys windows; do echo "$t $core"; done
+  [ -z "$core" ] || for t in devices sessions states keys windows policies; do echo "$t $core"; done
   # Nano Server has no 32-bit part, and Server Core may be without.
   if [ -e "$core/Windows/SysWOW64/ntdll.dll" ]; then echo "narrow $core"
   else echo "narrow: skipped, no Server Core with SysWOW64 was given" >&2; fi
 }
 all | while read -r t root; do
   # They start a whole system and tell on its console how it went.
-  case $t in queries|calls|devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|descriptors|handles|locks|rest|alerts|ending|hives|firmware|disk|sums) script=jobs;; sessions|states|windows) script=devices;; *) script=$t;; esac
+  case $t in queries|calls|devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|descriptors|handles|locks|rest|alerts|ending|hives|firmware|disk|sums) script=jobs;; sessions|states|windows|policies) script=devices;; *) script=$t;; esac
   # That one moves a system call to another place, where the jump that we make of it on ARM64 misses.
   opts=; [ $t$arch != restarm64 ] || opts=--slow
   OPTS="${OPTS:-} $opts" TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :

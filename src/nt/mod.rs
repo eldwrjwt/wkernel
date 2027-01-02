@@ -44,6 +44,7 @@ pub mod keywatch;
 pub mod usage;
 pub mod uuid;
 pub mod pnp;
+pub mod policy;
 pub mod watch;
 pub mod pipe;
 pub mod pcw;

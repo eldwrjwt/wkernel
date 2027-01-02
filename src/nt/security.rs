@@ -635,7 +635,6 @@ pub fn may_act(token: &Token) -> Result<()> {
 /// The rights to an object that `token` gets who wants it, by its descriptor. One without restricts
 /// nothing.
 fn judge(t: &mut Tables, id: ObjId, want: u32, token: &Token) -> Result<u32> {
-    const SE_DEBUG: u32 = 20;
     const HIGH: u32 = 0x3000;
     may_act(token)?;
     let kind = t.object(id).kind();
@@ -647,7 +646,7 @@ fn judge(t: &mut Tables, id: ObjId, want: u32, token: &Token) -> Result<u32> {
     }
     let mut r = match of_any(t, id) {
         // The privilege is of no use to who is below high integrity.
-        Some(_) if subject && token.has(SE_DEBUG) && token.state.lock().integrity() >= HIGH => all,
+        Some(_) if subject && token.has(super::token::SE_DEBUG) && token.state.lock().integrity() >= HIGH => all,
         Some(d) => super::access::granted(&d, token, want, &map)?,
         None => all,
     };

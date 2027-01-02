@@ -132,6 +132,9 @@ pub const TABLE: &[(&str, Handler)] = &[
                 }
             }
             48 if cx.a(0) as i64 == -2 && hybrid::translates() => hybrid::code_writes(cx.a(2), cx.d(3), true)?,
+            42 if cx.a(0) as i64 != -2 => return Err(INVALID_PARAMETER),
+            42 if cx.d(3) != 4 => return Err(INFO_LENGTH_MISMATCH),
+            42 => super::policy::exempt_thread(cx.at(2)?)?,
             38 => {
                 let name = super::ustr(cx.a(2));
                 note!("name {name}");

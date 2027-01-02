@@ -236,7 +236,10 @@ pub const TABLE: &[(&str, Handler)] = &[
             0x53 if cx.a(0) as i64 == -1 && super::hybrid::translates() => super::hybrid::code_writes(cx.a(2), cx.d(3), false)?,
             52 => {
                 let [policy, flags]: [u32; 2] = cx.at(2)?;
-                gap!("policy {policy} with {flags:#x} does not hold in {}", p.path);
+                if !p.is_me() && policy != super::policy::NO_NEW_CODE {
+                    return Err(INVALID_PARAMETER);
+                }
+                super::policy::set(&p, policy, flags)?;
             }
             c => note!("process information class {c:#x} is ignored"),
         }
@@ -360,10 +363,9 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // Priorities of I/O and memory.
         33 => b.d(2),
         39 => b.d(5),
-        // Mitigation policy: none is on, whatever was set.
         52 => {
-            let p: u32 = unsafe { read(buf) };
-            b.d(p).d(0)
+            let policy: u32 = unsafe { read(buf) };
+            b.d(policy).d(super::policy::get(&p, policy))
         }
         // Power throttling: none, asked for or not.
         77 => b.d(1).d(0).d(0),
@@ -554,6 +556,7 @@ pub fn start_console_host(params: u64, server: ob::Handle) -> Result<u32> {
         session,
         protection: 0,
         token,
+        policies: Default::default(),
         params: Box::new(move || place(block, params, env, [None; 3])),
     };
     let (p, t) = kernel::spawn(plan)?;
@@ -582,13 +585,14 @@ pub fn start_console_host(params: u64, server: ob::Handle) -> Result<u32> {
 fn create(cx: &mut Cx) -> Result<Status> {
     let (pflags, tflags, params, info) = (cx.d(6), cx.d(7), cx.a(8), cx.a(9));
     let mut image = super::ustr(params + 0x60);
-    let mut token = me().token.lock().clone();
+    let mut token = None;
     let mut parent = me().clone();
     let (mut client, mut teb_out, mut image_out, mut std_info) = (0, 0, 0, 0u32);
     let mut protection = 0;
     let mut only: Option<Vec<u64>> = None;
     let mut jobs: Vec<u64> = vec![];
     let mut machine = None;
+    let (mut policies, mut restricts) = (vec![], 0);
     let list = cx.a(10);
     if list != 0 {
         let end = list + unsafe { read::<u64>(list) };
@@ -598,8 +602,9 @@ fn create(cx: &mut Cx) -> Result<Status> {
             match attr & 0xFFFF {
                 0 => parent = target(value, right::CREATE_PROCESS)?,
                 2 => {
-                    token = super::token::get(value, rights::token::ASSIGN_PRIMARY)?;
-                    super::token::assignable(&token, true)?;
+                    let t = super::token::get(value, rights::token::ASSIGN_PRIMARY)?;
+                    super::token::assignable(&t, true)?;
+                    token = Some(t);
                 }
                 3 => client = value,
                 4 => teb_out = value,
@@ -615,9 +620,10 @@ fn create(cx: &mut Cx) -> Result<Status> {
                 17 => protection = value as u8,
                 19 => jobs = (0..size / 8).map(|i| unsafe { read(value + 8 * i) }).collect(),
                 28 => machine = Some(value as u16),
-                // Policies, whether it may start others, what all apps may have, which calls for windows
-                // it may make, and names of its own.
-                a @ (16 | 20..=22 | 24) => gap!("limit {a} for a new process, {value:#x}+{size:#x}, does not hold"),
+                16 => policies = unsafe { vm::elements(value, size as usize / 8) },
+                20 if size == 4 => restricts = unsafe { read::<u32>(value) },
+                // What all apps may have, which calls for windows it may make, and names of its own.
+                a @ (21 | 22 | 24) => gap!("limit {a} for a new process, {value:#x}+{size:#x}, does not hold"),
                 a => note!("process attribute {a} {value:#x}+{size:#x}"),
             }
             at += 32;
@@ -626,6 +632,8 @@ fn create(cx: &mut Cx) -> Result<Status> {
     note!("image {image} flags {pflags:#x} {tflags:#x}");
     note!("command {}", super::ustr(params + 0x70));
     const BREAKAWAY: u32 = 1;
+    let token = token.unwrap_or_else(|| parent.token.lock().clone());
+    super::policy::admit_child(&token)?;
     let job = super::job::inherited(&parent, pflags & BREAKAWAY != 0)?;
     super::file_security::pass(&image, "")?;
     let host = crate::fs::resolve(&image)?;
@@ -688,6 +696,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
     };
     // Each process has a token of its own.
     let token = Arc::new(token.of_new_process(protection));
+    super::policy::restrict_children(&token, restricts);
     const CREATE_SESSION: u32 = 0x80;
     if pflags & CREATE_SESSION != 0 {
         let n = kernel().next_session.fetch_add(1, Relaxed);
@@ -695,6 +704,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         tables().found(Object::Opaque("Session"), &format!(r"\KernelObjects\Session{n}"));
     }
     let session = token.state.lock().session;
+    let policies = super::policy::Policies::of_new_process(&policies, &parent, &program);
     let plan = Plan {
         host,
         path: image.clone(),
@@ -708,6 +718,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
         session,
         protection,
         token,
+        policies,
         params: Box::new(move || place(block, params, env, standard)),
     };
     let (p, t) = kernel::spawn(plan)?;

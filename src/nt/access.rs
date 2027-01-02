@@ -17,7 +17,7 @@ const OWNER_RIGHTS: u32 = 0x0006_0000;
 const SE_SECURITY: u32 = 8;
 const SE_TAKE_OWNERSHIP: u32 = 9;
 const SE_RELABEL: u32 = 32;
-const MEDIUM: u32 = 0x2000;
+pub const MEDIUM: u32 = 0x2000;
 const ENABLED: u32 = 4;
 const DENY_ONLY: u32 = 0x10;
 /// PRINCIPAL_SELF: stands for the SID given with the check.

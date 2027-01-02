@@ -51,7 +51,14 @@ pub fn here() -> bool {
 }
 /// Whether a translator runs the program of the calling process, be it for x64 or for x86.
 pub fn translates() -> bool {
-    here() || arch::TRANSLATED_MACHINE.is_some() && super::narrow::here()
+    translates_in(me())
+}
+pub fn translates_in(p: &Process) -> bool {
+    is(p) || arch::TRANSLATED_MACHINE.is_some() && super::narrow::peb(p) != 0
+}
+/// The same of a process that is still to be made.
+pub fn will_translate(pe: &Pe) -> bool {
+    needed(pe) || arch::TRANSLATED_MACHINE.is_some() && pe.machine != arch::MACHINE
 }
 /// The machine that the program of a process is for.
 pub fn machine_of(p: &Process) -> u16 {

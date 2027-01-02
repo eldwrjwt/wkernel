@@ -179,6 +179,7 @@ pub struct Process {
     pub transfers: crate::nt::usage::Transfers,
     /// Has made calls to win32k.
     pub graphical: AtomicU32,
+    pub policies: crate::nt::policy::Policies,
     /// How often it wants the clocks to move on, or 0.
     pub resolution: AtomicU32,
     /// Held while win32k gets to know the process.
@@ -256,6 +257,8 @@ pub struct Thread {
     pub token: Mutex<Option<Arc<crate::nt::token::Token>>>,
     /// Has made calls to win32k.
     pub graphical: AtomicU32,
+    /// The policy of its process about new code is not for it.
+    pub makes_code: AtomicBool,
     /// Which scopes of the network compartment its questions are about: 0 its own, -1 all.
     pub scope: AtomicU32,
     /// Locks of drivers that it has.
@@ -582,13 +585,14 @@ pub struct Plan {
     pub session: u32,
     pub protection: u8,
     pub token: Arc<crate::nt::token::Token>,
+    pub policies: crate::nt::policy::Policies,
     /// Builds the process parameters in the new process.
     pub params: Box<dyn FnOnce() -> Result<u64> + Send>,
 }
 
 /// Makes a process with its first thread, which waits to be resumed if so planned. The caller gets
 /// a reference to the object of each, as both may be gone before it has made a handle.
-pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
+pub fn spawn(mut plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
     let p = Arc::new(Process {
         pid: if plan.system { 4 } else { new_id() },
         parent: plan.parent.as_ref().map_or(0, |p| p.pid),
@@ -618,6 +622,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         ending: AtomicU64::new(RUNNING),
         closing: AtomicU64::new(RUNNING),
         graphical: AtomicU32::new(0),
+        policies: std::mem::take(&mut plan.policies),
         resolution: AtomicU32::new(0),
         starting: Mutex::default(),
         started: crate::fs::nt_time(std::time::SystemTime::now()),
