@@ -1,4 +1,4 @@
-// Jobs, through the system's own libraries. With an argument it is a child that waits.
+// Jobs, through the system's own libraries. With an argument it is a child that waits, or ends at once.
 typedef void *H;
 typedef unsigned int U32;
 typedef unsigned long long U64;
@@ -20,6 +20,7 @@ API H CreateIoCompletionPort(H, H, U64, U32);
 API int GetQueuedCompletionStatus(H, U32 *, U64 *, U64 *, U32);
 API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, START *, MADE *);
 API U32 WaitForSingleObject(H, U32);
+API U32 ResumeThread(H);
 API H OpenProcess(U32, int, U32);
 API int QueryFullProcessImageNameW(H, U32, W *, U32 *);
 API int GetExitCodeProcess(H, U32 *);
@@ -41,11 +42,13 @@ static void check(int line, U64 got, U64 want) {
 }
 #define IS(a, b) check(__LINE__, (U64)(a), (U64)(b))
 
-static int child(MADE *m, U32 flags) {
-  static START s; W line[] = L"C:\\jobs.exe child";
+static int run(MADE *m, U32 flags, W *line) {
+  static START s;
   s.cb = sizeof s;
   return CreateProcessW(0, line, 0, 0, 0, flags, 0, 0, &s, m);
 }
+static int child(MADE *m, U32 flags) { W line[] = L"C:\\jobs.exe child"; return run(m, flags, line); }
+static int quick(MADE *m, U32 flags) { W line[] = L"C:\\jobs.exe quick"; return run(m, flags, line); }
 static H port;
 static void told(int at, U32 what, U32 pid) {
   U32 n = 0; U64 key = 0, who = 0;
@@ -59,6 +62,7 @@ void start(void) {
   const W *c = GetCommandLineW();
   while (*c) c++;
   if (c[-1] == 'd') { Sleep(60000); ExitProcess(1); }
+  if (c[-1] == 'k') ExitProcess(3);
   MADE a, b, d; int in = 9; U32 n; COUNTS counts; LIST list; static LIMITS l, back;
   H job = CreateJobObjectW(0, L"Local\\job"), same = OpenJobObjectW(0x1F001F, 0, L"Local\\job");
   port = CreateIoCompletionPort(SELF, 0, 0, 0);
@@ -99,6 +103,18 @@ void start(void) {
   IS(IsProcessInJob(d.process, outer, &in), 1); IS(in, 1);
   IS(IsProcessInJob(d.process, inner, &in), 1); IS(in, 1);
   CloseHandle(outer); IS(code(d.process), 0);
+
+  // Who is in a frozen job stands still, whether he was there before or comes later.
+  U32 freeze[4] = { 1, 1 }, thaw[4] = { 1, 0 }; H cold = CreateJobObjectW(0, 0);
+  IS(SetInformationJobObject(cold, 18, thaw, sizeof thaw), 0); IS(GetLastError(), 87);
+  IS(quick(&a, 4), 1); IS(AssignProcessToJobObject(cold, a.process), 1);
+  IS(SetInformationJobObject(cold, 18, freeze, sizeof freeze), 1);
+  IS(SetInformationJobObject(cold, 18, freeze, sizeof freeze), 0); IS(GetLastError(), 87);
+  IS(quick(&b, 4), 1); IS(AssignProcessToJobObject(cold, b.process), 1);
+  IS(ResumeThread(a.thread), 1); IS(ResumeThread(b.thread), 1);
+  IS(WaitForSingleObject(a.process, 300), 258); IS(WaitForSingleObject(b.process, 0), 258);
+  IS(SetInformationJobObject(cold, 18, thaw, sizeof thaw), 1);
+  IS(code(a.process), 3); IS(code(b.process), 3); CloseHandle(cold);
 
   // Children are in the job of their parent, unless they may leave it.
   IS(AssignProcessToJobObject(other, SELF), 1);

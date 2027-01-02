@@ -120,6 +120,8 @@ pub struct Process {
     /// The innermost job it is in, which it holds.
     pub job: Mutex<Option<ObjId>>,
     pub vm: Mutex<Vm>,
+    /// How many of its jobs are frozen. Changed with the tables locked.
+    pub frozen: AtomicU32,
     /// It has asked for memory whose writes are watched, which few do.
     pub watches: AtomicBool,
     pub exe: Arc<Pe>,
@@ -296,10 +298,14 @@ impl Thread {
     }
     /// Makes the thread notice a changed flag, wherever it is.
     pub fn poke(&self) {
+        self.poke_in(self.host_process());
+    }
+    /// The same with the host's process known, for who has the tables locked.
+    pub fn poke_in(&self, pid: u32) {
         self.bell.ring();
         // Either this finds the host's thread or that one, which has just begun, the flag.
         fence(SeqCst);
-        let (pid, tid) = (self.host_process(), self.host.load(Acquire));
+        let tid = self.host.load(Acquire);
         if tid != 0 && pid != 0 {
             unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, SIG_POKE) };
         }
@@ -480,6 +486,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         id: OnceLock::new(),
         job: Mutex::default(),
         vm: Mutex::default(),
+        frozen: AtomicU32::new(0),
         watches: AtomicBool::new(false),
         exe: plan.exe.clone(),
         path: plan.path.clone(),
@@ -602,6 +609,7 @@ fn register(start: arch::Start, entry: u64, suspended: bool) -> Arc<Thread> {
     let level = token.state.lock().integrity;
     let descriptor = crate::nt::security::of_subject("Thread", 0, &token, level);
     let mut g = tables();
+    t.suspended.fetch_add(me().frozen.load(Acquire) * crate::nt::thread::FROZEN, AcqRel);
     let id = g.add(Object::Thread(t.clone()), None);
     *g.security(id) = Some(descriptor);
     let _ = t.id.set(id);

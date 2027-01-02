@@ -258,11 +258,12 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let b = b.d(code).d(0).q(p.peb.load(Acquire));
             let b = b.q(u64::MAX >> (64 - super::sysinfo::processors())).d(8).d(0);
             let b = b.q(p.pid.into()).q(p.parent.into());
-            // The extended form is wrapped in its size and flags: protected, for 32 bits, ending.
+            // The extended form is wrapped in its size and flags: protected, for 32 bits, ending, frozen.
             if len == 64 {
                 let flags = (p.protection != 0) as u64
                     | ((super::narrow::peb(&p) != 0) as u64) << 1
-                    | ((p.exit.load(Acquire) != RUNNING) as u64) << 2;
+                    | ((p.exit.load(Acquire) != RUNNING) as u64) << 2
+                    | ((p.frozen.load(Acquire) != 0) as u64) << 4;
                 let mut e = Blob::default().q(64).0;
                 e.extend(b.0);
                 e.extend(flags.to_le_bytes());

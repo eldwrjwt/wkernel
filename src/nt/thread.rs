@@ -5,9 +5,9 @@ use super::{
 };
 use crate::{
     arch, boot,
-    kernel::{self, RUNNING, Thread, guest_thread, me, new_id, thread},
+    kernel::{self, Process, RUNNING, Thread, guest_thread, me, new_id, thread},
     lock::Mutex,
-    ob::{self, Object, tables},
+    ob::{self, Object, Tables, tables},
     status::*,
     vm::{self, *},
 };
@@ -176,7 +176,7 @@ pub const TABLE: &[(&str, Handler)] = &[
             // ThreadAmILastThread
             12 => b.d(u32::from(me().live.load(Acquire) == 1)),
             20 => b.d(u32::from(exit != RUNNING)),
-            35 => b.d(t.suspended.load(Acquire)),
+            35 => b.d(suspensions(&t)),
             // Priority boost, I/O pending, break on termination, priorities, hidden, name.
             14 | 16 | 18 | 17 | 22 | 24 | 25 => b.d(0),
             // Cycles: in all, and since it runs.
@@ -249,12 +249,36 @@ fn narrow_side(t: &Thread) -> Result<Option<Vec<u8>>> {
 }
 const INVALID_CID: Status = 0xC000_000B;
 
+/// What the freezing of its process adds to a thread's suspensions, which are counted below it.
+pub const FROZEN: u32 = 1 << 16;
+pub fn suspensions(t: &Thread) -> u32 {
+    t.suspended.load(Acquire) % FROZEN
+}
+/// Stops all threads of a process, those to come as well, or lets them go on.
+pub fn freeze(g: &mut Tables, p: &Process, on: bool) {
+    if on {
+        p.frozen.fetch_add(1, AcqRel);
+    } else {
+        p.frozen.fetch_sub(1, AcqRel);
+    }
+    for t in g.threads.values().filter(|t| t.pid == p.pid) {
+        if !on {
+            release(t, FROZEN);
+        } else if t.suspended.fetch_add(FROZEN, AcqRel) == 0 && t.tid != kernel::tid() {
+            t.poke_in(p.host.load(Acquire));
+        }
+    }
+}
+
 pub fn resume(t: &Thread) -> u32 {
+    release(t, 1) % FROZEN
+}
+fn release(t: &Thread, by: u32) -> u32 {
     let old = t
         .suspended
-        .try_update(AcqRel, Acquire, |v| Some(v.saturating_sub(1)))
+        .try_update(AcqRel, Acquire, |v| (if by == 1 { v % FROZEN } else { v } >= by).then(|| v - by))
         .unwrap_or_default();
-    if old == 1 {
+    if old == by {
         let mut c = t.context.lock();
         // What a thread has shown is not true any more, what it was given still counts.
         if t.suspended.load(Acquire) == 0 {
@@ -269,7 +293,7 @@ pub fn suspend(t: &Thread) -> u32 {
     if old == 0 && t.tid != kernel::tid() {
         t.poke();
     }
-    old
+    old % FROZEN
 }
 
 /// Holds threads for as long as there is a handle to it: a program that ends while it looks at
