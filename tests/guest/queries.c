@@ -39,6 +39,12 @@ API U32 NtMapViewOfSectionEx(H, H, void **, I64 *, U64 *, U32, U32, U64 *, U32);
 API U32 NtUnmapViewOfSection(H, void *);
 API U32 NtClose(H);
 API void RtlInitUnicodeString(STR *, const W *);
+API int InitializeProcThreadAttributeList(void *, U32, U32, U64 *);
+API int UpdateProcThreadAttribute(void *, U32, U64, const void *, U64, void *, void *);
+API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, void *, H *);
+API U32 GetFileAttributesW(const W *);
+API U32 WaitForSingleObject(H, U32);
+API int GetExitCodeProcess(H, U32 *);
 API void ExitProcess(U32);
 API H GetStdHandle(U32);
 API int WriteFile(H, const void *, U32, U32 *, void *);
@@ -202,6 +208,15 @@ static void ports(void) {
   IS(NtAlpcQueryInformation(c, 12, v, 4, &got), 0xC0000004); IS(got, 8); IS(NtAlpcQueryInformation(c, 1, v, 8, 0), 0xC000000D);
 }
 
+// A program for two kinds of processors is started for that which is asked for.
+static U32 started(W machine) {
+  static W line[] = L"cmd.exe /d /c \"if %PROCESSOR_ARCHITECTURE%==AMD64 (exit 5) else (exit 6)\"";
+  U64 list[16], size = sizeof list, si[14] = {sizeof si}; H pi[3]; U32 code = 0;
+  IS(InitializeProcThreadAttributeList(list, 1, 0, &size), 1); IS(UpdateProcThreadAttribute(list, 0, 0x20019, &machine, 2, 0, 0), 1); si[13] = (U64)list;
+  IS(CreateProcessW(L"C:\\Windows\\System32\\cmd.exe", line, 0, 0, 0, 0x80000, 0, 0, si, pi), 1); IS(WaitForSingleObject(pi[0], 20000), 0); IS(GetExitCodeProcess(pi[0], &code), 1);
+  return code;
+}
+
 // Memory for a kind of processor, which only images are for.
 static void machines(void) {
 #ifdef __aarch64__
@@ -218,6 +233,9 @@ static void machines(void) {
     at = 0; size = 0; U32 st = NtMapViewOfSectionEx(image, (H)-1, &at, &from, &size, 0, 2, p, 1); IS(i < 2 ? (int)st < 0 : st, i < 2 ? 0 : 0xC00000BB); if (at) NtUnmapViewOfSection((H)-1, at);
     at = 0; size = 0; IS(NtMapViewOfSectionEx(plain, (H)-1, &at, &from, &size, 0, 4, p, 1), i ? 0xC000000D : 0);
   }
+  IS(started(own), own == 0x8664 ? 5 : 6);
+  // If there is a translator.
+  if (GetFileAttributesW(L"C:\\Windows\\System32\\xtajit64.dll") != ~0u) IS(started(0x8664), 5);
 }
 // The speed of each processor: its number, the most it can, what it does, its limit.
 static void speeds(void) {

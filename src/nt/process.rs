@@ -571,6 +571,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
     let mut protection = 0;
     let mut only: Option<Vec<u64>> = None;
     let mut jobs: Vec<u64> = vec![];
+    let mut machine = None;
     let list = cx.a(10);
     if list != 0 {
         let end = list + unsafe { read::<u64>(list) };
@@ -596,7 +597,8 @@ fn create(cx: &mut Cx) -> Result<Status> {
                 }
                 17 => protection = value as u8,
                 19 => jobs = (0..size / 8).map(|i| unsafe { read(value + 8 * i) }).collect(),
-                a => note!("process attribute {a}"),
+                28 => machine = Some(value as u16),
+                a => note!("process attribute {a} {value:#x}+{size:#x}"),
             }
             at += 32;
         }
@@ -622,8 +624,16 @@ fn create(cx: &mut Cx) -> Result<Status> {
         r => r?,
     };
     if !super::narrow::runs(&exe.pe) {
-        return Err(0xC000_0131);
+        return Err(INVALID_IMAGE_WIN_16);
     }
+    // A program for more than one machine is for that of the system, if nobody asks for another.
+    let program = match machine {
+        Some(m) if m != exe.pe.machine => {
+            let other = if super::hybrid::machine() == machine { exe.translated()? } else { None };
+            other.filter(|o| o.pe.machine == m).ok_or(INVALID_IMAGE_WIN_16)?.pe.clone()
+        }
+        _ => exe.pe.clone(),
+    };
     if exe.pe.characteristics & 0x2000 != 0 {
         return Err(INVALID_IMAGE_FORMAT);
     }
@@ -664,7 +674,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
     let plan = Plan {
         host,
         path: image.clone(),
-        exe: exe.pe.clone(),
+        exe: program,
         file: exe.key(),
         parent: Some(parent.clone()),
         inherit,
