@@ -157,7 +157,8 @@ pub struct Process {
     /// When it ended, and the time it had used in the kernel and outside.
     pub used: Mutex<[u64; 3]>,
     /// The clock of its processor time when the times of its threads were last listed, and its own.
-    pub counted: Mutex<(u64, crate::nt::usage::Usage)>,
+    pub counted: Mutex<(u64, crate::nt::usage::Usage, crate::nt::usage::Resident)>,
+    pub transfers: crate::nt::usage::Transfers,
     /// Has made calls to win32k.
     pub graphical: AtomicU32,
     /// How often it wants the clocks to move on, or 0.
@@ -573,6 +574,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         started: crate::fs::nt_time(std::time::SystemTime::now()),
         used: Mutex::default(),
         counted: Mutex::default(),
+        transfers: Default::default(),
         io: Mutex::default(),
         calls: Mutex::default(),
         bell: Bell::default(),
@@ -833,7 +835,7 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     // A thread that had its stack elsewhere may have got it back in the meantime.
     crate::stack::reclaim(host);
     // What it had mapped may be written to now.
-    *p.vm.lock() = Vm::default();
+    p.vm.lock().end();
     p.visits.free();
     for (body, th) in gone.iter().filter(|g| g.1.away.load(SeqCst) == 0) {
         th.held.release(th.tid, *body);

@@ -152,8 +152,8 @@ fn available() -> u64 {
     host_memory(&meminfo(), "MemAvailable").unwrap_or(1 << 30)
 }
 
-/// A line of /proc/meminfo in bytes.
-fn host_memory(text: &str, name: &str) -> Option<u64> {
+/// A line of /proc/meminfo, or of another file of that form, in bytes.
+pub fn host_memory(text: &str, name: &str) -> Option<u64> {
     let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
     Some(line.trim().trim_end_matches(" kB").parse::<u64>().ok()? << 10)
 }

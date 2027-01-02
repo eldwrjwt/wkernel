@@ -119,6 +119,10 @@ impl Pages {
             self.runs.insert(all.end, a);
         }
     }
+    /// How many pages of a range are committed.
+    fn committed(&self, all: Range<usize>) -> usize {
+        self.runs(all).filter(|r| r.1 != 0).map(|r| r.0.len()).sum()
+    }
     /// A part on its own.
     fn part(&self, all: Range<usize>) -> Pages {
         Pages { len: all.len(), runs: self.runs(all.clone()).map(|(r, v)| (r.start - all.start, v)).collect() }
@@ -126,6 +130,10 @@ impl Pages {
 }
 
 impl Region {
+    /// What its process is charged for of these pages, in bytes.
+    fn charge(&self, pages: Range<usize>) -> u64 {
+        if self.kind == MEM_PRIVATE { self.pages.committed(pages) as u64 * PAGE } else { 0 }
+    }
     /// What it keeps, if that is of this kind.
     pub fn held<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.holds.clone()?.downcast().ok()
@@ -152,6 +160,38 @@ pub struct Vm {
     /// Where the bitmap is of pages with code for the processor, in a process whose program is
     /// translated.
     pub native_code: u64,
+    pub sizes: Sizes,
+}
+
+/// How much address space and memory a process has, and the most it ever had, in bytes.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Sizes {
+    pub space: u64,
+    pub most_space: u64,
+    /// Committed memory of its own.
+    pub charged: u64,
+    pub most_charged: u64,
+    /// Views of files and of shared memory.
+    pub views: u64,
+}
+impl Sizes {
+    fn add(&mut self, kind: u32, size: u64) {
+        self.space += size;
+        self.most_space = self.most_space.max(self.space);
+        if kind == MEM_MAPPED {
+            self.views += size;
+        }
+    }
+    fn remove(&mut self, kind: u32, size: u64) {
+        self.space -= size;
+        if kind == MEM_MAPPED {
+            self.views -= size;
+        }
+    }
+    fn charge(&mut self, size: u64) {
+        self.charged += size;
+        self.most_charged = self.most_charged.max(self.charged);
+    }
 }
 
 pub fn align_up(v: u64, a: u64) -> u64 {
@@ -284,6 +324,12 @@ impl Vm {
         self.regions.range(..addr + size).next_back().is_none_or(|(b, r)| b + r.size <= addr)
     }
 
+    /// Forgets all but the most that there was, as the process is gone.
+    pub fn end(&mut self) {
+        let Sizes { most_space, most_charged, .. } = self.sizes;
+        *self = Vm { sizes: Sizes { most_space, most_charged, ..Sizes::default() }, ..Vm::default() };
+    }
+
     /// Reserves address space. `limit` is the highest address the range may touch.
     pub fn reserve(
         &mut self,
@@ -334,6 +380,7 @@ impl Vm {
             }
         };
         let pages = Pages::new((size / PAGE) as usize);
+        self.sizes.add(kind, size);
         self.regions.insert(base, Region { size, protect, kind, pages, file: None, holds: None, written: None, placeholder: Placeholder::No });
         Ok(base)
     }
@@ -398,7 +445,10 @@ impl Vm {
         self.is_changeable(addr, size)?;
         let (r, pages) = self.span(addr, size)?;
         Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect)?;
-        r.pages.fill(pages, protect);
+        let before = r.charge(pages.clone());
+        r.pages.fill(pages.clone(), protect);
+        let more = r.charge(pages) - before;
+        self.sizes.charge(more);
         Ok(())
     }
 
@@ -429,10 +479,12 @@ impl Vm {
         };
         self.is_changeable(addr, size)?;
         let (r, pages) = self.span(addr, size)?;
+        let less = r.charge(pages.clone());
         r.pages.fill(pages.clone(), 0);
         if let Some(w) = &mut r.written {
             w[pages].fill(false);
         }
+        self.sizes.charged -= less;
         unsafe {
             let p = libc::mmap(
                 addr as *mut _,
@@ -485,6 +537,8 @@ impl Vm {
         if first > 0 {
             self.regions.insert(b, part(0..first));
         }
+        self.sizes.remove(r.kind, size);
+        self.sizes.charged -= r.charge(first..end);
         Ok(part(first..end))
     }
 
@@ -500,6 +554,8 @@ impl Vm {
         host_prot(protect)?;
         let r = self.regions.get_mut(&base).filter(|r| r.size == size && r.placeholder == Placeholder::Empty);
         let r = r.ok_or(CONFLICTING_ADDRESSES)?;
+        self.sizes.remove(r.kind, size);
+        self.sizes.add(kind, size);
         (r.protect, r.kind, r.placeholder) = (protect, kind, Placeholder::Filled);
         Ok(())
     }
@@ -518,6 +574,7 @@ impl Vm {
         self.set_native(addr, size, false);
         let pages = Pages::new((size / PAGE) as usize);
         let placeholder = Placeholder::Empty;
+        self.sizes.add(MEM_PRIVATE, size);
         self.regions.insert(addr, Region { size, protect: PAGE_NOACCESS, kind: MEM_PRIVATE, pages, file: None, holds: None, written: None, placeholder });
         Ok((addr, size))
     }
@@ -959,6 +1016,27 @@ mod tests {
         vm.commit(b, 8 * PAGE, PAGE_READWRITE).unwrap();
         assert_eq!(unsafe { read::<u64>(b + 3 * PAGE) }, 0);
         vm.release(b, 0).unwrap();
+    }
+
+    #[test]
+    fn what_a_process_is_charged_for() {
+        let mut vm = Vm::default();
+        let b = vm.reserve(0, 64 * PAGE, PAGE_READWRITE, MEM_PRIVATE, GUEST_END, 0).unwrap();
+        vm.commit(b, 8 * PAGE, PAGE_READWRITE).unwrap();
+        vm.commit(b + 4 * PAGE, 8 * PAGE, PAGE_READONLY).unwrap();
+        assert_eq!((vm.sizes.space, vm.sizes.charged), (64 * PAGE, 12 * PAGE));
+        vm.decommit(b + 2 * PAGE, 4 * PAGE).unwrap();
+        assert_eq!(vm.sizes.charged, 8 * PAGE);
+        // A part from the middle, with two pages that are not committed.
+        vm.release(b + 4 * PAGE, 6 * PAGE).unwrap();
+        assert_eq!((vm.sizes.space, vm.sizes.charged), (58 * PAGE, 4 * PAGE));
+        let v = vm.reserve(0, 4 * PAGE, PAGE_READONLY, MEM_MAPPED, GUEST_END, 0).unwrap();
+        vm.commit(v, 4 * PAGE, PAGE_READONLY).unwrap();
+        assert_eq!((vm.sizes.views, vm.sizes.charged), (4 * PAGE, 4 * PAGE));
+        for at in [v, b, b + 10 * PAGE] {
+            vm.release(at, 0).unwrap();
+        }
+        assert_eq!(vm.sizes, Sizes { most_space: 64 * PAGE, most_charged: 12 * PAGE, ..Sizes::default() });
     }
 
     #[test]

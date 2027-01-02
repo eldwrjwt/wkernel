@@ -1,5 +1,5 @@
 // What programs ask about files by their names, processes, threads and ports, identifiers made of
-// the time, and positions in pipes. All of it is as Windows 11 answers.
+// the time, what a process has used, and positions in pipes. All of it is as Windows 11 answers.
 typedef void *H;
 typedef unsigned int U32;
 typedef unsigned long long U64;
@@ -19,6 +19,8 @@ API U32 NtSetInformationFile(H, IOSB *, void *, U32, U32);
 API U32 NtCreateFile(H *, U32, OA *, IOSB *, void *, U32, U32, U32, U32, void *, U32);
 API U32 NtCreateNamedPipeFile(H *, U32, OA *, IOSB *, U32, U32, U32, U32, U32, U32, U32, U32, U32, I64 *);
 API U32 NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
+API U32 NtReadFile(H, H, void *, void *, IOSB *, void *, U32, I64 *, void *);
+API U32 NtFreeVirtualMemory(H, void **, U64 *, U32);
 API U32 NtAllocateUuids(U64 *, U32 *, U32 *, B *);
 API U32 NtQueryInformationThread(H, U32, void *, U32, U32 *);
 API U32 NtQueryInformationProcess(H, U32, void *, U32, U32 *);
@@ -159,6 +161,36 @@ static void processes(void) {
   IS(NtQueryInformationProcess((H)-1, 19, buf, 4, 0), 0); IS(*(U32 *)buf, 0); IS(NtQueryInformationProcess((H)-1, 19, buf, 8, 0), 0xC0000004);
 }
 
+// Memory and transfers of the process, as they are counted.
+enum { SPACE = 1, RESIDENT = 4, MOST = 10, COMMITTED = 9, PRIVATE = 12 };
+static U64 memory[14], before[14];
+static void measure(void) { memcpy(before, memory, sizeof memory); IS(NtQueryInformationProcess((H)-1, 3, memory, sizeof memory, 0), 0); IS(memory[11], memory[COMMITTED]); }
+// By how many megabytes a number went up, give or take one for what belongs to it.
+static void more(int line, int i, I64 mb) { I64 d = memory[i] - before[i] - (mb << 20); if (d < -(1 << 20) || d > 3 << 20) check(line, memory[i] - before[i], mb << 20); }
+#define MORE(i, mb) more(__LINE__, i, mb)
+static void spending(void) {
+  U64 was[6], now[6]; IOSB io; H h; I64 end = 1ll << 40, zero = 0; U32 n;
+  named(L"C:\\Windows\\System32\\ntdll.dll", 4); IS(NtCreateFile(&h, 0x100001, &oa, &io, 0, 0, 7, 1, 0x20, 0, 0), 0);
+  IS(NtQueryInformationProcess((H)-1, 2, was, 48, &n), 0); IS(n, 48); IS(NtQueryInformationProcess((H)-1, 2, was, 56, 0), 0xC0000004);
+  for (int i = 0; i < 10; i++) IS(NtReadFile(h, 0, 0, 0, &io, buf, 100, &zero, 0), 0);
+  // It counts too, with no bytes.
+  IS(NtReadFile(h, 0, 0, 0, &io, buf, 100, &end, 0), 0xC0000011); NtClose(h);
+  named(L"pipe\\queries 3", 4); I64 soon = -500000; H p, q; IS(NtCreateNamedPipeFile(&p, 0xC0100000, &oa, &io, 3, 2, 0x20, 0, 0, 0, 1, 4096, 4096, &soon), 0);
+  IS(NtCreateFile(&q, 0xC0100000, &oa, &io, 0, 0, 3, 1, 0x20, 0, 0), 0);
+  for (int i = 0; i < 5; i++) IS(NtWriteFile(p, 0, 0, 0, &io, buf, 200, 0, 0), 0);
+  IS(NtReadFile(q, 0, 0, 0, &io, buf, sizeof buf, 0, 0), 0); IS(io.info, 1000);
+  IS(NtQueryInformationProcess((H)-1, 2, now, 48, 0), 0); NtClose(p); NtClose(q);
+  IS(now[0] - was[0], 12); IS(now[3] - was[3], 2000); IS(now[1] - was[1], 5); IS(now[4] - was[4], 1000);
+
+  void *at = 0; U64 size = 64 << 20; measure();
+  IS(NtAllocateVirtualMemory((H)-1, &at, 0, &size, 0x2000, 4), 0); measure(); MORE(SPACE, 64); MORE(COMMITTED, 0);
+  size = 32 << 20; IS(NtAllocateVirtualMemory((H)-1, &at, 0, &size, 0x1000, 4), 0); measure(); MORE(SPACE, 0); MORE(COMMITTED, 32); MORE(PRIVATE, 0);
+  for (U32 i = 0; i < 16 << 20; i += 4096) ((volatile B *)at)[i] = 1; measure(); MORE(COMMITTED, 0); MORE(PRIVATE, 16); MORE(RESIDENT, 16);
+  void *part = (B *)at + (8 << 20); size = 8 << 20; IS(NtFreeVirtualMemory((H)-1, &part, &size, 0x4000), 0); measure(); MORE(COMMITTED, -8); MORE(PRIVATE, -8);
+  size = 0; IS(NtFreeVirtualMemory((H)-1, &at, &size, 0x8000), 0); measure(); MORE(SPACE, -64); MORE(COMMITTED, -24); MORE(PRIVATE, -8); IS(memory[MOST] >= memory[COMMITTED] + (31 << 20), 1);
+  for (U32 i = 80; i < 128; i += 8) IS(NtQueryInformationProcess((H)-1, 3, buf, i, &n), i == 88 || i == 96 || i == 112 ? 0 : 0xC0000004);
+}
+
 static void server(H h) { U32 v[2], n; IS(NtAlpcQueryInformation(h, 12, v, 8, &n), 0); IS(n, 8); IS(v[1], GetCurrentProcessId()); }
 static void ports(void) {
   STR n; OA o = {sizeof o, 0, 0, &n}; PORT a = {0x10000, {12, 2, 1}, 0x100}; H s, c, mine; MESSAGE m = {0}; U64 size = sizeof m; I64 soon = -50000000; U32 v[2], got = 0;
@@ -187,7 +219,7 @@ static void machines(void) {
   }
 }
 void start(void) {
-  files(); pipes(); identifiers(); list(); processes(); ports(); machines();
+  files(); pipes(); identifiers(); list(); processes(); spending(); ports(); machines();
   text(bad ? "FAILED\r\n" : "all passed\r\n");
   ExitProcess(bad);
 }

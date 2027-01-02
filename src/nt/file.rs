@@ -648,7 +648,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
 }
 
 fn transfer(cx: &mut Cx, write: bool) -> Result<Status> {
-    let mut c = io::begin(cx)?;
+    let mut c = io::begin(cx)?.counts_as(write);
     let result = match c.object.clone() {
         Object::Pipe(e) => return pipe::transfer(cx, c, &e, write),
         Object::Console(e) => return condrv::transfer(cx, c, &e, write),
@@ -706,7 +706,7 @@ fn pages(len: usize, page: impl Fn(u64) -> u64) -> Vec<libc::iovec> {
 
 /// NtReadFileScatter and NtWriteFileGather: one piece of the file, but pages that lie apart.
 fn segments(cx: &mut Cx, write: bool) -> Result<Status> {
-    let c = io::begin(cx)?;
+    let c = io::begin(cx)?.counts_as(write);
     let Object::File(f) = c.object.clone() else { return Err(INVALID_PARAMETER) };
     let (list, len) = (cx.a(5), cx.d(6) as usize);
     let mut v = pages(len, |i| unsafe { vm::read(list + 8 * i) });

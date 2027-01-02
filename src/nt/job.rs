@@ -91,6 +91,8 @@ struct State {
     terminated: u32,
     /// Kernel and user time of those that have ended.
     times: [u64; 2],
+    /// What the members that are gone have read, written and so on.
+    transfers: [u64; 6],
     /// Who is told, and the key for it. This and `parent` hold their objects.
     port: Option<(ObjId, u64)>,
     parent: Option<ObjId>,
@@ -116,6 +118,7 @@ impl Default for State {
             total: 0,
             terminated: 0,
             times: [0; 2],
+            transfers: [0; 6],
             port: None,
             parent: None,
         }
@@ -279,6 +282,7 @@ pub fn left(t: &mut Tables, p: &Process, code: u32) {
             s.members.remove(&p.pid);
             s.times[0] += kernel;
             s.times[1] += user;
+            s.transfers.iter_mut().zip(p.transfers.now()).for_each(|(all, n)| *all += n);
             s.members.is_empty()
         };
         // The codes of errors are those of exceptions that nobody handled.
@@ -396,20 +400,22 @@ fn query(cx: &mut Cx) -> Result<Status> {
     let b = match class {
         // Accounting; with that of input and output.
         1 | 8 | 19 => {
-            let (live, times, total, terminated) = {
+            let (live, times, total, terminated, gone) = {
                 let s = j.0.lock();
-                (s.members.values().cloned().collect::<Vec<_>>(), s.times, s.total, s.terminated)
+                (s.members.values().cloned().collect::<Vec<_>>(), s.times, s.total, s.terminated, s.transfers)
             };
             let u = live.iter().map(|p| usage::of_process(p)).fold((times, 0), |(t, f), u| {
                 ([t[0] + u.kernel, t[1] + u.user], f + u.faults)
             });
             let ([kernel, user], faults) = u;
             let b = b.q(user).q(kernel).q(user).q(kernel).d(faults).d(total).d(live.len() as u32).d(terminated);
-            // What was read and written, the use of the disk and the like are not counted.
-            match class {
-                1 => b,
-                8 => b.zero(48),
-                _ => b.zero((len as usize).clamp(0x1B0, 0x1D0) - 48),
+            if class == 1 {
+                b
+            } else {
+                let all = live.iter().map(|p| p.transfers.now()).fold(gone, |a, n| std::array::from_fn(|i| a[i] + n[i]));
+                let b = all.into_iter().fold(b, Blob::q);
+                // The use of the disk and the like are not counted.
+                if class == 8 { b } else { b.zero((len as usize).clamp(0x1B0, 0x1D0) - 96) }
             }
         }
         2 => Blob(j.0.lock().limits[..BASIC].to_vec()),
@@ -442,7 +448,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let used: Vec<_> = live.iter().map(|p| usage::of_process(p)).collect();
             let s = j.0.lock();
             let time = s.times[1] + used.iter().map(|u| u.user).sum::<u64>();
-            let memory: u64 = used.iter().map(|u| u.resident).sum();
+            let memory: u64 = live.iter().map(|p| usage::in_memory(p).now).sum();
             let limit = |i: usize| u64::from(s.marks[i + 1]) << 32 | u64::from(s.marks[i]);
             let (old, flags) = (len == 0x50, s.marks[12]);
             let b = b.d(if old { flags & 0x70204 } else { flags }).d(0);
@@ -480,7 +486,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // Memory: now, the most, and shared, which is charged to nobody.
         28 => {
             let all: Vec<_> = j.0.lock().members.values().cloned().collect();
-            let now = all.iter().map(|p| usage::of_process(p).resident).sum();
+            let now = all.iter().map(|p| usage::in_memory(p).now).sum();
             let mut s = j.0.lock();
             s.peak = s.peak.max(now);
             let b = b.q(now).q(s.peak);

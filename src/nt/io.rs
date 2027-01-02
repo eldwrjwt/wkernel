@@ -7,7 +7,7 @@
 //! here.
 //!
 //! Lock order: the object tables, then a device's lock, then the list of a process's requests.
-use super::{Cx, Handler, memory::Landing, put_status};
+use super::{Cx, Handler, memory::Landing, put_status, usage::Transfer};
 use crate::{
     guard::guarded,
     kernel::{Process, SIG_POKE, Thread, kernel, me, thread, uptime},
@@ -111,6 +111,7 @@ struct Target {
     later: Block,
     /// A driver has asked: the routine is called in the kernel.
     driver: bool,
+    kind: Transfer,
 }
 
 impl Target {
@@ -308,6 +309,7 @@ pub fn finish_in(t: &mut Tables, r: &Arc<Request>) {
     }
     note!("finish {:x}", r.key());
     r.process.io.lock().remove(&r.key());
+    r.process.transfers.count(r.to.kind, r.info.load(Relaxed));
     r.to.signal(t, &r.thread, r.status.load(Acquire), r.info.load(Relaxed), false);
     r.to.release(t);
 }
@@ -353,7 +355,7 @@ pub fn begin_with(handle: u64, [event, routine, context, iosb]: [u64; 4]) -> Res
             *signaled = false;
         }
     }
-    let to = Target { file: h.id, event, routine, context, iosb, later: Block::new(iosb), driver: crate::km::is_caller() };
+    let to = Target { file: h.id, event, routine, context, iosb, later: Block::new(iosb), driver: crate::km::is_caller(), kind: Transfer::Other };
     Ok(Call { object, access: h.access, handle, to, held })
 }
 
@@ -366,6 +368,12 @@ impl Drop for Call {
 }
 
 impl Call {
+    /// What it is counted as, if not as one of the others.
+    pub fn counts_as(mut self, write: bool) -> Call {
+        self.to.kind = if write { Transfer::Write } else { Transfer::Read };
+        self
+    }
+
     fn io(&self) -> &Io {
         self.object.io().expect("checked at the start")
     }
@@ -445,6 +453,7 @@ impl Call {
 
     fn conclude(mut self, cx: &mut Cx, result: Result<(Status, u64)>, inline: bool) -> Result<Status> {
         let (status, info) = result.unwrap_or_else(|e| (e, 0));
+        me().transfers.count(self.to.kind, info);
         // An error that is known at once is only returned.
         if inline && is_error(status) {
             return Err(status);

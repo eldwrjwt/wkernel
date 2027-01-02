@@ -3,9 +3,8 @@ use super::Blob;
 use crate::{
     kernel::{Process, Thread},
     ob::tables,
-    vm::PAGE,
 };
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 /// Times are in units of 100 ns, sizes in bytes.
 #[derive(Default, Debug, PartialEq, Clone, Copy)]
@@ -13,8 +12,39 @@ pub struct Usage {
     pub kernel: u64,
     pub user: u64,
     pub faults: u32,
-    pub size: u64,
-    pub resident: u64,
+}
+
+/// What of a process is in memory now, and the most that ever was.
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+pub struct Resident {
+    pub now: u64,
+    pub most: u64,
+    /// That which no other process has.
+    pub private: u64,
+}
+
+/// What a call to a device is counted as.
+#[derive(Clone, Copy)]
+pub enum Transfer {
+    Read,
+    Write,
+    Other,
+}
+/// Of each kind how many there were, and then how many bytes.
+#[derive(Default)]
+pub struct Transfers([AtomicU64; 6]);
+impl Transfers {
+    pub fn count(&self, kind: Transfer, bytes: u64) {
+        self.0[kind as usize].fetch_add(1, Relaxed);
+        self.0[kind as usize + 3].fetch_add(bytes, Relaxed);
+    }
+    pub fn now(&self) -> [u64; 6] {
+        self.0.each_ref().map(|n| n.load(Relaxed))
+    }
+}
+/// IO_COUNTERS
+pub fn transfers(n: [u64; 6]) -> Blob {
+    n.into_iter().fold(Blob::default(), Blob::q)
 }
 
 /// From the line in `/proc/PID/stat`, whose times are in ticks.
@@ -27,9 +57,22 @@ fn parse(line: &str, tick: u64) -> Option<Usage> {
         user: n(14)? * tick,
         kernel: n(15)? * tick,
         faults: (n(10)? + n(12)?) as u32,
-        size: n(23)?,
-        resident: n(24)? * PAGE,
     })
+}
+
+/// From `/proc/PID/status`. What is shared is part of it only as far as the process has views, whose
+/// size is given: the rest is this kernel's own memory, which NT does not count for any process.
+fn resident(text: &str, views: u64) -> Option<Resident> {
+    let n = |name| super::sysinfo::host_memory(text, name);
+    let all = n("VmRSS")?;
+    let foreign = n("RssShmem")?.saturating_sub(views);
+    let now = all.saturating_sub(foreign);
+    Some(Resident { now, most: n("VmHWM")?.saturating_sub(foreign).max(now), private: n("RssAnon")? })
+}
+pub fn in_memory(p: &Process) -> Resident {
+    let (host, views) = (p.host.load(Acquire), p.vm.lock().sizes.views);
+    let text = if host == 0 { None } else { std::fs::read_to_string(format!("/proc/{host}/status")).ok() };
+    text.and_then(|t| resident(&t, views)).unwrap_or_default()
 }
 
 /// The host's tick in units of 100 ns.
@@ -135,11 +178,12 @@ pub fn cycles(host: u32, thread: bool) -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
-/// VM_COUNTERS
-pub fn memory(u: &Usage, extended: bool) -> Blob {
-    let b = Blob::default().q(u.size).q(u.size).d(u.faults).d(0).q(u.resident).q(u.resident).zero(32);
-    let b = b.q(u.resident).q(u.resident);
-    if extended { b.q(u.resident) } else { b }
+/// VM_COUNTERS_EX2, which starts with its older forms. Nobody is charged for pools, and shared memory
+/// is charged to nobody.
+pub fn memory(p: &Process, faults: u32, r: &Resident) -> Blob {
+    let s = p.vm.lock().sizes;
+    let b = Blob::default().q(s.most_space).q(s.space).d(faults).d(0).q(r.most).q(r.now).zero(32);
+    b.q(s.charged).q(s.most_charged).q(s.charged).q(r.private).q(0)
 }
 
 /// SYSTEM_PROCESS_INFORMATION for every process, with its threads. Names are to be at `buf`.
@@ -160,20 +204,20 @@ pub fn list(buf: u64, extended: bool) -> Blob {
         let host = p.host.load(Acquire);
         // Before the times, so that what it runs from now on shows the next time.
         let clock = cycles(host, false);
-        let (then, known) = *p.counted.lock();
+        let (then, known, there) = *p.counted.lock();
         let idle = clock != 0 && clock == then;
-        let u = if idle { known } else { of_process(&p) };
+        let (u, r) = if idle { (known, there) } else { (of_process(&p), in_memory(&p)) };
         let own = &threads[threads.partition_point(|t| t.pid < p.pid)..threads.partition_point(|t| t.pid <= p.pid)];
         let name = if p.pid == 4 { "System" } else { p.path.rsplit('\\').next().unwrap_or_default() };
         let start = out.0.len();
         let size = own.len() * if extended { 0x88 } else { 0x50 };
         let n = name.encode_utf16().count() as u16 * 2;
-        let mut b = Blob::default().d(0).d(own.len() as u32).q(u.resident).d(0).d(own.len() as u32);
+        let mut b = Blob::default().d(0).d(own.len() as u32).q(r.private).d(0).d(own.len() as u32);
         b = b.q(clock).q(p.started).q(u.user).q(u.kernel);
         b = b.w(n).w(n + 2).d(0).q(buf + (start + 0x100 + size) as u64).d(8).d(0);
         b = b.q(p.pid.into()).q(p.parent.into()).d(handles).d(p.session.load(Relaxed)).q(0);
-        b.0.extend(memory(&u, true).0);
-        b = b.zero(48);
+        b.0.extend(&memory(&p, u.faults, &r).0[..96]);
+        b.0.extend(transfers(p.transfers.now()).0);
         for t in own {
             let ([kernel, user], level) = (times_of(t, host, idle), (8 + t.priority.load(Relaxed)).max(1) as u32);
             b = b.q(kernel).q(user).q(t.started).d(up as u32).d(0).q(t.entry);
@@ -183,7 +227,7 @@ pub fn list(buf: u64, extended: bool) -> Blob {
                 b = b.q(0).q(0).q(t.entry).q(t.teb).zero(24);
             }
         }
-        *p.counted.lock() = (clock, u);
+        *p.counted.lock() = (clock, u, r);
         b = b.wide(name).w(0);
         b.0.resize(b.0.len().next_multiple_of(8), 0);
         let next = b.0.len() as u32;
@@ -215,8 +259,17 @@ mod tests {
     fn host_line() {
         let l = "12 (a) b) S 1 2 3 4 5 6 100 7 20 8 30 40 9 9 20 0 3 0 555 8192 2 18446744073709551615 1";
         let u = parse(l, 100_000).unwrap();
-        assert_eq!(u, Usage { user: 3_000_000, kernel: 4_000_000, faults: 120, size: 8192, resident: 2 * PAGE });
+        assert_eq!(u, Usage { user: 3_000_000, kernel: 4_000_000, faults: 120 });
         assert_eq!(parse("1 (x", 1), None);
+    }
+    #[test]
+    fn memory_of_the_kernel_is_not_the_process_s() {
+        let text = "VmHWM:\t  900 kB\nVmRSS:\t  800 kB\nRssAnon:\t  100 kB\nRssFile:\t  200 kB\nRssShmem:\t  500 kB\n";
+        let of = |views| resident(text, views).map(|r| [r.now >> 10, r.most >> 10, r.private >> 10]);
+        assert_eq!(of(0), Some([300, 400, 100]));
+        assert_eq!(of(50 << 10), Some([350, 450, 100]));
+        assert_eq!(of(1 << 30), Some([800, 900, 100]));
+        assert_eq!(resident("Name: x", 0), None);
     }
     #[test]
     fn clock_of_this_thread() {

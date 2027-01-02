@@ -274,7 +274,12 @@ fn query(cx: &mut Cx) -> Result<Status> {
             }
         }
         // VM counters.
-        3 => usage::memory(&usage::of_process(&p), len >= 96),
+        3 if !matches!(len, 88 | 96 | 112) => return Err(INFO_LENGTH_MISMATCH),
+        3 => {
+            let mut b = usage::memory(&p, usage::of_process(&p).faults, &usage::in_memory(&p));
+            b.0.truncate(len as usize);
+            b
+        }
         // Quota limits: none to speak of.
         1 => {
             const MB: u64 = 1 << 20;
@@ -302,7 +307,8 @@ fn query(cx: &mut Cx) -> Result<Status> {
         // The handles, as many as there is room for.
         58 => tables().values(p.pid).into_iter().take(len as usize / 4).fold(b, Blob::d),
         // I/O counters.
-        2 => b.zero(48),
+        2 if len != 48 => return Err(INFO_LENGTH_MISMATCH),
+        2 => usage::transfers(p.transfers.now()),
         // Affinity.
         21 => b.q(u64::MAX >> (64 - super::sysinfo::processors())),
         24 => b.d(p.session.load(Acquire)),
