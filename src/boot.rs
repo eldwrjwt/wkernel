@@ -622,6 +622,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
         namespace(!first);
         nt::disk::report();
         nt::pnp::report_processors();
+        nt::pnp::report_adapter();
         let (host, path) = locate(&program)?;
         let exe = section::image(&host)?;
         if !nt::narrow::runs(&exe.pe) {

@@ -32,7 +32,8 @@ use super::{
     wfp::{End as Name, Owner, Question},
 };
 use crate::{
-    kernel::{host_thread, kernel},
+    fs,
+    kernel::{host_thread, kernel, thread},
     lock::{Bell, Mutex},
     ob::{self, ObjId, Object, Tables, tables},
     status::*,
@@ -46,7 +47,7 @@ use std::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub(super) const INVALID_ADDRESS_COMPONENT: Status = 0xC000_0207;
@@ -145,6 +146,14 @@ fn failure(e: i32) -> Status {
 /// The same for a socket for datagrams, where nobody has refused anything.
 fn unreachable(e: i32) -> Status {
     if e == libc::ECONNREFUSED { PORT_UNREACHABLE } else { failure(e) }
+}
+/// The address of a socket of the host, or the one at the other end.
+fn host_name(fd: i32, other: bool) -> Result<Vec<u8>> {
+    let (mut v, mut n) = (vec![0u8; 128], 128);
+    let f = if other { libc::getpeername } else { libc::getsockname };
+    checked(unsafe { f(fd, v.as_mut_ptr().cast(), &mut n) })?;
+    v.truncate(n as usize);
+    Ok(v)
 }
 fn checked(r: i32) -> Result<i32> {
     if r < 0 { Err(failure(errno())) } else { Ok(r) }
@@ -499,6 +508,9 @@ pub struct Socket {
     id: u64,
     kind: [i32; 3],
     owner: Owner,
+    /// When it was made, and by which service of its process.
+    born: u64,
+    service: u32,
     pub io: Io,
     /// It is to get a connection, and cannot listen or connect. So of two sockets, the one that
     /// listens is always locked first.
@@ -609,6 +621,8 @@ impl Socket {
             id,
             kind: kind.unwrap_or_default(),
             owner: Owner::caller(),
+            born: fs::nt_time(SystemTime::now()),
+            service: service(),
             io: Io::new(options),
             promised: AtomicBool::new(false),
             asks: AtomicBool::new(false),
@@ -805,10 +819,7 @@ impl Socket {
 
     /// Its own address, or the one at the other end, in the guest's form.
     fn name(&self, other: bool) -> Result<Vec<u8>> {
-        let (mut v, mut n) = (vec![0u8; 128], 128);
-        let f = if other { libc::getpeername } else { libc::getsockname };
-        checked(unsafe { f(self.fd(), v.as_mut_ptr().cast(), &mut n) })?;
-        v.truncate(n as usize);
+        let mut v = host_name(self.fd(), other)?;
         if self.asks.load(Acquire) {
             // The host's own addresses are nobody's business.
             v = with(&v, if other { RESOLVER } else { adapter().map_or([0; 4], |a| a.v4.0) });
@@ -1291,6 +1302,75 @@ impl Socket {
             self.ring();
         }
         io::finish(done);
+    }
+}
+
+/// The number of the service for which the calling thread works, which its process keeps there.
+fn service() -> u32 {
+    const SERVICE: u64 = 0x1720;
+    let t = thread();
+    if narrow::pointer() == 8 && t.teb != 0 { unsafe { read(t.teb + SERVICE) } } else { 0 }
+}
+
+/// What others may know of a socket. Addresses are in the guest's form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub near: Vec<u8>,
+    /// Empty if there is no other end.
+    pub far: Vec<u8>,
+    /// As in `MIB_TCP_STATE`; 0 for a socket for datagrams.
+    pub state: u32,
+    /// It is for version 6, and takes version 4 too.
+    pub both: bool,
+    pub pid: u32,
+    pub born: u64,
+    pub service: u32,
+}
+pub const LISTENS: u32 = 2;
+const CALLS: u32 = 3;
+const IS_UP: u32 = 5;
+
+/// How the host says how far a connection is, as guests say it. None if it is over.
+fn stage(host: u8) -> Option<u32> {
+    // From established on: waiting for a call to be answered, both ends of a close, and listening.
+    [IS_UP, CALLS, 4, 6, 7, 11, 0, 8, 10, LISTENS, 9].get(usize::from(host).checked_sub(1)?).copied().filter(|s| *s != 0)
+}
+
+/// The connections and who waits for some, or the sockets for datagrams that have a port.
+pub fn seen(streams: bool) -> Vec<Seen> {
+    // None of them may go while the list is locked.
+    let all: Vec<_> = kernel().net.all.lock().values().filter_map(Weak::upgrade).collect();
+    let wanted = if streams { (libc::SOCK_STREAM, libc::IPPROTO_TCP) } else { (libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
+    all.iter().filter(|s| s.kind[1] == wanted.0 && [0, wanted.1].contains(&s.kind[2])).flat_map(|s| s.seen()).collect()
+}
+
+impl Socket {
+    fn seen(&self) -> Vec<Seen> {
+        let mut s = self.state.lock();
+        let Ok(near) = self.name(false) else { return vec![] };
+        if s.closed || near[2..4] == [0, 0] {
+            return vec![];
+        }
+        self.arrive(&mut s);
+        let only = || self.get(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 4).is_ok_and(|v| v != [0; 4]);
+        let both = self.kind[0] == libc::AF_INET6 && !only();
+        let far = self.name(true).ok().or_else(|| s.flow.as_ref().map(|f| to_guest(f.1.clone()))).unwrap_or_default();
+        let one = Seen { near, far, state: 0, both, pid: self.owner.pid, born: self.born, service: self.service };
+        if !self.stream() {
+            return vec![one];
+        }
+        let state = match s.phase {
+            Phase::Idle => None,
+            Phase::Listening => Some(LISTENS),
+            Phase::Connecting => Some(CALLS),
+            Phase::Connected => self.get(libc::IPPROTO_TCP, libc::TCP_INFO, 1).map_or(Some(IS_UP), |v| stage(v[0])),
+        };
+        // Who has come in is connected, though nobody has looked yet.
+        let waiting = s.callers.iter().map(|c| {
+            let near = host_name(c.fd.as_raw_fd(), false).map_or(one.near.clone(), to_guest);
+            Seen { near, far: c.name.clone(), state: IS_UP, both: false, ..one.clone() }
+        });
+        state.map(|state| Seen { state, ..one.clone() }).into_iter().chain(waiting).collect()
     }
 }
 
@@ -2222,6 +2302,13 @@ mod tests {
         assert!(!same(&a, &host("10.0.0.3")));
         a[3] = 81;
         assert!(!same(&a, &host("10.0.0.2")));
+    }
+
+    #[test]
+    fn stages_of_connections() {
+        assert_eq!([1, 2, 3, 4, 5, 6].map(stage), [5, 3, 4, 6, 7, 11].map(Some));
+        assert_eq!([8, 9, 10, 11].map(stage), [8, 10, 2, 9].map(Some));
+        assert_eq!([0, 7, 12].map(stage), [None; 3]);
     }
 
     #[test]

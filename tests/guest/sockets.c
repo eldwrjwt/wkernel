@@ -44,6 +44,7 @@ API H CreateEventW(void *, int, int, const W *);
 API U32 WaitForSingleObject(H, U32);
 API H CreateThread(void *, S, void *, void *, U32, U32 *);
 API int QueryPerformanceCounter(U64 *);
+API U32 GetCurrentProcessId(void);
 API void ExitProcess(U32);
 API H CreateIoCompletionPort(H, H, S, U32);
 API int GetQueuedCompletionStatus(H, U32 *, S *, OV **, U32);
@@ -467,6 +468,34 @@ static void adapters(void) {
   ((U32 *)row)[2] = index; IS(CALL(GetIfEntry2, row), 0); IS(((U32 *)row)[0x464 / 4], 1500); IS(((U32 *)row)[0x468 / 4], 6); IS(((U32 *)row)[0x484 / 4], 1);
 }
 
+// What others see of sockets: rows of state, own address and port, the others', and the process.
+static int seen(H l, int kind, U32 state, W port, W other) {
+  static U32 t[4096]; U32 size = sizeof t, n = 0;
+  IS(CALL(GetExtendedTcpTable, t, &size, 1, 2, kind, 0), 0);
+  for (U32 *r = t + 1; r < t + 1 + 6 * t[0]; r += 6)
+    n += r[0] == state && r[1] == 0x100007F && (W)r[2] == port && (W)r[4] == other && r[5] == GetCurrentProcessId();
+  return n;
+}
+static void tables(void) {
+  static const W dll[] = u"iphlpapi.dll"; static U32 t[4096]; U32 size = sizeof t, n = 0;
+  H l = LoadLibraryExW(dll, 0, 0x800); if (!l) { text("  no library\n"); return; }
+  enum { LISTENERS = 3, CONNECTIONS = 4, ALL = 5, LISTENS = 2, IS_UP = 5 };
+  S on, c = tcp(), s; IN4 a = server(&on, 0), b, d = at(127, 0); int m = sizeof b;
+  IS(connect(c, &a, sizeof a), 0); IS(getsockname(c, &b, &m), 0);
+  // Also before it is accepted.
+  for (int i = 0; i < 2; i++) {
+    IS(seen(l, ALL, LISTENS, a.port, 0), 1); IS(seen(l, LISTENERS, LISTENS, a.port, 0), 1); IS(seen(l, CONNECTIONS, LISTENS, a.port, 0), 0);
+    IS(seen(l, ALL, IS_UP, b.port, a.port), 1); IS(seen(l, CONNECTIONS, IS_UP, b.port, a.port), 1); IS(seen(l, LISTENERS, IS_UP, b.port, a.port), 0);
+    if (i) IS(seen(l, CONNECTIONS, IS_UP, a.port, b.port), 1), closesocket(s); else s = accept(on, 0, 0);
+  }
+  closesocket(on); closesocket(c);
+  IS(seen(l, ALL, LISTENS, a.port, 0), 0); IS(seen(l, ALL, IS_UP, b.port, a.port), 0);
+  s = WSASocketW(2, 2, 17, 0, 0, 1); m = sizeof d; IS(bind(s, &d, sizeof d), 0); IS(getsockname(s, &d, &m), 0);
+  IS(CALL(GetExtendedUdpTable, t, &size, 1, 2, 1, 0), 0);
+  for (U32 *r = t + 1; r < t + 1 + 3 * t[0]; r += 3) n += r[0] == 0x100007F && (W)r[1] == d.port && r[2] == GetCurrentProcessId();
+  IS(n, 1); closesocket(s);
+}
+
 // What comes beside the data: where it arrived, and the mark of a busy way.
 static void beside(void) {
   typedef struct { void *name; int len; BUF *bufs; U32 count; BUF control; U32 flags; } MSG;
@@ -526,7 +555,7 @@ void start(void) {
 #define RUN(f) text(#f "\n"), f()
   const W *w = GetCommandLineW(); while (w[1]) w++;
   if (*w == 't') { RUN(outside); RUN(names); RUN(adapters); } else {
-  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(version6); RUN(options); RUN(speed);
+  RUN(streams); RUN(errors); RUN(ends); RUN(without_waiting); RUN(events); RUN(overlapped); RUN(accept_ex); RUN(connect_ex); RUN(datagrams); RUN(beside); RUN(tables); RUN(version6); RUN(options); RUN(speed);
 #ifdef _WIN64
   RUN(filters);
 #endif

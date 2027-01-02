@@ -35,6 +35,26 @@ pub struct Adapter {
     pub mtu: u32,
     /// In bits per second, if the host says it.
     pub speed: Option<u64>,
+    pub limits: Limits,
+}
+
+/// What the host does with packets of version 4.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Over how many machines they go.
+    pub life: u32,
+    /// For how many seconds the parts of one are kept.
+    pub parts: u32,
+}
+impl Limits {
+    /// In the network namespace of the caller.
+    pub fn read() -> Limits {
+        let number = |what: &str| {
+            let text = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{what}")).ok()?;
+            text.trim().parse().ok()
+        };
+        Limits { life: number("ip_default_ttl").unwrap_or(64), parts: number("ipfrag_time").unwrap_or(30) }
+    }
 }
 
 static ADAPTER: OnceLock<Adapter> = OnceLock::new();
@@ -64,6 +84,7 @@ pub fn find() {
         gate6,
         mtu: number("mtu").unwrap_or(1500),
         speed: number("speed").filter(|s| *s != 0).map(|s| u64::from(s) * 1_000_000),
+        limits: Limits::read(),
     });
 }
 
@@ -163,6 +184,11 @@ pub fn settings() -> Vec<(String, Vec<(&'static str, Setting)>)> {
             ],
         ),
         (format!(r"Tcpip6\Parameters\Interfaces\{}", guid()), vec![("EnableDHCP", Setting::Number(0))]),
+        // From here others get to the first one.
+        (
+            format!(r"Tcpip\Parameters\Adapters\{}", guid()),
+            vec![("IpConfig", Setting::List(format!(r"Tcpip\Parameters\Interfaces\{}", guid())))],
+        ),
     ]
 }
 pub enum Setting {

@@ -1,7 +1,7 @@
 //! What programs ask the plug and play manager. There are the devices that drivers report,
 //! which stay, and those that programs make.
 use super::{
-    Blob, Cx,
+    Blob, Cx, adapter,
     devquery::{self, DATE, GUID, Key, NUMBER, TEXT, TRUTH, Value},
     driverdb,
     etw::guid,
@@ -73,6 +73,57 @@ pub fn report_processors() {
         }
         pnp::software().lock().push(d);
     }
+}
+
+/// Has a device for the network adapter, if there is one, and writes down which one it is.
+pub fn report_adapter() {
+    const CLASS: pnp::Class = ("Net", "{4d36e972-e325-11ce-bfc1-08002be10318}");
+    if adapter::adapter().is_none() {
+        return;
+    }
+    let d = swdevice::Software::built_in(r"WKERNEL\NETWORK\0", "", CLASS, vec![]);
+    if let Err(e) = about_adapter(&d, CLASS) {
+        gap!("the network adapter is not in the registry: {e:#x}");
+    }
+    pnp::software().lock().push(d);
+}
+fn about_adapter(d: &swdevice::Software, class: pnp::Class) -> Result<()> {
+    const CONTROL: &str = r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Control";
+    const HARDWARE: &str = r"WKERNEL\Network";
+    // Ethernet, and the medium as the network store has it.
+    const PHYSICAL: u32 = 4;
+    const MEDIUM: u32 = 14;
+    let (text, number) = (|n, s: &str| (n, 1, swdevice::text(s)), |n, v: u32| (n, swdevice::NUMBER, v.to_le_bytes().to_vec()));
+    d.write_down(HARDWARE, &[("DeviceDesc", adapter::DESCRIPTION), ("Mfg", "wkernel")])?;
+    let place = match registry::text(&format!(r"{ENUM}\{}", d.name), "Driver") {
+        Some(place) => place,
+        None => {
+            let free = |n: &u32| registry::spelling(&format!(r"{CONTROL}\Class\{}\{n:04}", class.1)).is_none();
+            format!(r"{}\{:04}", class.1, (0..10_000).find(free).ok_or(NOT_FOUND)?)
+        }
+    };
+    let index = (adapter::LUID >> 24) as u32 & 0xFF_FFFF;
+    let about = vec![
+        text("DriverDesc", adapter::DESCRIPTION),
+        text("ProviderName", "wkernel"),
+        text("ComponentId", HARDWARE),
+        text("NetCfgInstanceId", &adapter::guid()),
+        number("Characteristics", PHYSICAL),
+        number("NetLuidIndex", index),
+        number("*IfType", adapter::KIND),
+        number("*MediaType", 0),
+        number("*PhysicalMediaType", MEDIUM),
+    ];
+    swdevice::write(&format!(r"{CONTROL}\Class"), &place, about)?;
+    // It is bound to the protocol, and others find it by its identifier.
+    let id = adapter::guid();
+    let bound = vec![text("RootDevice", &id), text("UpperBind", "Tcpip"), text("Export", &format!(r"\Device\{id}"))];
+    let bound = bound.into_iter().map(|(n, _, s)| (n, swdevice::TEXTS, [s, vec![0; 2]].concat())).collect();
+    swdevice::write(&format!(r"{CONTROL}\Class"), &format!(r"{place}\Linkage"), bound)?;
+    swdevice::write(ENUM, &d.name, vec![text("Driver", &place)])?;
+    let connection = format!(r"{}\{}\Connection", class.1.to_uppercase(), adapter::guid());
+    let all = vec![text("Name", adapter::NAME), text("PnpInstanceID", &d.name)];
+    swdevice::write(&format!(r"{CONTROL}\Network"), &connection, all)
 }
 
 fn answer(out: u64, data: &[u8]) -> Result<(Status, u64)> {

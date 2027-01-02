@@ -1,12 +1,13 @@
 //! What programs ask the network store: tables of interfaces, addresses, routes, connections.
-//! Without `--net` guests have only sockets among themselves, so the tables are empty but for the
+//! Without `--net` guests have only sockets among themselves, so there are only these and the
 //! one compartment that everything is in. With it they have the one [`adapter`].
 //!
 //! Services write down here what they find out about the network or are told by the user, for
 //! the firewall and others to read. What the host alone decides cannot be changed.
 use super::{
     Blob, Cx, access,
-    adapter::{self, Adapter, adapter},
+    adapter::{self, Adapter, Limits, adapter},
+    afd::{self, LISTENS, Seen},
     narrow, sddl,
     security::{self, mapping},
     token::effective,
@@ -36,12 +37,26 @@ const ACTIVE: u32 = 1;
 const INTERFACES: u32 = 0xEB00_4A11;
 const VERSION_4: u32 = 0xEB00_4A00;
 const VERSION_6: u32 = 0xEB00_4A01;
+/// And those of who uses them.
+const DATAGRAMS: u32 = 0xEB00_4A02;
+const STREAMS: u32 = 0xEB00_4A03;
 
 // Tables of the protocols. The first tells the best way to the address in the key.
 const BEST: u32 = 0;
+/// How the protocol is set up in a compartment, and for all of them, with counts.
+const SETUP: u32 = 2;
+const PROTOCOL: u32 = 6;
 const PROTOCOL_INTERFACES: u32 = 7;
 const ADDRESSES: u32 = 10;
+const NEIGHBOURS: u32 = 11;
 const ROUTES: u32 = 16;
+
+// Tables of connections: all of them, or those only that have another end or that have none.
+const EVERY: u32 = 3;
+const CONNECTIONS: u32 = 4;
+const LISTENERS: u32 = 5;
+/// And the one of sockets for datagrams.
+const PORTS: u32 = 1;
 
 // Tables of the module of interfaces. The first two have the same rows in different forms.
 const ALL: u32 = 0;
@@ -161,6 +176,9 @@ fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &[Kept; 2]) ->
     if let Some(r) = compartment(module, table) {
         return vec![r];
     }
+    if let Some(r) = sockets(module, table) {
+        return r;
+    }
     let Some(a) = adapter else { return vec![] };
     let luid = adapter::LUID.to_le_bytes().to_vec();
     match (module, table) {
@@ -173,8 +191,49 @@ fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &[Kept; 2]) ->
         (VERSION_6, ADDRESSES) => a.v6.iter().map(|v| ([&luid[..], &v.0].concat(), address(v.1))).collect(),
         (VERSION_4, ROUTES) => routes(&[a.v4], Some(a.gate4)).iter().map(|r| r.row()).collect(),
         (VERSION_6, ROUTES) => routes(&a.v6, a.gate6).iter().map(|r| r.row()).collect(),
-        _ => vec![],
+        (VERSION_6, PROTOCOL_INTERFACES) => vec![],
+        // Nobody here has looked for the hardware address of another machine.
+        (VERSION_4 | VERSION_6, NEIGHBOURS) => vec![],
+        // These have no rows, and answer with one.
+        (VERSION_4 | VERSION_6, BEST | SETUP | PROTOCOL) => vec![],
+        _ => {
+            static TOLD: Mutex<Vec<(u32, u32)>> = Mutex::new(vec![]);
+            let mut told = TOLD.lock();
+            if !told.contains(&(module, table)) {
+                gap!("network store: rows of module {module:x} table {table}");
+                told.push((module, table));
+            }
+            vec![]
+        }
     }
+}
+
+/// The rows of a table of sockets.
+fn sockets(module: u32, table: u32) -> Option<Vec<(Vec<u8>, Row)>> {
+    let streams = match (module, table) {
+        (STREAMS, EVERY | CONNECTIONS | LISTENERS) => true,
+        (DATAGRAMS, PORTS) => false,
+        _ => return None,
+    };
+    let wanted = |s: &Seen| table != if s.state == LISTENS { CONNECTIONS } else { LISTENERS };
+    let all = afd::seen(streams);
+    Some(all.iter().filter(|s| !streams || wanted(s)).map(|s| if streams { stream(s) } else { port(s) }).collect())
+}
+/// An address as long as the longest one, or one of nobody in the family of `like`.
+fn end(a: &[u8], like: &[u8]) -> Vec<u8> {
+    let mut v = if a.is_empty() { like[..2].to_vec() } else { a.to_vec() };
+    v.resize(0x1C, 0);
+    v
+}
+/// A connection, by both of its ends.
+fn stream(s: &Seen) -> (Vec<u8>, Row) {
+    let own = Blob::default().at(3).b(s.both.into()).at(0xC).d(s.pid).q(s.born).q(s.service.into());
+    ([end(&s.near, &[]), end(&s.far, &s.near)].concat(), [vec![], Blob::default().d(s.state).at(0x18).0, own.0])
+}
+/// A socket for datagrams, by its own address.
+fn port(s: &Seen) -> (Vec<u8>, Row) {
+    let own = Blob::default().d(s.pid).b(s.both.into()).at(8).q(s.born).at(0x18).q(s.service.into());
+    (end(&s.near, &[]), [vec![], and(Blob::default(), &end(&s.far, &s.near)).at(0x20).0, own.0])
 }
 
 /// A text of a fixed size behind its length in bytes.
@@ -232,10 +291,25 @@ fn protocol(a: &Adapter, kept: &Kept) -> Row {
     let b = b.d(30_000).d(1000).d(600_000);
     let mut changeable = b.at(0x78).d(a.mtu).at(0xF0).0;
     kept.put(&mut changeable);
-    let counted = Blob::default().d(0).d(DEFAULT).d(0).d(30_000).d(CONNECTED).at(0x58).0;
+    let counted = Blob::default().d(adapter::INDEX).d(DEFAULT).d(0).d(30_000).d(CONNECTED).at(0x58).0;
     [changeable, counted, Blob::default().b(1).b(1).at(4).d(adapter::EPOCH).at(0x20).0]
 }
 const METRIC: u32 = 25;
+
+/// How a version of the protocol is set up. Nobody counts its packets: those between guests never
+/// become any, and those of the host are not theirs alone.
+fn setup(module: u32, table: u32, adapter: Option<&Adapter>) -> Option<Row> {
+    /// Nothing is passed on between networks.
+    const ENDS_HERE: u32 = 1;
+    if table == PROTOCOL {
+        let limits = adapter.map_or_else(Limits::read, |a| a.limits);
+        let all = Blob::default().at(0x18).d(limits.life).at(0x9C).0;
+        return Some([all, vec![0; 0xD0], limits.parts.to_le_bytes().to_vec()]);
+    }
+    let count = |table| rows(module, table, adapter, &Default::default()).len() as u32;
+    let found = Blob::default().d(count(PROTOCOL_INTERFACES)).d(count(ROUTES)).d(0).d(count(ADDRESSES));
+    Some([Blob::default().d(ENDS_HERE).d(0).d(u32::MAX).d(0).0, found.0, vec![]])
+}
 
 /// Of an address: for ever, set by hand, and nobody else has it.
 fn address(len: u8) -> Row {
@@ -393,6 +467,7 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     }
     let given_key = bytes(word(5)?, word(6)? as u32 as usize);
     let found = match (module, table, adapter()) {
+        (VERSION_4 | VERSION_6, SETUP | PROTOCOL, _) => setup(module, table, adapter().filter(|_| now)),
         (VERSION_4, BEST, Some(a)) => best(&[a.v4], Some(a.gate4), &given_key),
         (VERSION_6, BEST, Some(a)) => best(&a.v6, a.gate6, &given_key),
         _ => all.into_iter().find(|r| r.0.is_empty() || r.0 == given_key).map(|r| r.1),
@@ -434,7 +509,7 @@ mod tests {
     fn one() -> Adapter {
         let v6 = vec![([0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7], 64)];
         let gate6 = Some([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        Adapter { v4: ([10, 1, 130, 7], 17), gate4: [10, 1, 128, 1], v6, gate6, mtu: 1400, speed: None }
+        Adapter { v4: ([10, 1, 130, 7], 17), gate4: [10, 1, 128, 1], v6, gate6, mtu: 1400, speed: None, limits: Limits { life: 100, parts: 20 } }
     }
 
     #[test]
@@ -452,6 +527,30 @@ mod tests {
         }
         assert!(rows(INTERFACES, ALL, None, &Default::default()).is_empty() && rows(VERSION_4, ROUTES, None, &Default::default()).is_empty());
         assert_eq!(rows(INTERFACES, COMPARTMENTS, None, &Default::default()).len(), 1);
+    }
+
+    #[test]
+    fn set_up() {
+        let a = one();
+        let [x, y, z] = setup(VERSION_4, PROTOCOL, Some(&a)).unwrap();
+        assert_eq!((x.len(), y.len(), x[0x18], &z[..]), (0x9C, 0xD0, 100, &[20, 0, 0, 0][..]));
+        let [x, y, _] = setup(VERSION_4, SETUP, Some(&a)).unwrap();
+        assert_eq!((x[0], x[8], y.len(), y[0], y[4], y[0xC]), (1, 0xFF, 0x10, 1, 3, 1));
+        assert_eq!(setup(VERSION_4, SETUP, None).unwrap()[1], [0; 0x10]);
+    }
+
+    #[test]
+    fn rows_of_sockets() {
+        let near = vec![2, 0, 0x1F, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut s = Seen { near, far: vec![], state: LISTENS, both: true, pid: 0x1234, born: 7, service: 9 };
+        let (key, [_, d, o]) = stream(&s);
+        assert_eq!((key.len(), d.len(), o.len()), (0x38, 0x18, 0x20));
+        assert_eq!((&key[..8], &key[0x1C..0x24]), (&s.near[..8], &[2, 0, 0, 0, 0, 0, 0, 0][..]));
+        assert_eq!((d[0], o[3], &o[0xC..0x11], o[0x18]), (2, 1, &[0x34, 0x12, 0, 0, 7][..], 9));
+        s.far = s.near.clone();
+        let (key, [_, d, o]) = port(&s);
+        assert_eq!((key.len(), d.len(), o.len()), (0x1C, 0x20, 0x20));
+        assert_eq!((&d[..8], &o[..5], o[8], o[0x18]), (&s.near[..8], &[0x34, 0x12, 0, 0, 1][..], 7, 9));
     }
 
     #[test]
