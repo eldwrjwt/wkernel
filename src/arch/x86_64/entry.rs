@@ -733,6 +733,8 @@ wk_test_end:
 
     fn child(keys: bool) -> ! {
         unsafe {
+            // It only ends at a signal, so not without who sends them.
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
             let map = |at: usize, size: usize| {
                 let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
                 let m = mmap(at as *mut c_void, size, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
