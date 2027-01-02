@@ -88,6 +88,12 @@ and the picture stays black. They need one more option:
 `boot.sh` leaves `DIR` as it is and keeps all changes in `STATE`; it needs user namespaces. Paths
 in the options count from `STATE`. `wkernel` without arguments lists all options.
 
+An image that was never started first runs its own setup. `--run` ends the system when its program
+ends; if the setup was not done by then, the next start shows only its message "Install Windows", and
+`--run` starts nothing. Let the setup end first, or begin with a new `STATE`.
+
+Windows's own H.264 decoder does not run.
+
 ## Network
 
 Guests reach no other machine unless `--net` is given: they have the loopback interface only. With it,
