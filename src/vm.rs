@@ -310,6 +310,10 @@ pub static COPIES: AtomicBool = AtomicBool::new(false);
 fn refuses_changed_code() -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
 }
+/// Whether what a process changes there is its own: a copy of memory that others see would part them.
+fn is_own(r: &Region) -> bool {
+    r.kind == MEM_IMAGE || r.shows.is_none()
+}
 /// Whether to do as if it would: with WKERNEL_NO_EXECMOD in the host's environment, to try that out.
 fn no_execmod() -> bool {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -504,7 +508,7 @@ impl Vm {
                 return Self::copy_changed(r, base, pages, protect);
             }
             return match host_protect(addr, size, protect) {
-                Err(_) if refuses_changed_code() && runs_code(protect) => Self::copy_changed(r, base, pages, protect),
+                Err(_) if refuses_changed_code() && runs_code(protect) && is_own(r) => Self::copy_changed(r, base, pages, protect),
                 done => done,
             };
         };
@@ -1016,7 +1020,7 @@ impl Vm {
             return false;
         }
         let done = match host_protect(page, PAGE, p & !PAGE_GUARD) {
-            Err(_) if refuses_changed_code() && runs_code(p & !PAGE_GUARD) => {
+            Err(_) if refuses_changed_code() && runs_code(p & !PAGE_GUARD) && is_own(r) => {
                 Self::copy_changed(r, page - pages.start as u64 * PAGE, &pages, p & !PAGE_GUARD)
             }
             done => done,
