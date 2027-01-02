@@ -18,6 +18,7 @@ typedef struct { U32 size; H process, thread; U32 pid, tid, image[12]; } CREATED
 #define NT __declspec(dllimport) long __stdcall
 NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
 NT NtReadFile(H, H, void *, void *, IOSB *, void *, U32, void *, void *);
+NT NtCancelIoFileEx(H, IOSB *, IOSB *);
 NT NtCreateNamedPipeFile(H *, U32, OA *, IOSB *, U32, U32, U32, U32, U32, U32, U32, U32, U32, long long *);
 NT NtOpenFile(H *, U32, OA *, IOSB *, U32, U32);
 NT NtCreateEvent(H *, U32, OA *, U32, U32);
@@ -297,6 +298,12 @@ static void late(void) {
   equal("is given its context", called, 0x55);
   equal("and the program's block", (U32)told, (U32)&two);
   equal("with the size", two.info, 4);
+  // One that waits is cancelled by the address of its block.
+  equal("a third read", NtReadFile(server, event, 0, 0, &one, a, 4, 0, 0), 0x103);
+  equal("no such read", NtCancelIoFileEx(server, &two, &io), 0xC0000225);
+  equal("the read is cancelled", NtCancelIoFileEx(server, &one, &io), 0);
+  equal("its event", NtWaitForSingleObject(event, 0, &time), 0);
+  equal("its status", one.status, 0xC0000120);
 }
 
 // For changes of a key wow64.dll hands through the program's block, which has the last result in it.

@@ -647,7 +647,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtCancelIoFileEx", |cx| {
         let (f, iosb) = (file(cx)?, cx.a(1));
-        let any = cancel(me(), |r| r.to.file == f && (iosb == 0 || r.to.iosb == iosb));
+        let any = cancel(me(), |r| r.to.file == f && (iosb == 0 || r.to.later.at == iosb));
         let s = if any { SUCCESS } else { NOT_FOUND };
         cx.put(2, [u64::from(s), 0]);
         Ok(s)
@@ -655,7 +655,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtCancelSynchronousIoFile", |cx| {
         let (t, iosb) = (super::thread::target(cx.a(0), super::rights::thread::TERMINATE)?, cx.a(1));
         let p = tables().processes.get(&t.pid).cloned().ok_or(NOT_FOUND)?;
-        let any = cancel(&p, |r| r.waits && r.thread.tid == t.tid && (iosb == 0 || r.to.iosb == iosb));
+        let any = cancel(&p, |r| r.waits && r.thread.tid == t.tid && (iosb == 0 || r.to.later.at == iosb));
         let s = if any { SUCCESS } else { NOT_FOUND };
         cx.put(2, [u64::from(s), 0]);
         Ok(s)
