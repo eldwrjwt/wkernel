@@ -379,6 +379,7 @@ fn call(frame: &mut Frame) {
             crate::boot::trace_callers(cx.frame.sp());
         }
     }
+    ob::missed();
     let status = match service.handler {
         Some(h) => h(&mut cx).unwrap_or_else(|s| s),
         None => {
@@ -394,6 +395,9 @@ fn call(frame: &mut Frame) {
             log::line(format_args!("    [{:x}] {} = {status:#010x}\n", kernel::tid(), service.name));
         }
         frame.set_ret(status.into());
+        if status == INVALID_HANDLE && policy::checks_handles() && ob::missed() {
+            exception::raise_later(frame, status);
+        }
     }
     if log::wants_follow(&service.name, command) {
         follow::begin(frame);

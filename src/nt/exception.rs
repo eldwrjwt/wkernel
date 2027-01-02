@@ -212,6 +212,16 @@ fn deliver(f: &mut Frame, rec: &[u8; RECORD_SIZE], ctx: Option<u64>) {
     f.redirect(entry, at);
 }
 
+/// Has the thread raise an exception itself, at its return from a system call.
+pub fn raise_later(f: &mut Frame, status: Status) {
+    // TEB.ExceptionCode, where this looks for it.
+    const CODE: u64 = 0x2C0;
+    let Some(entry) = boot::ntdll_export("KiRaiseUserExceptionDispatcher") else { return };
+    note!("the return from the system call raises {status:#x}");
+    unsafe { vm::write(kernel::thread().teb + CODE, status) };
+    f.redirect(entry, f.sp());
+}
+
 /// Sets the registers from a CONTEXT of the guest's; from none of it if it is not all there.
 pub fn load(f: &mut Frame, at: u64) {
     unsafe {

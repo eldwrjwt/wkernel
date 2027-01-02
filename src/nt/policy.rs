@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 
 // Numbers of policies.
 pub const NO_NEW_CODE: u32 = 2;
+const CHECK_HANDLES: u32 = 3;
 const NO_WINDOWS: u32 = 4;
 const NO_CHILDREN: u32 = 13;
 
@@ -29,6 +30,8 @@ const AUDIT: u32 = 2;
 const OPT_OUT: u32 = 2;
 const DOWNGRADE: u32 = 4;
 const AUDIT_CODE: u32 = 8;
+/// The flags of CHECK_HANDLES, which come together: a wrong handle raises an exception, and that stays so.
+const RAISE_FOR_GOOD: u32 = 3;
 /// Of NO_CHILDREN: but for protected ones.
 const UNLESS_SECURE: u32 = 4;
 /// Of NO_WINDOWS: no requests to file systems, and the audit of that.
@@ -36,11 +39,12 @@ const NO_REQUESTS: u32 = 4 | 8;
 
 const TRANSLATED: &str = "the policy about new code does not hold for translated programs";
 
-/// The flags of the two that belong to the process.
+/// The flags of those that belong to the process.
 #[derive(Default)]
 pub struct Policies {
     code: AtomicU32,
     windows: AtomicU32,
+    handles: AtomicU32,
 }
 
 /// Whether the holder of a token may start processes, as its flags say it.
@@ -69,11 +73,12 @@ impl Policies {
         };
         let down = if wish(64 + 56) == 1 { DOWNGRADE } else { 0 };
         let windows = if wish(28) == 1 || parent.policies.no_windows() { ON } else { 0 };
-        let others: Vec<u64> = words.iter().zip([!(3 << 28 | 3 << 36), !(3 << 56), !0]).map(|(w, rest)| w & rest).collect();
+        let handles = if wish(24) == 1 { RAISE_FOR_GOOD } else { 0 };
+        let others: Vec<u64> = words.iter().zip([!(3 << 24 | 3 << 28 | 3 << 36), !(3 << 56), !0]).map(|(w, rest)| w & rest).collect();
         if others.iter().any(|w| *w != 0) {
             gap!("policies for a new process that do not hold: {others:x?}");
         }
-        Policies { code: (code | down).into(), windows: windows.into() }
+        Policies { code: (code | down).into(), windows: windows.into(), handles: handles.into() }
     }
     fn no_windows(&self) -> bool {
         self.windows.load(Acquire) & ON != 0
@@ -99,6 +104,14 @@ fn windows(now: u32, mut new: u32) -> Result<u32> {
         new &= !AUDIT;
     }
     if now & ON != 0 && new & ON == 0 || now & AUDIT != 0 && new & (ON | AUDIT) == 0 { Err(ACCESS_DENIED) } else { Ok(new) }
+}
+fn handles(now: u32, new: u32) -> Result<u32> {
+    match (now, new) {
+        (_, RAISE_FOR_GOOD) => Ok(new),
+        (0, 0) => Ok(0),
+        (_, 0) => Err(ACCESS_DENIED),
+        _ => Err(INVALID_PARAMETER),
+    }
 }
 fn children(now: Children, mut new: u32) -> Result<Children> {
     if new & !7 != 0 || new & ON == 0 && new & UNLESS_SECURE != 0 {
@@ -147,6 +160,7 @@ pub fn set(p: &Process, policy: u32, flags: u32) -> Result<()> {
                 gap!("the policy about requests to file systems does not hold in {}", p.path);
             }
         }
+        CHECK_HANDLES => change(&p.policies.handles, |now| handles(now, flags))?,
         NO_CHILDREN => {
             let token = p.token.lock().clone();
             let mut s = token.state.lock();
@@ -169,6 +183,7 @@ pub fn get(p: &Process, policy: u32) -> u32 {
     match policy {
         NO_NEW_CODE => p.policies.code.load(Acquire),
         NO_WINDOWS => p.policies.windows.load(Acquire),
+        CHECK_HANDLES => p.policies.handles.load(Acquire),
         NO_CHILDREN => match p.token.lock().state.lock().children {
             Children::Any => 0,
             Children::None => ON,
@@ -177,6 +192,11 @@ pub fn get(p: &Process, policy: u32) -> u32 {
         },
         _ => 0,
     }
+}
+
+/// Whether the calling process wants an exception for a handle that it does not have.
+pub fn checks_handles() -> bool {
+    me().policies.handles.load(Acquire) != 0
 }
 
 /// The calling thread makes new code all the same, or no more.
@@ -257,6 +277,11 @@ mod tests {
         assert_eq!(windows(1, 0), Err(ACCESS_DENIED));
         assert_eq!(windows(2, 0), Err(ACCESS_DENIED));
         assert_eq!(windows(2, 1), Ok(1));
+
+        assert_eq!(handles(0, 3), Ok(3));
+        assert_eq!(handles(0, 1), Err(INVALID_PARAMETER));
+        assert_eq!(handles(3, 7), Err(INVALID_PARAMETER));
+        assert_eq!(handles(3, 0), Err(ACCESS_DENIED));
 
         use Children::{Any, Audit, Secure};
         assert_eq!(children(Any, 1), Ok(Children::None));

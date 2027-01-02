@@ -17,6 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::*},
     },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Owner, group, DACL and the whole SACL with its label.
@@ -71,7 +72,7 @@ impl Seen {
         let bytes = look();
         let mut part = self.part(m).lock();
         // Somebody may have set one since.
-        if self.sets.load(Acquire) == sets {
+        if self.sets.load(Acquire) == sets && is_settled(changed) {
             if part.len() >= Self::MOST {
                 part.clear();
             }
@@ -85,6 +86,14 @@ impl Seen {
         self.sets.fetch_add(1, AcqRel);
         self.parts.iter().for_each(|p| p.lock().clear());
     }
+}
+
+/// Whether another change would have another time. The host's clock for files goes in steps of up to 10 ms,
+/// and a new file may have the number of one that has just gone.
+fn is_settled((seconds, nanoseconds): (i64, i64)) -> bool {
+    let changed = Duration::new(seconds.max(0) as u64, nanoseconds as u32);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    now.checked_sub(changed).is_some_and(|d| d > Duration::from_millis(20))
 }
 
 fn directory(host: &Host) -> Option<Host> {
@@ -248,12 +257,19 @@ pub fn get(f: &File) -> Option<Arc<Descriptor>> {
     of(&at, || file::current(f).unwrap_or_default(), m.is_dir()).map(Arc::new)
 }
 
+/// Whether a file, which is `host` now, has this descriptor itself. What it has by its directory changes
+/// with that, and when it is moved.
+fn keeps(at: &Host, host: &Host, d: &[u8]) -> bool {
+    let own = catalog::own_security(at);
+    let now = own.as_deref().or_else(|| catalog::original_security(host));
+    now.and_then(Descriptor::parse).is_some_and(|n| n.write(ALL) == d)
+}
+
 /// Keeps a descriptor with the file. False if it is none that can have one.
 pub fn set(f: &File, d: &Descriptor) -> Result<bool> {
     let Some((at, m)) = place(f) else { return Ok(false) };
     let new = d.write(ALL);
-    let now = look(&at, || file::current(f).unwrap_or_default(), m.is_dir());
-    if now.get().and_then(Descriptor::parse).is_some_and(|d| d.write(ALL) == new) {
+    if keeps(&at, &file::current(f).unwrap_or_default(), &new) {
         // To write it again would cost a copy of the file, if it is the image's.
         return Ok(true);
     }
@@ -278,7 +294,9 @@ mod tests {
         let d = Descriptor { owner: sid(5, &[18]), group: sid(5, &[32, 544]), dacl: Some(vec![]), control: 0x1000, ..Default::default() };
         // Also with a file that may not be written to.
         file.set_mode(0o444).unwrap();
+        assert!(!keeps(&file, &file, &d.write(ALL)));
         catalog::set_security(&file, &file.metadata().unwrap(), &d.write(ALL)).unwrap();
+        assert!(keeps(&file, &file, &d.write(ALL)));
         assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o444);
         let back = now().unwrap();
         assert_eq!((&back.owner, &back.group, &back.dacl, &back.sacl, back.control), (&d.owner, &d.group, &d.dacl, &None, 0x1000));
@@ -300,6 +318,7 @@ mod tests {
             looks.get()
         };
         let m = file.metadata().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
         assert_eq!((find(&m), find(&m)), (1, 1));
         seen.forget();
         assert_eq!((find(&m), find(&m)), (2, 2));
@@ -309,5 +328,12 @@ mod tests {
         }
         assert_eq!(find(&file.metadata().unwrap()), 3);
         file.remove().unwrap();
+    }
+
+    #[test]
+    fn a_change_just_now_is_not_settled() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        assert!(is_settled((now - 1, 0)));
+        assert!(!is_settled((now + 60, 0)));
     }
 }

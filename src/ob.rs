@@ -284,11 +284,26 @@ fn owner(pid: u32, h: u64) -> (u32, u64) {
 /// The same for a handle that is asked for. Those of the kernel are of no use to a program.
 fn reach(pid: u32, h: u64) -> Result<(u32, u64)> {
     let at = owner(pid, h);
-    if at.1 != h && crate::km::is_guest() { Err(INVALID_HANDLE) } else { Ok(at) }
+    if at.1 != h && crate::km::is_guest() { Err(miss(pid, h)) } else { Ok(at) }
 }
 
 thread_local! {
     static HOLDER: Cell<u32> = const { Cell::new(0) };
+}
+thread_local! {
+    static MISSED: Cell<bool> = const { Cell::new(false) };
+}
+/// Notes that the caller has no such handle, if it is he who asks and by a value that could be one.
+fn miss(pid: u32, h: u64) -> Status {
+    let pseudo = (-6..=0).contains(&(h as i64));
+    if !pseudo && crate::km::is_guest() && pid == me().pid {
+        MISSED.set(true);
+    }
+    INVALID_HANDLE
+}
+/// Whether that has been so since the last time it was asked.
+pub fn missed() -> bool {
+    MISSED.take()
 }
 /// The process whose handles the thread uses: its own, or that to which a driver has attached it.
 pub fn holder() -> u32 {
@@ -665,7 +680,7 @@ impl Tables {
     pub fn handle(&mut self, pid: u32, h: u64) -> Result<Handle> {
         let (pid, h) = reach(pid, h)?;
         let i = (h / 4).wrapping_sub(1) as usize;
-        self.table(pid).get(i).copied().flatten().ok_or(INVALID_HANDLE)
+        self.table(pid).get(i).copied().flatten().ok_or_else(|| miss(pid, h))
     }
     /// The object of a handle that the caller uses, which must have the rights `need`. It lasts as
     /// long as the lock is held, unless it is held itself: another thread may close the handle.
@@ -679,7 +694,7 @@ impl Tables {
     pub fn handle_mut(&mut self, pid: u32, h: u64) -> Result<&mut Handle> {
         let (pid, h) = reach(pid, h)?;
         let i = (h / 4).wrapping_sub(1) as usize;
-        self.table(pid).get_mut(i).and_then(Option::as_mut).ok_or(INVALID_HANDLE)
+        self.table(pid).get_mut(i).and_then(Option::as_mut).ok_or_else(|| miss(pid, h))
     }
     pub fn take(&mut self, pid: u32, h: u64) -> Result<()> {
         let (pid, h) = reach(pid, h)?;

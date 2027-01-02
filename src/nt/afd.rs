@@ -1571,26 +1571,48 @@ fn follow(net: &Net) {
 }
 
 /// Has the right to make a network namespace, which the host gives to who is in a user namespace of his own.
-/// Its only user is the one there was. To be called before there is another thread.
-pub fn user_namespace() -> std::io::Result<()> {
+/// Its only user is the one there was. To be called before there is another thread. False if there is none:
+/// root needs none, and some hosts do not let one have both. Then nothing has changed.
+pub fn user_namespace() -> bool {
     let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
     if user == 0 {
-        // He has it, or it is no help.
-        return Ok(());
+        return false;
     }
-    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    std::fs::write("/proc/self/setgroups", "deny")?;
-    std::fs::write("/proc/self/uid_map", format!("{user} {user} 1"))?;
-    std::fs::write("/proc/self/gid_map", format!("{group} {group} 1"))
+    let enter = || -> std::io::Result<()> {
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::write("/proc/self/setgroups", "deny")?;
+        std::fs::write("/proc/self/uid_map", format!("{user} {user} 1"))?;
+        std::fs::write("/proc/self/gid_map", format!("{group} {group} 1"))
+    };
+    // Some hosts let one in and then refuse the rest, and there is no way back. Another process finds out.
+    let works = unsafe {
+        match libc::fork() {
+            0 => libc::_exit(!(enter().is_ok() && loopback().is_ok()) as i32),
+            child => {
+                let mut status = -1;
+                child > 0 && libc::waitpid(child, &mut status, 0) == child && status == 0
+            }
+        }
+    };
+    works && enter().inspect_err(|e| gap!("the host refuses now what it let another process do: {e}")).is_ok()
+}
+/// Goes to a network namespace with nothing but the loopback interface, and gives a socket in it.
+fn loopback() -> Result<OwnedFd> {
+    checked(unsafe { libc::unshare(libc::CLONE_NEWNET) })?;
+    let s = checked(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
+    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
+    r.ifr_name[0] = b'l' as _;
+    r.ifr_name[1] = b'o' as _;
+    r.ifr_ifru.ifru_flags = libc::IFF_UP as _;
+    checked(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &r) })?;
+    Ok(s)
 }
 /// Gives up all that a user namespace allows but what has to do with the network, such as to write to files
 /// that are read-only.
 fn keep_network_only() {
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
     const VERSION_3: u32 = 0x2008_0522;
     // Ports below 1024, interfaces, and raw sockets.
     let all = 1u32 << 10 | 1 << 12 | 1 << 13;
@@ -1602,8 +1624,8 @@ fn keep_network_only() {
 }
 
 /// To be called by the first thread before there are others, whose namespace it decides.
-/// `reach`: guests may speak to other machines.
-pub fn prepare(reach: bool) {
+/// `reach`: guests may speak to other machines. `own`: there is a user namespace for it.
+pub fn prepare(reach: bool, own: bool) {
     let net = &kernel().net;
     if reach {
         // This thread stays where it is.
@@ -1615,8 +1637,10 @@ pub fn prepare(reach: bool) {
             // What has happened since it was found. Nobody has seen it yet.
             adapter::again();
         }
-        let made = host_thread(1 << 20, || {
-            keep_network_only();
+        let made = host_thread(1 << 20, move || {
+            if own {
+                keep_network_only();
+            }
             let net = &kernel().net;
             let mut due = None;
             loop {
@@ -1645,19 +1669,12 @@ pub fn prepare(reach: bool) {
         net.outside.store(made, Release);
     }
     let up = || -> Result<i32> {
-        checked(unsafe { libc::unshare(libc::CLONE_NEWNET) })?;
-        let s = checked(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
-        let s = unsafe { OwnedFd::from_raw_fd(s) };
-        let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
-        r.ifr_name[0] = b'l' as _;
-        r.ifr_name[1] = b'o' as _;
-        r.ifr_ifru.ifru_flags = libc::IFF_UP as _;
-        checked(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &r) })?;
+        let s = loopback()?;
         if adapter().is_some() {
             let s6 = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
             net.inside[1].store(s6, Release);
             net.inside[0].store(s.into_raw_fd(), Release);
-            own(net, None, connected())?;
+            self::own(net, None, connected())?;
         }
         let mut six: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
         six.sin6_family = libc::AF_INET6 as _;
@@ -1672,7 +1689,9 @@ pub fn prepare(reach: bool) {
         checked(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })
     };
     let up = up();
-    keep_network_only();
+    if own {
+        keep_network_only();
+    }
     match up {
         Ok(fd) => {
             net.epoll.store(fd, Release);

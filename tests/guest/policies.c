@@ -1,5 +1,5 @@
-// What a process may not do by a policy of its own or of its creator: make new code, call win32k, and
-// start others. Each is set from inside and at the start, and none can be taken back.
+// What a process may not do by a policy of its own or of its creator: make new code, call win32k,
+// start others, and use handles that it does not have. Each is set from inside and at the start, and none can be taken back.
 typedef void *H;
 typedef unsigned int U32;
 typedef unsigned short W;
@@ -15,6 +15,10 @@ API NT NtAllocateVirtualMemory(H, void **, U64, U64 *, U32, U32);
 API NT NtProtectVirtualMemory(H, void **, U64 *, U32, U32 *);
 API NT NtCreateSection(H *, U32, void *, U64 *, U32, U32, H);
 API NT NtMapViewOfSection(H, H, void **, U64, U64, U64 *, U64 *, U32, U32, U32);
+API NT NtClose(H);
+API NT NtSetEvent(H, U32 *);
+API NT NtCreateEvent(H *, U32, void *, U32, U32);
+API H AddVectoredExceptionHandler(U32, int (*)(U32 **));
 API H LoadLibraryExW(const W *, H, U32);
 API void *GetProcAddress(H, const char *);
 API const W *GetCommandLineW(void);
@@ -32,8 +36,8 @@ API int WriteFile(H, const void *, U32, U32 *, void *);
 API void ExitProcess(U32);
 
 #define ME ((H)-1)
-enum { INVALID = 0xC000000D, DENIED = 0xC0000022, NO_CODE = 0xC0000604, NO_SERVICE = 0xC000001C, LATE = 0xC0000189, NO_CHILD = 367 };
-enum { CODE = 2, WINDOWS = 4, CHILDREN = 13 };
+enum { INVALID = 0xC000000D, DENIED = 0xC0000022, NO_CODE = 0xC0000604, NO_SERVICE = 0xC000001C, LATE = 0xC0000189, NO_CHILD = 367, NO_HANDLE = 0xC0000008 };
+enum { CODE = 2, HANDLES = 3, WINDOWS = 4, CHILDREN = 13 };
 enum { ALONE = 1, HEIR, STRICT, DEAF };
 static int bad;
 static void text(const char *s) { U32 n = 0, d; while (s[n]) n++; WriteFile(GetStdHandle(-11), s, n, &d, 0); }
@@ -76,8 +80,19 @@ static void no_windows(void) {
   IS(other(0, 0, 0), NO_SERVICE); IS(ancestor(0x10010, 1, 0), 0); IS(LoadLibraryExW(L"user32.dll", 0, 0), 0);
 }
 
+static U32 raised;
+static int seen(U32 **e) { if (*e[0] != NO_HANDLE) return 0; raised++; return -1; }
+// Each raises an exception, and returns all the same, but for what can be no handle or is one of another kind.
+static void handles(U32 strict) {
+  H e, s; U64 n = 0x1000; raised = 0;
+  IS(NtCreateEvent(&e, 0x1F0003, 0, 0, 0), 0); IS(NtSetEvent(e, 0), 0); IS(NtCreateSection(&s, 0xF001F, 0, &n, 4, 0x8000000, 0), 0); IS(NtSetEvent(s, 0), 0xC0000024); IS(NtClose(s), 0);
+  IS(NtClose(0), NO_HANDLE); IS(NtClose(ME), 0); IS(NtClose(e), 0); IS(raised, 0);
+  IS(NtClose(e), NO_HANDLE); IS(raised, strict); IS(NtSetEvent((H)0x77778, 0), NO_HANDLE); IS(raised, 2 * strict);
+  IS(NtSetEvent((H)-0x1230, 0), NO_HANDLE); IS(raised, 3 * strict);
+}
+
 static void within(U32 kind) {
-  if (kind == ALONE) { IS(get(CODE), 1); IS(get(WINDOWS), 1); IS(get(CHILDREN), 0); no_code(0, 0); no_windows(); IS(set(ME, CODE, 0), DENIED); IS(set(ME, WINDOWS, 0), DENIED); IS(run(HEIR, 0, 0, 0), 0); }
+  if (kind == ALONE) { IS(get(CODE), 1); IS(get(WINDOWS), 1); IS(get(CHILDREN), 0); IS(get(HANDLES), 3); handles(1); no_code(0, 0); no_windows(); IS(set(ME, CODE, 0), DENIED); IS(set(ME, WINDOWS, 0), DENIED); IS(run(HEIR, 0, 0, 0), 0); }
   // Only that about windows goes on to the next.
   if (kind == HEIR) { void *at; IS(get(CODE), 0); IS(get(WINDOWS), 1); IS(take(&at, 0x3000, 0x40), 0); no_windows(); }
   if (kind == STRICT) { IS(get(CHILDREN), 1); IS(run(HEIR, 0, 0, 0), NO_CHILD); U32 leave = 2; IS(run(HEIR, 0, &leave, 0), NO_CHILD); IS(set(ME, CHILDREN, 0), DENIED); }
@@ -85,8 +100,9 @@ static void within(U32 kind) {
 }
 
 void start(void) {
+  AddVectoredExceptionHandler(1, seen);
   for (const W *c = GetCommandLineW(); *c; c++) if (*c == '#') within(c[1] - '0');
-  U64 both[2] = {1ull << 36 | 1ull << 28}; U32 none = 1; void *data, *code, *at; H other;
+  U64 both[2] = {1ull << 36 | 1ull << 28 | 1ull << 24}; U32 none = 1; void *data, *code, *at; H other;
   IS(run(ALONE, both, 0, 0), 0); IS(run(STRICT, 0, &none, 0), 0);
 
   IS(take(&data, 0x3000, 4), 0); IS(take(&code, 0x3000, 0x40), 0); IS(turn(code, 0x20), 0);
@@ -95,6 +111,9 @@ void start(void) {
   IS(exempt(1), 0); IS(take(&at, 0x3000, 0x40), 0); IS(exempt(0), 0); IS(exempt(2), INVALID);
   no_code(data, code);
   IS(set(ME, CODE, 1), 0); IS(get(CODE), 1); IS(exempt(1), DENIED); IS(set(ME, CODE, 3), DENIED); IS(set(ME, CODE, 0), DENIED);
+
+  handles(0); IS(get(HANDLES), 0); IS(set(ME, HANDLES, 1), INVALID); IS(set(ME, HANDLES, 2), INVALID); IS(set(ME, HANDLES, 0), 0);
+  IS(set(ME, HANDLES, 3), 0); IS(get(HANDLES), 3); handles(1); IS(set(ME, HANDLES, 0), DENIED); IS(set(ME, HANDLES, 3), 0);
 
   // For another one only the first can be set, and it keeps its maker out as well.
   IS(run(DEAF, 0, 0, &other), 0); IS(set(other, WINDOWS, 1), INVALID); IS(set(other, CHILDREN, 1), INVALID); IS(set(other, CODE, 1), 0);

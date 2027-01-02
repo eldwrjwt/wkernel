@@ -661,12 +661,10 @@ pub fn start(o: &Options) -> Result<Infallible> {
     if net {
         nt::adapter::find();
     }
-    if let Err(e) = nt::afd::user_namespace() {
-        gap!("the host gives no user namespace: {e}");
-    }
+    let own = nt::afd::user_namespace();
     let program = o.program.clone();
     kernel::run(move || {
-        crate::nt::afd::prepare(net);
+        crate::nt::afd::prepare(net, own);
         let first = program.to_lowercase().ends_with("smss.exe");
         namespace(!first);
         nt::disk::report();
