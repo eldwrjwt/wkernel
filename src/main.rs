@@ -120,8 +120,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
   --bare      start at the program's entry point, without ntdll. For tests/guest/bare.c there need not be one
   PROGRAM     a Windows path (C:\\...) or a host path; the whole system, which is
               C:\\Windows\\System32\\smss.exe, if there is none
-The exit code is 0 when Windows was shut down, 75 when it wants to be started again, and otherwise
-that of PROGRAM";
+The exit code is 0 when Windows was shut down, 75 when it wants to be started again, 79 when it could
+not go on because somebody else killed processes of it, and otherwise that of PROGRAM";
 
 pub struct Options {
     pub root: PathBuf,

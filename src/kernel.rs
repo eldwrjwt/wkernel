@@ -854,13 +854,23 @@ fn fork(child: impl FnOnce() -> std::convert::Infallible) -> Result<u32> {
     }
 }
 
+/// Whether a process was ended by somebody else: our own do not kill each other, except in `leave`.
+fn killed(wait_status: i32) -> bool {
+    libc::WIFSIGNALED(wait_status) && libc::WTERMSIG(wait_status) == libc::SIGKILL
+}
+
 /// Frees what a process that is gone from the host had.
 fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     crate::stack::reclaim(host);
     crate::nt::section::process_gone(host);
     let mut t = tables();
     let Some(p) = t.processes.values().find(|p| p.host.load(Acquire) == host).cloned() else { return };
-    if libc::WIFSIGNALED(wait_status) {
+    if killed(wait_status) {
+        say!(
+            "wkernel: process {:x} {} got SIGKILL, and not from wkernel: the host may be out of memory, or let an app have only so many processes, as Android does",
+            p.pid, p.path
+        );
+    } else if libc::WIFSIGNALED(wait_status) {
         gap!("process {} {} died of host signal {}", p.pid, p.path, libc::WTERMSIG(wait_status));
     }
     let host_code = if libc::WIFEXITED(wait_status) { libc::WEXITSTATUS(wait_status) } else { 255 };
@@ -944,6 +954,8 @@ impl Kernel {
 
 /// The exit code that asks who started the system to start it again: EX_TEMPFAIL of sysexits.h.
 const AGAIN: i32 = 75;
+/// And when the host has killed a process that Windows cannot be without.
+const KILLED: i32 = 79;
 
 /// Whether the host wants the system to end, which is then not to come again. Of the first process.
 static UNWANTED: AtomicBool = AtomicBool::new(false);
@@ -958,7 +970,7 @@ pub fn halt(again: bool) {
 fn told(code: u32) -> i32 {
     match code & 0xFF {
         0 if code != 0 => 255,
-        low if code > 0xFF && low == AGAIN as u32 => 255,
+        low if code > 0xFF && [AGAIN, KILLED].contains(&(low as i32)) => 255,
         low => low as i32,
     }
 }
@@ -1132,6 +1144,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
     host_thread(1 << 20, crate::fs::settle_copies);
     host_thread(1 << 20, crate::fs::look_ahead);
     host_thread(1 << 20, move || {
+        let mut lost = false;
         loop {
             let mut status = 0;
             let mut used: libc::rusage = unsafe { std::mem::zeroed() };
@@ -1143,13 +1156,20 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }
+            lost |= killed(status);
+            let system = tables().processes.get(&4).map_or(0, |p| p.host.load(Acquire));
             crate::gpu::owned::buried(host as u32);
             if let Err(s) = guarded(|| bury(host as u32, status, &used)) {
                 say!("wkernel: cannot clean up after host process {host}: {s:#x}");
             }
+            // Without the system process the drivers have no threads.
+            if system == host as u32 && lost {
+                leave(KILLED);
+            }
             if !followed.alive() {
                 // Everything else goes with this process.
-                leave(told(followed.exit.load(Acquire) as u32));
+                let code = told(followed.exit.load(Acquire) as u32);
+                leave(if lost && code != 0 { KILLED } else { code });
             }
         }
     });
@@ -1160,6 +1180,6 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
 mod tests {
     #[test]
     fn only_the_system_asks_for_another_start() {
-        assert_eq!([0, 1, 75, 255, 256, 0xC000_0005, 0xC000_004B].map(super::told), [0, 1, 75, 255, 255, 5, 255]);
+        assert_eq!([0, 1, 75, 255, 256, 0xC000_0005, 0xC000_004B, 0xC000_004F].map(super::told), [0, 1, 75, 255, 255, 5, 255, 255]);
     }
 }
