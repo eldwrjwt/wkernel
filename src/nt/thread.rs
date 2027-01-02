@@ -478,6 +478,7 @@ pub fn exit(code: u32) -> ! {
     leave(code, false)
 }
 /// The same, or ends the process in any case.
+#[inline(never)]
 pub fn leave(code: u32, all: bool) -> ! {
     crate::km::abandon();
     // What drivers do now may take them to other processes.

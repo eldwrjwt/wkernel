@@ -23,6 +23,7 @@ pub fn target(h: u64, need: u32) -> Result<Arc<Process>> {
 }
 
 /// Ends the calling process at once.
+#[inline(never)]
 pub fn exit(code: u32) -> ! {
     // The process that ends is the thread's own, wherever it is now.
     crate::km::abandon();

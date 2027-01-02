@@ -290,6 +290,7 @@ fn forget_work() {
 
 /// Ends what a driver's failure concerns: the process that has called it. The system process
 /// loses only the thread; if that did work for all, another takes its place.
+#[inline(never)]
 pub fn give_up(code: u32) -> ! {
     abandon();
     if state().work.system.get().is_some_and(|p| p.is_me()) {

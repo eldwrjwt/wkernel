@@ -2,6 +2,10 @@
 //! address space, but stacks and heap of drivers are the same everywhere: a thread of the other
 //! process takes over the stack where it is, and returns it in the same way. Meanwhile the
 //! thread that owns the stack sleeps on one of its own.
+//!
+//! So `go` and `back` return on another host thread, which has other thread-local variables. A
+//! compiler may find the address of these only once in a function, and does so for ARM64. No function may
+//! use them both before and after one of the two; those around it are never inlined.
 use super::{ke, ps, seh};
 use crate::{
     arch, kernel,
@@ -118,6 +122,7 @@ thread_local! {
 }
 
 /// Whether the calling thread lends itself to one of another process.
+#[inline(never)]
 pub fn here() -> bool {
     !HOST.get().is_null()
 }

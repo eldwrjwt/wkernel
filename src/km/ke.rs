@@ -159,7 +159,9 @@ pub fn carry(c: (i32, u64)) -> (i32, u64) {
     (REGIONS.replace(c.0), ATTACHED.replace(c.1))
 }
 
-/// Works for another process, and in its memory. What was before is to be given to `detach`.
+/// Works for another process, and in its memory. What was before is to be given to `detach`. As
+/// for `inline`, see `visit`.
+#[inline(never)]
 fn attach(process: u64) -> [u64; 2] {
     super::ps::current_thread();
     let old = switch(process);
@@ -171,6 +173,7 @@ fn attach(process: u64) -> [u64; 2] {
             || super::state().work.system.get().is_some_and(|p| !p.is_me() && super::visit::go(p)));
     [old, moved.into()]
 }
+#[inline(never)]
 fn detach(old: [u64; 2]) {
     if old[1] != 0 {
         super::visit::back();
