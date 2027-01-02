@@ -152,6 +152,8 @@ pub struct Process {
     pub started: u64,
     /// When it ended, and the time it had used in the kernel and outside.
     pub used: Mutex<[u64; 3]>,
+    /// The clock of its processor time when the times of its threads were last listed, and its own.
+    pub counted: Mutex<(u64, crate::nt::usage::Usage)>,
     /// Has made calls to win32k.
     pub graphical: AtomicU32,
     /// How often it wants the clocks to move on, or 0.
@@ -193,6 +195,8 @@ pub struct Thread {
     pub started: u64,
     /// When it ended, and the time it had used in the kernel and outside.
     pub used: Mutex<[u64; 3]>,
+    /// The time in the kernel and outside when they were last listed.
+    pub counted: Mutex<Option<[u64; 2]>>,
     pub apcs: Mutex<VecDeque<Apc>>,
     /// Calls for it from drivers, by their address, and how many there are.
     pub calls: Mutex<VecDeque<u64>>,
@@ -515,6 +519,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         starting: Mutex::default(),
         started: crate::fs::nt_time(std::time::SystemTime::now()),
         used: Mutex::default(),
+        counted: Mutex::default(),
         io: Mutex::default(),
         calls: Mutex::default(),
         bell: Bell::default(),

@@ -53,6 +53,18 @@ pub fn of_thread(t: &Thread) -> Usage {
     let host = tables().processes.get(&t.pid).map_or(0, |p| p.host.load(Acquire));
     in_process(t, host)
 }
+/// Kernel and user time of a thread, for the list. What was last read is right as long as its
+/// process has not run since.
+fn times_of(t: &Thread, host: u32, idle: bool) -> [u64; 2] {
+    if let (true, Some(known)) = (idle, *t.counted.lock()) {
+        return known;
+    }
+    let u = in_process(t, host);
+    // Another thread may have read later and be ahead.
+    let mut c = t.counted.lock();
+    let [kernel, user] = c.unwrap_or_default();
+    *c.insert([kernel.max(u.kernel), user.max(u.user)])
+}
 fn in_process(t: &Thread, host: u32) -> Usage {
     if t.exit.load(Acquire) != crate::kernel::RUNNING || host == 0 {
         let [_, kernel, user] = *t.used.lock();
@@ -124,48 +136,54 @@ pub fn cycles(host: u32, thread: bool) -> u64 {
 }
 
 /// VM_COUNTERS
-pub fn memory(p: &Process, extended: bool) -> Blob {
-    let u = of_process(p);
+pub fn memory(u: &Usage, extended: bool) -> Blob {
     let b = Blob::default().q(u.size).q(u.size).d(u.faults).d(0).q(u.resident).q(u.resident).zero(32);
     let b = b.q(u.resident).q(u.resident);
     if extended { b.q(u.resident) } else { b }
 }
 
 /// SYSTEM_PROCESS_INFORMATION for every process, with its threads. Names are to be at `buf`.
+/// To read a file of the host for each thread takes long, and most processes sleep: the clock of a
+/// process, which is quick to read, tells whether it has run since the last time.
 pub fn list(buf: u64, extended: bool) -> Blob {
-    let (processes, threads) = {
+    let (processes, mut threads) = {
         let mut t = tables();
         let all: Vec<_> = t.processes.values().cloned().collect();
         let all: Vec<_> = all.into_iter().map(|p| (t.count(p.pid), p)).collect();
         (all, t.threads.values().cloned().collect::<Vec<_>>())
     };
+    threads.sort_by_key(|t| (t.pid, t.tid));
     let up = crate::kernel::uptime() / 10_000;
     // The idle process comes first and has no name.
     let mut out = Blob::default().d(0x100).zero(0xFC);
     for (handles, p) in processes {
-        let u = of_process(&p);
         let host = p.host.load(Acquire);
-        let mut own: Vec<_> = threads.iter().filter(|t| t.pid == p.pid).collect();
-        own.sort_by_key(|t| t.tid);
+        // Before the times, so that what it runs from now on shows the next time.
+        let clock = cycles(host, false);
+        let (then, known) = *p.counted.lock();
+        let idle = clock != 0 && clock == then;
+        let u = if idle { known } else { of_process(&p) };
+        let own = &threads[threads.partition_point(|t| t.pid < p.pid)..threads.partition_point(|t| t.pid <= p.pid)];
         let name = if p.pid == 4 { "System" } else { p.path.rsplit('\\').next().unwrap_or_default() };
         let start = out.0.len();
         let size = own.len() * if extended { 0x88 } else { 0x50 };
         let n = name.encode_utf16().count() as u16 * 2;
         let mut b = Blob::default().d(0).d(own.len() as u32).q(u.resident).d(0).d(own.len() as u32);
-        b = b.q(cycles(host, false)).q(p.started).q(u.user).q(u.kernel);
+        b = b.q(clock).q(p.started).q(u.user).q(u.kernel);
         b = b.w(n).w(n + 2).d(0).q(buf + (start + 0x100 + size) as u64).d(8).d(0);
         b = b.q(p.pid.into()).q(p.parent.into()).d(handles).d(p.session.load(Relaxed)).q(0);
-        b.0.extend(memory(&p, true).0);
+        b.0.extend(memory(&u, true).0);
         b = b.zero(48);
         for t in own {
-            let (u, level) = (in_process(t, host), (8 + t.priority.load(Relaxed)).max(1) as u32);
-            b = b.q(u.kernel).q(u.user).q(t.started).d(up as u32).d(0).q(t.entry);
+            let ([kernel, user], level) = (times_of(t, host, idle), (8 + t.priority.load(Relaxed)).max(1) as u32);
+            b = b.q(kernel).q(user).q(t.started).d(up as u32).d(0).q(t.entry);
             // It waits for something in user mode.
             b = b.q(t.pid.into()).q(t.tid.into()).d(level).d(level).d(0).d(5).d(6).d(0);
             if extended {
                 b = b.q(0).q(0).q(t.entry).q(t.teb).zero(24);
             }
         }
+        *p.counted.lock() = (clock, u);
         b = b.wide(name).w(0);
         b.0.resize(b.0.len().next_multiple_of(8), 0);
         let next = b.0.len() as u32;

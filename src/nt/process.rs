@@ -274,7 +274,7 @@ fn query(cx: &mut Cx) -> Result<Status> {
             }
         }
         // VM counters.
-        3 => usage::memory(&p, len >= 96),
+        3 => usage::memory(&usage::of_process(&p), len >= 96),
         // Quota limits: none to speak of.
         1 => {
             const MB: u64 = 1 << 20;
