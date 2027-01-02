@@ -15,8 +15,8 @@ use crate::{
     status::UNSUCCESSFUL,
 };
 use std::{
-    cell::{Cell, RefCell},
-    ptr::null,
+    cell::Cell,
+    ptr::{null, null_mut},
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering::*},
@@ -110,12 +110,30 @@ impl Visits {
     }
 }
 
+/// The stack for `asleep`. Not from the heap: that is shared, and nobody would free it there when
+/// the process ends with the thread.
+struct Asleep(*mut libc::c_void);
+impl Asleep {
+    const SIZE: usize = 1 << 16;
+    fn new() -> Self {
+        let (access, kind) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+        let p = unsafe { libc::mmap(null_mut(), Self::SIZE, access, kind, -1, 0) };
+        assert_ne!(p, libc::MAP_FAILED);
+        Asleep(p)
+    }
+}
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0, Self::SIZE) };
+    }
+}
+
 thread_local! {
     /// The visit this thread has sent off, for its other stack to see.
     static SENT: Cell<*const Visit> = const { Cell::new(null()) };
     /// Where to go on with the other stack, and that stack.
     static OTHER: Cell<u64> = const { Cell::new(0) };
-    static ASLEEP: RefCell<Vec<u128>> = const { RefCell::new(Vec::new()) };
+    static ASLEEP: Cell<Option<Asleep>> = const { Cell::new(None) };
     /// The visit this thread carries out, and where it came from.
     static HOST: Cell<*const Visit> = const { Cell::new(null()) };
     static BASE: Cell<u64> = const { Cell::new(0) };
@@ -158,11 +176,9 @@ pub fn go(p: &Arc<Process>) -> bool {
 fn send(v: *const Visit) {
     SENT.set(v);
     if OTHER.get() == 0 {
-        let top = ASLEEP.with_borrow_mut(|s| {
-            s.resize(1 << 12, 0);
-            s.as_mut_ptr_range().end as usize
-        });
-        OTHER.set(arch::coroutine(top, asleep));
+        let s = Asleep::new();
+        OTHER.set(arch::coroutine(s.0 as usize + Asleep::SIZE, asleep));
+        ASLEEP.set(Some(s));
     }
     unsafe { arch::switch((*v).sp.as_ptr(), OTHER.get()) }
 }
@@ -278,6 +294,7 @@ fn forsaken(v: &Visit, sp: u64) {
     let Some(m) = v.who.lock().take() else { return };
     let (this, _) = m.current.whom();
     v.guest.held.release(v.guest.tid, this);
+    v.from.forget(&v.thread);
 }
 
 #[inline(never)]

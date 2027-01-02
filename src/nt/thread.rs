@@ -813,7 +813,7 @@ fn not_made(t: &Thread) -> Status {
 pub fn run_kernel(t: Arc<Thread>, teb: u64, f: impl FnOnce() + 'static) {
     crate::stack::run(move || {
         crate::trap::enter_kernel(teb);
-        kernel::become_thread(&t);
+        kernel::become_thread(t);
         crate::km::adopt();
         f();
         exit(0)

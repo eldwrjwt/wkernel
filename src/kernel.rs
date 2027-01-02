@@ -190,6 +190,10 @@ pub struct Process {
     bell: Bell,
     /// Threads of other processes that work in its memory.
     pub visits: crate::km::visit::Visits,
+    /// What `me()` and the `thread()` of its host threads refer to. It is here so that it can be
+    /// freed when they are gone without having ended in order.
+    myself: AtomicPtr<Arc<Process>>,
+    carried: Mutex<Vec<Carried>>,
 }
 
 /// An asynchronous procedure call in user mode.
@@ -269,7 +273,7 @@ thread_local! {
 }
 
 /// Which guest thread a host thread carries.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Carried(*const Arc<Thread>);
 impl Default for Carried {
     fn default() -> Self {
@@ -526,6 +530,27 @@ impl Process {
     pub fn alive(&self) -> bool {
         self.exit.load(Acquire) == RUNNING
     }
+    /// Frees what a host thread of this process carried. Nothing if that was done already.
+    pub fn forget(&self, t: &Carried) {
+        let mut all = self.carried.lock();
+        let Some(i) = all.iter().position(|c| c == t) else { return };
+        let t = all.swap_remove(i);
+        drop(all);
+        drop(unsafe { Box::from_raw(t.0.cast_mut()) });
+    }
+    /// The same for all its host threads, which are gone, and for the process itself. What works
+    /// in another process still is left to that one.
+    fn forget_all(&self) {
+        let away = |t: &Carried| unsafe { &*t.0 }.away.load(SeqCst) != 0;
+        let all: Vec<_> = self.carried.lock().extract_if(.., |t| !away(t)).collect();
+        for t in all {
+            drop(unsafe { Box::from_raw(t.0.cast_mut()) });
+        }
+        let myself = self.myself.swap(null_mut(), AcqRel);
+        if !myself.is_null() {
+            drop(unsafe { Box::from_raw(myself) });
+        }
+    }
     /// Runs a function inside this process, which `me()` then is.
     pub fn run<R: Send + 'static>(&self, f: impl FnOnce() -> R + Send + 'static) -> Result<R> {
         if self.is_me() {
@@ -604,6 +629,8 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         calls: Mutex::default(),
         bell: Bell::default(),
         visits: Default::default(),
+        myself: Default::default(),
+        carried: Mutex::default(),
     });
     {
         // This reference is the running process's own; the first process drops it.
@@ -626,8 +653,10 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
             tell.bell.ring();
         };
         let host = fork(move || {
-            ME.store(Box::into_raw(Box::new(child.clone())), Release);
-            child.host.store(unsafe { libc::getpid() } as u32, Release);
+            let child = Box::into_raw(Box::new(child));
+            ME.store(child, Release);
+            me().myself.store(child, Release);
+            me().host.store(unsafe { libc::getpid() } as u32, Release);
             let (suspended, system) = (plan.suspended, plan.system);
             match crate::boot::populate(plan) {
                 Ok((start, entry)) => {
@@ -635,8 +664,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
                     let t = register(start, entry, suspended);
                     tables().hold(*t.id.get().unwrap());
                     done(Ok(t.clone()));
-                    let p = me().clone();
-                    host_thread(1 << 20, move || { serve(&p.calls, &p.bell); });
+                    host_thread(1 << 20, || { serve(&me().calls, &me().bell); });
                     if system {
                         crate::nt::thread::run_kernel(t, start.teb, crate::km::work::main)
                     } else {
@@ -725,9 +753,9 @@ pub fn host_thread(stack: usize, f: impl FnOnce() + Send + 'static) -> bool {
         unsafe { Box::from_raw(p.cast::<Main>())() };
         // If it has carried a thread.
         crate::trap::leave();
-        let t = THREAD.replace(std::ptr::null());
-        if !t.is_null() {
-            drop(unsafe { Box::from_raw(t.cast_mut()) });
+        let t = carry(Carried::default());
+        if t != Carried::default() {
+            me().forget(&t);
         }
         null_mut()
     }
@@ -748,11 +776,13 @@ pub fn host_thread(stack: usize, f: impl FnOnce() + Send + 'static) -> bool {
 }
 
 /// Makes the calling host thread the one that carries `t`.
-pub fn become_thread(t: &Arc<Thread>) {
+pub fn become_thread(t: Arc<Thread>) {
     t.host.store(crate::lock::host_tid(), Release);
     // See `Thread::poke`.
     fence(SeqCst);
-    THREAD.set(Box::into_raw(Box::new(t.clone())));
+    let t = Carried(Box::into_raw(Box::new(t)));
+    me().carried.lock().push(t.clone());
+    carry(t);
 }
 
 /// Turns the calling host thread into a guest thread, until that ends.
@@ -761,7 +791,8 @@ pub fn guest_thread(t: Arc<Thread>, start: arch::Start) {
 }
 fn begin(t: Arc<Thread>, start: arch::Start) -> ! {
     crate::trap::take_stack();
-    become_thread(&t);
+    become_thread(t);
+    let t = thread();
     // Drivers hear of its end, even if it ends before the guest sees it.
     arch::set_teb(start.teb);
     crate::km::adopt();
@@ -865,6 +896,7 @@ fn bury(host: u32, wait_status: i32, used: &libc::rusage) {
     for (body, th) in gone.iter().filter(|g| g.1.away.load(SeqCst) == 0) {
         th.held.release(th.tid, *body);
     }
+    p.forget_all();
     t.processes.remove(&p.pid);
     kernel().transferred.add(p.transfers.now());
     if p.resolution.load(Acquire) != 0 {
