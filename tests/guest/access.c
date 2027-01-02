@@ -17,6 +17,7 @@ typedef struct { U64 size, basic[6], flags; } EXTENDED;
 typedef struct { U64 len; H process, thread; char rest[0x50]; } MADE;
 #define API __declspec(dllimport)
 API NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
+API NT RtlAdjustPrivilege(U32, char, char, char *);
 API NT NtCreateToken(H *, U32, OA *, U32, U64 *, U64 *, WHO *, void *, void *, void *, void *, void *, void *);
 API NT NtOpenProcess(H *, U32, OA *, U64 *);
 API NT NtOpenThread(H *, U32, OA *, U64 *);
@@ -134,6 +135,8 @@ void start(void) {
   out = RtlGetCurrentPeb()->params->out;
   IS(NtQueryInformationThread(HERE, 0, basic, 48, &n), 0); id[0] = basic[2]; id[1] = basic[3];
   if (RtlGetCurrentPeb()->params->cmd.len == sizeof L"access.exe boxed" - 2) { boxed(); NtTerminateProcess(ME, bad); }
+  // The system has the right to make tokens, but off.
+  char was; IS(RtlAdjustPrivilege(2, 1, 0, &was), 0); IS(was, 0);
   IS(NtOpenProcessToken(ME, ALL, &mine), 0);
   contained(mine);
   // The system itself, and with less integrity: then the label lets it see and end the process, as

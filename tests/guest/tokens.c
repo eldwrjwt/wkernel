@@ -19,6 +19,7 @@ typedef struct { W version, zero; U32 n; CLAIM *all; } CLAIMS;
 typedef struct { U64 len; H process, thread; U64 cid[2]; char image[0x80]; } MADE;
 #define API __declspec(dllimport)
 API NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
+API NT RtlAdjustPrivilege(U32, char, char, char *);
 API NT NtCreateToken(H *, U32, OA *, U32, U64 *, U64 *, WHO *, void *, void *, void *, void *, void *, void *);
 API NT NtOpenProcess(H *, U32, OA *, U64 *);
 API NT NtOpenProcessToken(H, U32, H *);
@@ -160,6 +161,9 @@ void start(void) {
   out = peb->params->out;
   if (peb->params->cmd.len == sizeof L"tokens.exe child" - 2) { as_user(); NtTerminateProcess(ME, bad); }
   H as, primary, mine, t; MADE m; U64 now[6] = {0}; U32 n; RIGHTS r = {1, {{35, 0, 4}}};
+  // The system may make tokens, but has to enable that. To start processes with them it need not.
+  char was; IS(make(&as, 2, user, 77), 0xC0000061);
+  IS(RtlAdjustPrivilege(2, 1, 0, &was), 0); IS(was, 0);
   IS(make(&as, 3, user, 77), BAD_TYPE);
   IS(make(&as, 2, user, 77), 0); IS(make(&primary, 1, user, 77), 0);
   IS(act(primary), BAD_TYPE); IS(act(as), 0); IS(level(), 2);
@@ -182,7 +186,7 @@ void start(void) {
   IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), 0); r.p[0].attributes = 2;
   IS(NtAdjustPrivilegesToken(mine, 0, &r, 0, 0, 0), MISSING);
   IS(NtDuplicateObject(ME, ME, ME, &self, 0, 2, 2), 0);
-  IS(child(primary, &m), 0);
+  IS(child(primary, &m), 0); IS(NtSetInformationProcess(m.process, 9, (H[]){primary, 0}, 16), 0xC0000061);
   IS(NtResumeThread(m.thread, 0), 0); IS(NtWaitForSingleObject(m.process, 0, 0), 0);
   IS(NtQueryInformationProcess(m.process, 0, now, 48, &n), 0); IS(now[0], 0);
   say(bad ? "FAILED\n" : "all passed\n", 0, 0, 0);

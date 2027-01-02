@@ -17,6 +17,7 @@ typedef struct { char pad[0x20]; H in, out; } PARAMS;
 typedef struct { char pad[0x20]; PARAMS *params; } PEB;
 #define API __declspec(dllimport)
 API NT NtWriteFile(H, H, void *, void *, IOSB *, const void *, U32, void *, void *);
+API NT RtlAdjustPrivilege(U32, char, char, char *);
 API NT NtCreateToken(H *, U32, OA *, U32, U64 *, U64 *, WHO *, void *, void *, void *, void *, void *, void *);
 API NT NtOpenProcessToken(H, U32, H *);
 API NT NtOpenThreadToken(H, U32, U32, H *);
@@ -95,6 +96,8 @@ static void inherits(const W *name, U32 control, U32 flags) {
 void start(void) {
   H h, heir, closed; U64 size = 4096;
   out = RtlGetCurrentPeb()->params->out;
+  // The system has the right to make tokens, but off.
+  char was; IS(RtlAdjustPrivilege(2, 1, 0, &was), 0); IS(was, 0);
   dir(L"\\names", only(0, 0, GENERIC_ALL, everyone)); closed = dir(L"\\names\\closed", 0); dir(L"\\names\\mine", only(0, 0, GENERIC_ALL, system));
   event(L"\\names\\all", only(0, 0, GENERIC_ALL, everyone)); event(L"\\names\\read", only(0, 0, READ, everyone)); event(L"\\names\\own", 0);
   event(L"\\names\\closed\\all", only(0, 0, GENERIC_ALL, everyone)); event(L"\\names\\mine\\all", only(0, 0, GENERIC_ALL, everyone));

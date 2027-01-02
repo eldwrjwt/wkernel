@@ -154,6 +154,10 @@ impl Token {
         *new.security.lock() = Some(of_subject("Token", 0, own, 0));
         new.into()
     }
+    /// Whether a privilege is there, enabled or not.
+    fn holds(&self, privilege: u32) -> bool {
+        self.state.lock().privileges.iter().any(|x| x.0 == privilege)
+    }
     /// Whether a privilege is there and enabled.
     fn enabled(&self, privilege: u32) -> bool {
         self.state.lock().privileges.iter().any(|x| x.0 == privilege && x.1 & 2 != 0)
@@ -321,8 +325,11 @@ impl Token {
         let (user, admins) = (sid(5, &[18]), sid(5, &[32, 544]));
         const DEFAULT: u32 = 7;
         const OWNER: u32 = 0xE;
-        // SeCreateToken..SeDelegateSessionUserImpersonate
-        let privileges = (2..=36).map(|p| (p, 3)).collect();
+        // As Windows 11 has them: all from SeCreateToken to SeDelegateSessionUserImpersonate but those
+        // for domains and docks, and some only for who enables them.
+        let there = (2..=36).filter(|p| ![6, 24, 26, 27].contains(p));
+        let off = [2, 3, 5, 8, 9, 10, 12, 17, 18, 19, 22, 25, 28, 31, 32];
+        let privileges = there.map(|p| (p, if off.contains(&p) { 0 } else { 3 })).collect();
         Token {
             id: new_luid(),
             logon: 0x3E7,
@@ -423,15 +430,15 @@ pub fn demand(privilege: u32) -> Result<()> {
 pub fn demand_system() -> Result<()> {
     demand(SE_TCB)
 }
-/// Whether the caller may give `t` to a process that runs, or to one it makes. To make one it need
-/// not hold the privilege itself: the service manager does it as the user of the service, to
-/// open the program as he would.
+/// Whether the caller may give `t` to a process that runs, or to one it makes. To make one it is
+/// enough that its process has the privilege, even off: the service manager does it as the user of
+/// the service, to open the program as he would.
 pub fn assignable(t: &Token, new: bool) -> Result<()> {
     if t.kind != 1 {
         return Err(BAD_TOKEN_TYPE);
     }
     let own = me().token.lock().clone();
-    if t.is_kin(&own) || new && own.has(SE_ASSIGN_PRIMARY) { Ok(()) } else { demand(SE_ASSIGN_PRIMARY) }
+    if t.is_kin(&own) || new && own.holds(SE_ASSIGN_PRIMARY) { Ok(()) } else { demand(SE_ASSIGN_PRIMARY) }
 }
 
 /// A token by pseudo-handle or a handle, which must have the rights `need`.
@@ -992,7 +999,7 @@ mod tests {
         // Without such a group only the strongest privileges go.
         t.state.lock().groups = vec![(users, 7)];
         let s = t.filter(4, &[], &[], vec![]).unwrap().state.lock().clone();
-        assert!(s.privileges.iter().all(|p| !among(ELEVATING, p.0)) && s.privileges.len() == 25);
+        assert!(s.privileges.iter().all(|p| !among(ELEVATING, p.0)) && s.privileges.len() == 21);
     }
 
     fn of_user(logon: u64, integrity: u32) -> Token {
@@ -1050,7 +1057,7 @@ mod tests {
         let (a, b) = (sid(1, &[0]), sid(5, &[33]));
         let t = Token::system();
         let one = t.filter(8, &[], &[20], vec![a.clone(), b.clone()]).unwrap();
-        assert_eq!((one.restricted.len(), one.state.lock().privileges.len()), (2, 34));
+        assert_eq!((one.restricted.len(), one.state.lock().privileges.len()), (2, 30));
         assert!(one.only_writes_restricted() && one.filter(8, &[], &[], vec![]).is_err());
         assert!(one.is_kin(&t) && !t.is_kin(&one));
         let two = one.filter(1, &[t.user.clone()], &[], vec![b.clone()]).unwrap();
