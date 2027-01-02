@@ -35,6 +35,9 @@ pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 pub const PAGE_GUARD: u32 = 0x100;
+/// Whether new code may be called through pointers, for a check that is not done here. NT notes it
+/// elsewhere too: who asks about a page is not told of it.
+const PAGE_TARGETS_INVALID: u32 = 0x4000_0000;
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -261,6 +264,7 @@ impl Vm {
         limit: u64,
         align: u64,
     ) -> Result<u64> {
+        let protect = protect & !PAGE_TARGETS_INVALID;
         host_prot(protect)?;
         let limit = limit.min(GUEST_END - 1);
         let (base, size) = if addr != 0 {
@@ -354,6 +358,7 @@ impl Vm {
 
     /// Commits whole pages; both ends must be page aligned.
     pub fn commit(&mut self, addr: u64, size: u64, protect: u32) -> Result<()> {
+        let protect = protect & !PAGE_TARGETS_INVALID;
         let (r, pages) = self.span(addr, size)?;
         Self::apply(r, addr - pages.start as u64 * PAGE, &pages, protect)?;
         r.pages.fill(pages, protect);
@@ -361,6 +366,7 @@ impl Vm {
     }
 
     pub fn protect(&mut self, addr: u64, size: u64, protect: u32) -> Result<u32> {
+        let protect = protect & !PAGE_TARGETS_INVALID;
         let (r, pages) = self.span(addr, size)?;
         if r.pages.runs(pages.clone()).any(|p| p.1 == 0) {
             return Err(NOT_COMMITTED);
@@ -449,6 +455,7 @@ impl Vm {
     }
     /// Turns a placeholder, all of it, into a reserved region of another kind.
     pub fn replace(&mut self, base: u64, size: u64, protect: u32, kind: u32) -> Result<()> {
+        let protect = protect & !PAGE_TARGETS_INVALID;
         host_prot(protect)?;
         let r = self.regions.get_mut(&base).filter(|r| r.size == size && r.placeholder == Placeholder::Empty);
         let r = r.ok_or(CONFLICTING_ADDRESSES)?;
@@ -907,6 +914,16 @@ mod tests {
         vm.release(b + size / 2, 0).unwrap();
     }
 
+    #[test]
+    fn targets_of_calls_are_no_protection() {
+        let (mut vm, code) = (Vm::default(), PAGE_EXECUTE_READWRITE | PAGE_TARGETS_INVALID);
+        let b = vm.alloc(0, 2 * PAGE, code).unwrap();
+        let i = vm.query(b).unwrap();
+        assert_eq!((i.alloc_protect, i.protect), (PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READWRITE));
+        assert_eq!(vm.protect(b, PAGE, PAGE_EXECUTE_READ | PAGE_TARGETS_INVALID).unwrap(), PAGE_EXECUTE_READWRITE);
+        assert_eq!(vm.query(b).unwrap().protect, PAGE_EXECUTE_READ);
+        vm.release(b, 0).unwrap();
+    }
     /// The kernel writes to code of an image: the process sees it, nobody else does.
     #[test]
     fn the_kernel_writes_where_the_guest_cannot() {
