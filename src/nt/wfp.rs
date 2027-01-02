@@ -189,7 +189,10 @@ impl Traffic for Question<'_> {
             Field::Interface => way(Some(LOOPBACK_INTERFACE), adapter::KIND.into()),
             Field::Luid => way(None, adapter::LUID),
             Field::Tunnel => way(Some(0), 0),
-            Field::Profile => way(None, u64::from(adapter::CATEGORY) + 1),
+            Field::Profile => {
+                let v6 = self.near.or(self.far).is_some_and(|e| e.v6);
+                way(None, adapter::adapter().map_or(0, |_| u64::from(super::nsi::category(v6)) + 1))
+            }
             Field::Epoch => way(None, adapter::EPOCH.into()),
             // S-1-0-0, nobody, for who is no app.
             Field::Package => Some(Value::Sid(self.owner.token.package.as_ref().map_or(sid(0, &[0]), |p| p.sid.clone()))),

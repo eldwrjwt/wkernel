@@ -38,7 +38,7 @@ pub mod etw;
 pub mod hybrid;
 pub mod job;
 pub mod narrow;
-mod nsi;
+pub mod nsi;
 pub mod firmware;
 pub mod keywatch;
 pub mod usage;

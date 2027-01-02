@@ -1,18 +1,28 @@
 //! What programs ask the network store: tables of interfaces, addresses, routes, connections.
 //! Without `--net` guests have only sockets among themselves, so the tables are empty but for the
 //! one compartment that everything is in. With it they have the one [`adapter`].
+//!
+//! Services write down here what they find out about the network or are told by the user, for
+//! the firewall and others to read. What the host alone decides cannot be changed.
 use super::{
-    Blob, Cx,
+    Blob, Cx, access,
     adapter::{self, Adapter, adapter},
-    narrow,
+    narrow, sddl,
+    security::{self, mapping},
+    token::effective,
 };
 use crate::{
+    kernel::{kernel, thread},
+    lock::Mutex,
     status::*,
     vm::{self, read},
 };
+use std::sync::atomic::Ordering::Relaxed;
 
 const PARAMETER: u32 = 0x12_0007;
+const SET_PARAMETER: u32 = 0x12_000B;
 const ROW: u32 = 0x12_000F;
+const SET_ROW: u32 = 0x12_0013;
 const ROWS: u32 = 0x12_001B;
 /// Registers for news of changes in a table, or waits for them. There never are any.
 const REGISTER: u32 = 0x12_001F;
@@ -53,8 +63,101 @@ const DEFAULT: u32 = 1;
 /// The parts of a row: what can be changed, what changes by itself, and what never does.
 type Row = [Vec<u8>; 3];
 
+/// What is kept of an interface for one version of the protocol.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Kept {
+    /// The kind of network that it leads to: 0 a public one, 1 a private one, 2 one with a domain.
+    category: u32,
+    /// Which of the networks that are known it is, by its identifier.
+    network: [u8; 16],
+    /// How far one gets, as the service has found by trying: 0 unknown, 1 nowhere, 2 nearby,
+    /// 3 the internet, 4 to some of it, 5 hidden.
+    reach: u32,
+}
+/// Where these are in the part of the row that can be changed.
+const CATEGORY: usize = 0x10;
+const NETWORK: usize = 0xC0;
+const REACH: usize = 0xD0;
+/// Members that the calls of the system leave as they are with zero, and not with all bits set:
+/// times, the size of packets, and one that is not known.
+const ZERO_KEEPS: [std::ops::Range<usize>; 3] = [0x20..0x2C, 0x78..0x7C, 0xD8..0xDC];
+
+/// By version, 4 and 6.
+pub type State = Mutex<[Kept; 2]>;
+
+impl Kept {
+    fn put(&self, row: &mut [u8]) {
+        row[CATEGORY..CATEGORY + 4].copy_from_slice(&self.category.to_le_bytes());
+        row[NETWORK..NETWORK + 16].copy_from_slice(&self.network);
+        row[REACH..REACH + 4].copy_from_slice(&self.reach.to_le_bytes());
+    }
+    /// What is kept after a row was written over `now`. All bits of a member set is for no change.
+    fn with(&self, now: &[u8], new: &[u8]) -> Result<Kept> {
+        let mut kept = *self;
+        let word = |at: usize, most| match u32::from_le_bytes(new[at..at + 4].try_into().unwrap()) {
+            u32::MAX => Ok(None),
+            n if n > most => Err(INVALID_PARAMETER),
+            n => Ok(Some(n)),
+        };
+        kept.category = word(CATEGORY, 2)?.unwrap_or(kept.category);
+        kept.reach = word(REACH, 5)?.unwrap_or(kept.reach);
+        let network = &new[NETWORK..NETWORK + 16];
+        if network.iter().any(|b| *b != 0xFF) {
+            kept.network.copy_from_slice(network);
+        }
+        let ours = [CATEGORY..CATEGORY + 4, NETWORK..NETWORK + 16, REACH..REACH + 4];
+        let fixed = (0..now.len()).filter(|i| !ours.iter().any(|r| r.contains(i)));
+        for i in fixed.filter(|i| new[*i] != 0xFF && new[*i] != now[*i]) {
+            if new[i] != 0 || !ZERO_KEEPS.iter().any(|r| r.contains(&i)) {
+                gap!("network store: {:#x} at {i:#x} of an interface's row", new[i]);
+                return Err(NOT_SUPPORTED);
+            }
+        }
+        Ok(kept)
+    }
+}
+/// The kind of network that the adapter leads to.
+pub fn category(v6: bool) -> u32 {
+    kernel().network.lock()[usize::from(v6)].category
+}
+
+/// Writes a part of a row that exists: the whole one that can be changed if `at` is zero.
+fn write(module: u32, table: u32, key: &[u8], at: usize, data: &[u8]) -> Result<()> {
+    if (module, table, at) == (INTERFACES, OF_THREAD, 4) {
+        // There is only one scope: it and all of them are the same. Anybody may for himself.
+        return match data.try_into().map(u32::from_le_bytes) {
+            Ok(n @ (0 | u32::MAX)) => {
+                thread().scope.store(n, Relaxed);
+                Ok(())
+            }
+            _ => Err(INVALID_PARAMETER),
+        };
+    }
+    let v6 = module == VERSION_6;
+    if !(v6 || module == VERSION_4) || table != PROTOCOL_INTERFACES {
+        gap!("network store: writing to module {module:x} table {table} at {at:#x}");
+        return Err(NOT_SUPPORTED);
+    }
+    may_write()?;
+    let mut all = kernel().network.lock();
+    let (_, [now, ..]) = rows(module, table, adapter(), &all).into_iter().find(|r| r.0 == key).ok_or(NOT_FOUND)?;
+    let mut new = vec![0xFF; now.len()];
+    new.get_mut(at..at + data.len()).ok_or(INVALID_PARAMETER)?.copy_from_slice(data);
+    let kept = &mut all[usize::from(v6)];
+    *kept = kept.with(&now, &new)?;
+    note!("network store: version {} has {kept:x?}", if v6 { 6 } else { 4 });
+    Ok(())
+}
+/// The services of the network do, and who may set up the network.
+fn may_write() -> Result<()> {
+    let d = sddl::parse("O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LS)(A;;FA;;;NS)(A;;FA;;;NO)")?;
+    let token = effective();
+    security::may_act(&token)?;
+    access::granted(&d, &token, 2, &mapping("File")).map(|_| ())
+}
+
 /// The rows of a table with their keys.
-fn rows(module: u32, table: u32, adapter: Option<&Adapter>) -> Vec<(Vec<u8>, Row)> {
+fn rows(module: u32, table: u32, adapter: Option<&Adapter>, kept: &[Kept; 2]) -> Vec<(Vec<u8>, Row)> {
     if let Some(r) = compartment(module, table) {
         return vec![r];
     }
@@ -64,8 +167,8 @@ fn rows(module: u32, table: u32, adapter: Option<&Adapter>) -> Vec<(Vec<u8>, Row
         (INTERFACES, ALL) => vec![(luid, interface(a))],
         (INTERFACES, SHORT) => vec![(luid, short(a))],
         (INTERFACES, BY_INDEX) => vec![(adapter::INDEX.to_le_bytes().to_vec(), [vec![], vec![], luid])],
-        (VERSION_4, PROTOCOL_INTERFACES) => vec![(luid, protocol(a))],
-        (VERSION_6, PROTOCOL_INTERFACES) if !a.v6.is_empty() => vec![(luid, protocol(a))],
+        (VERSION_4, PROTOCOL_INTERFACES) => vec![(luid, protocol(a, &kept[0]))],
+        (VERSION_6, PROTOCOL_INTERFACES) if !a.v6.is_empty() => vec![(luid, protocol(a, &kept[1]))],
         (VERSION_4, ADDRESSES) => vec![([&luid[..], &a.v4.0].concat(), address(a.v4.1))],
         (VERSION_6, ADDRESSES) => a.v6.iter().map(|v| ([&luid[..], &v.0].concat(), address(v.1))).collect(),
         (VERSION_4, ROUTES) => routes(&[a.v4], Some(a.gate4)).iter().map(|r| r.row()).collect(),
@@ -121,13 +224,14 @@ fn short(a: &Adapter) -> Row {
 }
 
 /// How a version of the protocol is set up on the interface.
-fn protocol(a: &Adapter) -> Row {
+fn protocol(a: &Adapter, kept: &Kept) -> Row {
     // Neighbours are looked for, the metric is found by itself, and no router is asked.
-    let b = Blob::default().at(5).b(1).b(1).at(0x10).d(adapter::CATEGORY).at(0x1C).d(METRIC);
+    let b = Blob::default().at(5).b(1).b(1).at(0x1C).d(METRIC);
     // Times in milliseconds: neighbours are there for so long, are asked again after, and the
     // size of packets on a way is tried again after.
     let b = b.d(30_000).d(1000).d(600_000);
-    let changeable = b.at(0x78).d(a.mtu).at(0xF0).0;
+    let mut changeable = b.at(0x78).d(a.mtu).at(0xF0).0;
+    kept.put(&mut changeable);
     let counted = Blob::default().d(0).d(DEFAULT).d(0).d(30_000).d(CONNECTED).at(0x58).0;
     [changeable, counted, Blob::default().b(1).b(1).at(4).d(adapter::EPOCH).at(0x20).0]
 }
@@ -230,6 +334,7 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
         WAIT => return Err(PENDING),
         REGISTER | DEREGISTER => return Ok((SUCCESS, 0)),
         PARAMETER | ROW | ROWS => {}
+        SET_PARAMETER | SET_ROW if narrow::pointer() == 8 => {}
         _ => {
             gap!("network store request {code:#x}");
             return Err(NOT_SUPPORTED);
@@ -246,9 +351,29 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     // A length and a kind come before the identifier.
     let module: u32 = unsafe { read(id + 8) };
     note!("network store {code:#x} module {module:x} table {table}");
+    if let SET_PARAMETER | SET_ROW = code {
+        // Like the questions; what would be kept for the next start, or makes a new row, is not.
+        if word(4)? != ACTIVE.into() {
+            gap!("network store: writing to module {module:x} table {table} with {:#x}", word(4)?);
+            return Err(NOT_SUPPORTED);
+        }
+        let key = bytes(word(5)?, word(6)? as u32 as usize);
+        let (from, len, at) = match code {
+            SET_ROW => (word(7)?, word(8)?, 0),
+            _ if word(7)? != 0 => return Err(INVALID_PARAMETER),
+            _ => (word(8)?, word(9)? & 0xFFFF_FFFF, word(9)? >> 32),
+        };
+        if len > 0x1000 || at > 0x1000 {
+            return Err(INVALID_PARAMETER);
+        }
+        return write(module, table, &key, at as usize, &bytes(from, len as usize)).map(|()| (SUCCESS, 0));
+    }
     // What is kept for the next start is nothing: the adapter is found anew.
     let now = word(4)? as u32 == ACTIVE;
-    let all = rows(module, table, adapter().filter(|_| now));
+    let mut all = rows(module, table, adapter().filter(|_| now), &kernel().network.lock());
+    if (module, table) == (INTERFACES, OF_THREAD) {
+        all[0].1[0][4..].copy_from_slice(&thread().scope.load(Relaxed).to_le_bytes());
+    }
     if code == ROWS {
         let room = word(13)? as u32;
         let count = input + if narrow::pointer() == 4 { 4 * 14 } else { 8 * 13 };
@@ -315,7 +440,7 @@ mod tests {
     #[test]
     fn sizes() {
         let a = one();
-        let all = |m, t| rows(m, t, Some(&a));
+        let all = |m, t| rows(m, t, Some(&a), &Default::default());
         let size = |m, t| all(m, t).iter().map(|(k, [x, y, z])| [k.len(), x.len(), y.len(), z.len()]).collect::<Vec<_>>();
         assert_eq!(size(INTERFACES, ALL), [[8, 0x444, 0xD8, 0x258]]);
         assert_eq!(size(INTERFACES, SHORT), [[8, 0, 0x290, 0x238]]);
@@ -325,8 +450,32 @@ mod tests {
             assert_eq!(size(m, ADDRESSES), [[12 + key, 0x1C, 8, 8]]);
             assert_eq!(size(m, ROUTES), [[0x30 + 2 * key, 0x20, 0x14 + key, 8]; 3]);
         }
-        assert!(rows(INTERFACES, ALL, None).is_empty() && rows(VERSION_4, ROUTES, None).is_empty());
-        assert_eq!(rows(INTERFACES, COMPARTMENTS, None).len(), 1);
+        assert!(rows(INTERFACES, ALL, None, &Default::default()).is_empty() && rows(VERSION_4, ROUTES, None, &Default::default()).is_empty());
+        assert_eq!(rows(INTERFACES, COMPARTMENTS, None, &Default::default()).len(), 1);
+    }
+
+    #[test]
+    fn what_is_kept_of_the_network() {
+        let a = one();
+        let now = &protocol(&a, &Kept::default())[0];
+        // As SetIpInterfaceEntry has it when nothing is to change.
+        let mut row = vec![0xFF; now.len()];
+        ZERO_KEEPS.into_iter().for_each(|r| row[r].fill(0));
+        assert_eq!(Kept::default().with(now, &row), Ok(Kept::default()));
+        row[CATEGORY..CATEGORY + 4].copy_from_slice(&[1, 0, 0, 0]);
+        row[REACH..REACH + 4].copy_from_slice(&[3, 0, 0, 0]);
+        row[NETWORK..NETWORK + 16].fill(7);
+        let kept = Kept { category: 1, network: [7; 16], reach: 3 };
+        assert_eq!(Kept::default().with(now, &row), Ok(kept));
+        let now = &protocol(&a, &kept)[0];
+        assert_eq!((now[CATEGORY], now[REACH], now[NETWORK + 15]), (1, 3, 7));
+        assert_eq!(kept.with(now, &vec![0xFF; now.len()]), Ok(kept));
+        row[CATEGORY] = 3;
+        assert_eq!(kept.with(now, &row), Err(INVALID_PARAMETER));
+        // The metric is the host's.
+        row[CATEGORY] = 0;
+        row[0x1C] = 1;
+        assert_eq!(kept.with(now, &row), Err(NOT_SUPPORTED));
     }
 
     #[test]

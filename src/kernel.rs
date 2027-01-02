@@ -83,6 +83,7 @@ pub struct Kernel {
     pub consoles: Mutex<HashMap<u32, Arc<crate::nt::condrv::Client>>>,
     pub net: crate::nt::afd::Net,
     pub filters: crate::nt::wfp::Filters,
+    pub network: crate::nt::nsi::State,
     pub input: crate::nt::input::Input,
     pub km: crate::km::State,
     pub atoms: crate::nt::atom::Table,
@@ -248,6 +249,8 @@ pub struct Thread {
     pub token: Mutex<Option<Arc<crate::nt::token::Token>>>,
     /// Has made calls to win32k.
     pub graphical: AtomicU32,
+    /// Which scopes of the network compartment its questions are about: 0 its own, -1 all.
+    pub scope: AtomicU32,
     /// Locks of drivers that it has.
     pub held: crate::km::Held,
     /// Whether it runs a library of the host's.
@@ -959,6 +962,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         consoles: Mutex::default(),
         net: Default::default(),
         filters: Default::default(),
+        network: Default::default(),
         input: Default::default(),
         km: Default::default(),
         atoms: Default::default(),
