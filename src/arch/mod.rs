@@ -44,6 +44,8 @@ pub enum Trap {
     Debug,
     /// A breakpoint, reported at this address.
     Break(u64),
+    /// Any other exception.
+    Raise(u32),
 }
 
 /// A piece of a function's code, as offsets in its image, and where the function starts.

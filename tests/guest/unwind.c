@@ -30,12 +30,7 @@ static void hit(int kind) {
   switch (kind) {
   case 0: *(volatile U32 *)0x10 = 1; break;
   case 1: trace = *(volatile U32 *)0x20; break;
-#ifdef __aarch64__
-  // The compiler's trap is a breakpoint there.
-  case 2: __asm__ volatile("udf #0"); break;
-#else
   case 2: __builtin_trap(); break;
-#endif
   // A call to nowhere: the frame that is unwound first is none of a function.
   case 3: ((void (*)(void))0x40)(); break;
   }

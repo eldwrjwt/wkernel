@@ -221,7 +221,12 @@ impl Frame {
                 self.set_pc(pc + 4);
                 if self.x(16) == 1 { super::Trap::Print(self.x(0), self.x(1) & 0xFFFF) } else { super::Trap::Debug }
             }
-            _ => return None,
+            0xF000 => return None,
+            // The compiler's check before a division.
+            0xF004 => super::Trap::Raise(0xC000_0094),
+            // The others mean nothing to the system. The translator puts one where code was that
+            // it has thrown away, and knows it by this.
+            _ => super::Trap::Raise(crate::status::ILLEGAL_INSTRUCTION),
         })
     }
     pub fn fault_kind(&self) -> u64 {

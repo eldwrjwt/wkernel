@@ -209,6 +209,7 @@ pub fn fault(f: &mut Frame, sig: i32, code: i32, addr: u64) -> bool {
                 f.set_pc(f.pc() + arch::ASSERT_SIZE);
                 return true;
             }
+            arch::Trap::Raise(status) => status,
             _ => return true,
         },
         libc::SIGSEGV | libc::SIGBUS => ACCESS_VIOLATION,
