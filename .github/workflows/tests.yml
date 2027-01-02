@@ -1,4 +1,4 @@
-# Builds and runs the unit tests on both processors. The tests in a guest need Windows, which is not here.
+# Builds and runs the unit tests on both processors, and builds for Android. The tests in a guest need Windows, which is not here.
 name: tests
 on:
   push:
@@ -34,3 +34,25 @@ jobs:
           restore-keys: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}-
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
+  # It is not run: nothing here is Android.
+  android:
+    name: build (Android, ARM64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable && rustup target add aarch64-linux-android && rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: android-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: android-${{ hashFiles('Cargo.lock') }}-
+      - name: cargo build
+        run: |
+          grep Revision "$ANDROID_NDK_LATEST_HOME/source.properties"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          cargo build --workspace --locked --target aarch64-linux-android
