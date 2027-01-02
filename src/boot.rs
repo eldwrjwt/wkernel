@@ -523,6 +523,7 @@ fn namespace(alone: bool) {
     for (from, to) in links {
         t.found(Object::Link { target: to.into() }, from);
     }
+    nt::disk::names(&mut t);
     for c in crate::km::callback::OURS {
         t.found(Object::Opaque(crate::km::callback::KIND), c);
     }
@@ -599,6 +600,7 @@ pub fn start(o: &Options) -> Result<Infallible> {
         crate::nt::afd::prepare(net);
         let first = program.to_lowercase().ends_with("smss.exe");
         namespace(!first);
+        nt::disk::report();
         let (host, path) = locate(&program)?;
         let exe = section::image(&host)?;
         if !nt::narrow::runs(&exe.pe) {

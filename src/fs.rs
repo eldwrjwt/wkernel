@@ -86,7 +86,13 @@ pub const VOLUME: &str = r"\??\Volume{1d00c0de-0000-0000-0000-100000000000}";
 /// Files go by the drive letter, whatever name of the volume or of Windows' directory they were
 /// opened by.
 pub fn by_letter(nt: String) -> String {
-    for (start, letter) in [(VOLUME, r"\??\C:"), (r"\SystemRoot", r"\??\C:\Windows")] {
+    const EVERYWHERE: &str = r"\??\GLOBALROOT";
+    let nt = match nt.split_at_checked(EVERYWHERE.len()) {
+        Some((p, rest)) if p.eq_ignore_ascii_case(EVERYWHERE) && rest.starts_with('\\') => rest.into(),
+        _ => nt,
+    };
+    let volume = [VOLUME].into_iter().chain(crate::nt::disk::VOLUME_NAMES).map(|n| (n, r"\??\C:"));
+    for (start, letter) in volume.chain([(r"\SystemRoot", r"\??\C:\Windows")]) {
         if let Some((p, rest)) = nt.split_at_checked(start.len())
             && p.eq_ignore_ascii_case(start)
             && (rest.is_empty() || rest.starts_with('\\'))

@@ -61,7 +61,7 @@ pub struct Pnp {
     nodes: Mutex<Vec<Node>>,
     interfaces: Mutex<Vec<Interface>>,
     listeners: Mutex<Vec<Listener>>,
-    /// Devices that programs have made.
+    /// Devices that programs have made, and those that the kernel itself has.
     software: Mutex<Vec<Software>>,
     /// Those who look for devices.
     queries: Mutex<Vec<Weak<Query>>>,
@@ -78,12 +78,13 @@ pub struct Pnp {
 pub fn devices() -> Vec<(String, String)> {
     let of = |n: &Node| (n.instance.to_uppercase(), n.name.clone());
     let mut all: Vec<_> = pnp().nodes.lock().iter().map(of).collect();
-    all.extend(pnp().software.lock().iter().map(|d| (d.name.clone(), String::new())));
+    all.extend(pnp().software.lock().iter().map(|d| (d.name.clone(), d.driver.into())));
     all
 }
 /// The class of a device by its instance.
 pub fn class_of(name: &str) -> Option<Class> {
-    pnp().nodes.lock().iter().find(|n| n.instance.eq_ignore_ascii_case(name)).map(|n| n.class)
+    let of_driver = pnp().nodes.lock().iter().find(|n| n.instance.eq_ignore_ascii_case(name)).map(|n| n.class);
+    of_driver.or_else(|| crate::nt::swdevice::with(name, |d| d.class).flatten())
 }
 /// What the setup of a device has called it.
 fn description(instance: &str) -> Option<String> {

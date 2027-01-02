@@ -68,6 +68,9 @@ pub struct Interface {
 pub struct Software {
     pub name: String,
     pub parent: String,
+    /// The driver and the class of one that the kernel has.
+    pub driver: &'static str,
+    pub class: Option<pnp::Class>,
     flags: u32,
     container: Option<[u8; 16]>,
     properties: Properties,
@@ -89,16 +92,48 @@ fn find(all: &Properties, key: Key) -> Option<Value> {
     all.iter().find(|p| p.0 == key).map(|p| p.1.clone())
 }
 
+impl Interface {
+    pub fn new(class: [u8; 16], link: String) -> Self {
+        Self { class, link, on: true, properties: vec![] }
+    }
+}
+
 impl Software {
+    /// A device that is always there and has its driver, as far as anybody can see.
+    pub fn built_in(name: &str, driver: &'static str, class: pnp::Class, interfaces: Vec<Interface>) -> Self {
+        Self {
+            name: name.into(),
+            parent: super::pnp::ROOT.into(),
+            driver,
+            class: Some(class),
+            flags: 0,
+            container: None,
+            properties: vec![],
+            interfaces,
+            held: true,
+        }
+    }
+    /// Puts what is known of it where the setup of a device does.
+    pub fn write_down(&self, hardware: &str, texts: &[(&str, &str)]) -> Result<()> {
+        let can = 0xB0u32;
+        let (name, guid) = self.class.unwrap_or_default();
+        let mut values = vec![("Capabilities", NUMBER, can.to_le_bytes().to_vec()), ("ConfigFlags", NUMBER, vec![0; 4])];
+        values.push(("HardwareID", TEXTS, list(&[hardware.into()])));
+        let own = [("Class", name), ("ClassGUID", guid), ("Service", self.driver)];
+        values.extend(own.iter().chain(texts).map(|(value, s)| (*value, TEXT, text(s))));
+        write(&self.name, values)
+    }
     /// Its state and what is wrong with it.
     pub fn condition(&self) -> (u32, u32) {
         const NT: u32 = 0x0180_0000;
+        const LOADED: u32 = 2;
         const STARTED: u32 = 8;
         const PROBLEM: u32 = 0x400;
         const NOT_SHOWN: u32 = 0x4000_0000;
         const NOT_INSTALLED: u32 = 28;
         let shown = if self.flags & HIDDEN != 0 { NOT_SHOWN } else { 0 };
-        if self.flags & NEEDS_DRIVER != 0 { (NT | shown | PROBLEM, NOT_INSTALLED) } else { (NT | shown | STARTED, 0) }
+        let loaded = if self.driver.is_empty() { 0 } else { LOADED };
+        if self.flags & NEEDS_DRIVER != 0 { (NT | shown | PROBLEM, NOT_INSTALLED) } else { (NT | shown | loaded | STARTED, 0) }
     }
     pub fn container(&self) -> Option<[u8; 16]> {
         self.container
@@ -165,13 +200,19 @@ fn wanted(b: &[u8]) -> Result<Wanted> {
     if fits(&w.enumerator) && fits(&w.id) && short { Ok(w) } else { Err(INVALID_PARAMETER) }
 }
 
+// Types of values in the registry.
+const TEXT: u32 = 1;
+const NUMBER: u32 = 4;
+const TEXTS: u32 = 7;
+fn text(s: &str) -> Vec<u8> {
+    Blob::default().wide(s).w(0).0
+}
+fn list(l: &[String]) -> Vec<u8> {
+    l.iter().fold(Blob::default(), |b, s| b.wide(s).w(0)).w(0).0
+}
+
 /// Writes down what is known of a device in general.
 fn record(name: &str, w: &Wanted) -> Result<()> {
-    const TEXT: u32 = 1;
-    const NUMBER: u32 = 4;
-    const TEXTS: u32 = 7;
-    let text = |s: &str| Blob::default().wide(s).w(0).0;
-    let list = |l: &[String]| l.iter().fold(Blob::default(), |b, s| b.wide(s).w(0)).w(0).0;
     // Removable, known by its name alone, installed without asking, and works without a driver.
     let can = [(REMOVABLE, 4), (!0, 0x10), (SILENT, 0x20)].iter().filter(|c| w.flags & c.0 != 0 || c.0 == !0).map(|c| c.1).sum::<u32>()
         | if w.flags & NEEDS_DRIVER == 0 { 0x40 } else { 0 };
@@ -185,6 +226,9 @@ fn record(name: &str, w: &Wanted) -> Result<()> {
         values.extend(s.as_ref().map(|s| (value, TEXT, text(s))));
     }
     values.extend(w.container.map(|c| ("ContainerID", TEXT, text(&braces(&c)))));
+    write(name, values)
+}
+fn write(name: &str, values: Vec<(&str, u32, Vec<u8>)>) -> Result<()> {
     let mut r = registry();
     let mut k = r.open_key(None, &utf16(super::pnp::ENUM), false).map_err(|e| e.ntstatus())?;
     for part in name.split('\\') {
@@ -234,6 +278,8 @@ impl Maker {
             None => all.push(Software {
                 name: name.clone(),
                 parent: w.parent,
+                driver: "",
+                class: None,
                 flags: w.flags,
                 container: w.container,
                 properties: w.properties,
@@ -385,7 +431,7 @@ pub fn control(cx: &mut Cx, m: &Maker) -> Result<Status> {
 mod tests {
     use super::*;
 
-    fn text(b: Blob, s: &str) -> Blob {
+    fn counted(b: Blob, s: &str) -> Blob {
         let n = s.len() as u32 + 1;
         let mut b = b.d(n).d(0).d(n).wide(s).w(0);
         b.0.resize(b.0.len().next_multiple_of(4), 0);
@@ -394,9 +440,9 @@ mod tests {
     fn request(enumerator: &str, id: &str) -> Vec<u8> {
         let b = Blob::default().b(1).b(0x10).w(8).d(0xCCCC_CCCC).d(0).d(0).d(1);
         let b = b.d(1).d(1).d(1).d(3).d(1).d(0).d(0).d(1).d(6).d(1).d(0).d(0).d(0).d(1).d(1);
-        let b = text(text(text(b, enumerator), r"HTREE\ROOT\0"), id);
+        let b = counted(counted(counted(b, enumerator), r"HTREE\ROOT\0"), id);
         // The hardware IDs have an odd number of characters, so that there is a gap.
-        let b = text(b.d(3).wide("h\0\0").w(0).q(7).q(8), "A device");
+        let b = counted(b.d(3).wide("h\0\0").w(0).q(7).q(8), "A device");
         b.d(1).q(5).q(6).d(3).d(0).d(0).d(7).d(4).d(1).d(4).d(9).0
     }
 

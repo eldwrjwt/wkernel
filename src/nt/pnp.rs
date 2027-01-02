@@ -45,7 +45,7 @@ const RELATION: u32 = 0x47_0823;
 /// DELETE_PENDING, which programs take for the answer that there is no such device.
 const GONE: Status = 0xC000_0056;
 /// The device that all others are below.
-const ROOT: &str = r"HTREE\ROOT\0";
+pub const ROOT: &str = r"HTREE\ROOT\0";
 
 /// The least room that programs give an answer with a list.
 const LIST: usize = 0x14;
@@ -163,8 +163,7 @@ const FOUND_BY_NONE: u32 = 1;
 
 /// The device with this name, or which offers the interface with it, and its driver.
 fn by_name(name: &str) -> Result<(String, String)> {
-    let plain = name.trim_start_matches(r"\\?\").replace('#', r"\");
-    pnp::devices().into_iter().find(|d| below(&plain, &d.0)).ok_or(GONE)
+    pnp::devices().into_iter().find(|d| offered_by(name, &d.0)).ok_or(GONE)
 }
 /// The relative of a device by its kind: 1, 2 or 3 as at RELATION. Each comes with its parent.
 fn relative(all: &[(String, String)], name: &str, kind: u32) -> Option<String> {
@@ -190,7 +189,9 @@ fn is_root(name: &str) -> bool {
 }
 /// Whether an interface with this name belongs to a device.
 pub fn offered_by(name: &str, device: &str) -> bool {
-    below(&name.trim_start_matches(r"\\?\").replace('#', r"\"), device)
+    // The name of a device may have the separator in it that interfaces have.
+    let plain = |s: &str| s.replace('#', r"\");
+    below(&plain(name.trim_start_matches(r"\\?\")), &plain(device))
 }
 /// The names of a kind by index, as NTH has them.
 fn nth(kind: u32, index: u32) -> Result<String> {

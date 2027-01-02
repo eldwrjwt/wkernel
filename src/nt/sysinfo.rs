@@ -406,6 +406,9 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             b.q(free).q(all - free).q(all * 2).q(all - free)
         }
         0x50 => memory_lists(&meminfo()),
+        // Files that memory is paged to, in the old form and with their limits: there are none, as
+        // the host sees to that.
+        0x12 | 0x90 => b,
         // SystemPerformanceInformation: idle time, transfers, then memory in pages.
         2 => {
             let (all, free) = (memory_pages() as u32, (available() / PAGE) as u32);

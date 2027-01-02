@@ -477,7 +477,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         return Ok(s);
     }
     no_transaction()?;
-    let access = cx.d(1);
+    let mut access = cx.d(1);
     let path = fs::by_letter(Attributes::read(cx.a(2)).full()?.ok_or(OBJECT_NAME_INVALID)?);
     note!("path {path}");
     if let Some(s) = input::open(cx, &path, options)? {
@@ -495,13 +495,20 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     // Stands in for the directories of the mailslot file system.
     let slots = path.to_ascii_lowercase().starts_with(r"\device\mailslot\");
     let dev = device(&path).or((slots && (options & 1 != 0 || path.ends_with('\\'))).then_some("/dev/null"));
+    // What the disk is can be told from the root directory. It is not a file of it.
+    let disk = super::disk::is_disk(&path);
+    let file = dev.is_none() && !disk;
+    if disk || is_volume(&path) {
+        access = super::disk::admit(access)?;
+    }
     let (host, before) = match dev {
         Some(d) => (d.into(), Path::new(d).metadata()),
+        None if disk => fs::stat(r"\??\C:\")?,
         None => fs::stat(path.strip_suffix(REPARSE_INDEX).unwrap_or(&path))?,
     };
     let before = before.ok();
-    let attributes = before.as_ref().filter(|_| dev.is_none()).map_or(0, |m| catalog::of(&host, m));
-    if dev.is_none() {
+    let attributes = before.as_ref().filter(|_| file).map_or(0, |m| catalog::of(&host, m));
+    if file {
         kernel().shares.check(&host, before.as_ref())?;
         let trailing = path.ends_with('\\') && before.is_none() && options & 1 == 0;
         match &before {
@@ -520,7 +527,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         }
     }
     let dir = before.as_ref().map_or(options & 1 != 0, Metadata::is_dir);
-    let security = if dev.is_none() && before.is_none() {
+    let security = if file && before.is_none() {
         file_security::of_new(Attributes::read(cx.a(2)).security, &host, dir)
     } else {
         None
@@ -530,19 +537,19 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     }
     let read = access & 0xB000_0021 != 0;
     let write = access & 0x5000_0006 != 0;
-    let replace = matches!(disposition, 0 | 4 | 5) && dev.is_none() && !dir;
+    let replace = matches!(disposition, 0 | 4 | 5) && file && !dir;
     let mut maximum = access & 0x0200_0000 != 0;
-    if before.is_some() && dev.is_none() {
+    if before.is_some() && file {
         allowed(attributes, given, write && !dir, replace, options)?;
         maximum &= attributes & catalog::READ_ONLY == 0;
     }
-    if options & DELETE_ON_CLOSE != 0 && dev.is_none() && !dir && before.as_ref().is_some_and(super::section::is_mapped) {
+    if options & DELETE_ON_CLOSE != 0 && file && !dir && before.as_ref().is_some_and(super::section::is_mapped) {
         return Err(CANNOT_DELETE);
     }
     let share_bits = access | if options & DELETE_ON_CLOSE != 0 { 0x1_0000 } else { 0 };
     let mask = ShareMask::from(share_bits, share_access);
     let share = |m: &Metadata| Share::acquire(&kernel().shares, m, &host, mask);
-    let mut share_guard = before.as_ref().filter(|_| dev.is_none()).map(share).transpose()?;
+    let mut share_guard = before.as_ref().filter(|_| file).map(share).transpose()?;
     let mut flags = match () {
         _ if dir => libc::O_RDONLY | libc::O_DIRECTORY,
         _ if write || maximum => libc::O_RDWR,
@@ -551,7 +558,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         _ if before.is_some() && matches!(disposition, 1 | 3) => libc::O_PATH,
         _ => libc::O_RDWR,
     };
-    if !dir && dev.is_none() {
+    if !dir && file {
         flags |= match disposition {
             0 | 5 => libc::O_CREAT | libc::O_TRUNC,
             2 => libc::O_CREAT | libc::O_EXCL,
@@ -561,7 +568,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         };
     }
     let name = CString::new(host.as_os_str().as_bytes()).map_err(|_| OBJECT_NAME_INVALID)?;
-    let writes = |flags| !dir && dev.is_none() && flags & libc::O_PATH == 0 && flags & (libc::O_RDWR | libc::O_TRUNC) != 0;
+    let writes = |flags| !dir && file && flags & libc::O_PATH == 0 && flags & (libc::O_RDWR | libc::O_TRUNC) != 0;
     let mut writer = None;
     if let Some(m) = before.as_ref().filter(|_| writes(flags)) {
         match super::section::writer(m) {
@@ -589,7 +596,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
         return Err(host_error());
     }
     let fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    if dev.is_none() && (mask.is_some() || before.is_none()) {
+    if file && (mask.is_some() || before.is_none()) {
         let m = fd.metadata().map_err(|_| ACCESS_DENIED)?;
         if share_guard.as_ref().is_none_or(|s| !s.is_for(&m)) {
             drop(share_guard.take());
@@ -603,7 +610,7 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
             writer = Some(super::section::writer(&m)?);
         }
     }
-    if dev.is_none() && (before.is_none() || replace) {
+    if file && (before.is_none() || replace) {
         // Only what is superseded loses those that it had.
         let kept = if disposition == 0 { catalog::REPARSE_POINT } else { !0 };
         let attributes = attributes & kept | given & catalog::SETTABLE | if dir { 0 } else { catalog::ARCHIVE };
@@ -618,30 +625,30 @@ fn open(cx: &mut Cx, given: u32, share_access: u32, disposition: u32, options: u
     if let Some(Err(e)) = security.map(|d| file_security::made(&host, &d)) {
         gap!("the security descriptor of {path} is lost: {e}");
     }
-    let file = File {
+    let opened = File {
         fd: fd.into(),
         path,
         host,
-        dir,
+        dir: dir && !disk,
         pos: Mutex::new(0),
         append: write && access & 0x4000_0006 == 4,
         shared: ours.is_some(),
         listing: Mutex::new(None),
         watcher: Mutex::new(None),
-        doomed: (if options & DELETE_ON_CLOSE != 0 && dev.is_none() { ON_CLOSE } else { 0 }).into(),
+        doomed: (if options & DELETE_ON_CLOSE != 0 && file { ON_CLOSE } else { 0 }).into(),
         writer: writer.map(Arc::new),
         share: Mutex::new(share_guard),
         io: io::Io::new(options),
     };
-    if dev.is_none() {
+    if file {
         if before.is_none() {
-            watch::report(watch::ADDED, dir, &file.host);
+            watch::report(watch::ADDED, dir, &opened.host);
         } else if matches!(disposition, 0 | 4 | 5) {
-            watch::report(watch::MODIFIED, dir, &file.host);
+            watch::report(watch::MODIFIED, dir, &opened.host);
         }
     }
     let flags = Attributes::read(cx.a(2)).handle();
-    cx.put(0, ob::create_as(Object::File(file.into()), None, access, flags)?.0);
+    cx.put(0, ob::create_as(Object::File(opened.into()), None, access, flags)?.0);
     let info = match (before.is_some(), disposition) {
         (false, _) => 2,
         (true, 0) => 0,
@@ -658,6 +665,12 @@ fn transfer(cx: &mut Cx, write: bool) -> Result<Status> {
         Object::Console(e) => return condrv::transfer(cx, c, &e, write),
         Object::Socket(s) => return afd::transfer(cx, c, &s, write),
         Object::Input(e) if !write => return input::read(cx, c, &e),
+        Object::File(f) if super::disk::is_disk(&f.path) || is_volume(&f.path) => {
+            ob::tables().find(cx.a(0), if write { 2 } else { 1 }).and_then(|_| {
+                gap!("the blocks of {} are not there", f.path);
+                Err(INVALID_DEVICE_REQUEST)
+            })
+        }
         Object::File(f) => {
             let r = transfer_host(cx, &mut c, &f, write);
             if write && r.is_ok() {
@@ -1563,58 +1576,6 @@ fn list(cx: &mut Cx, flags: u32) -> Result<Status> {
     done(iosb, used)
 }
 
-/// What the one volume and its disk say of themselves, and whether an answer that does not fit
-/// is cut off. None if it is not about them.
-fn disk(cx: &Cx, f: &File, code: u32) -> Option<Result<(Blob, bool)>> {
-    const DEVICE_NAME: u32 = 0x4D_0008;
-    const PROPERTY: u32 = 0x2D_1400;
-    const NUMBER: u32 = 0x2D_1080;
-    const EXTENTS: u32 = 0x56_0000;
-    const IS_PARTITION: u32 = 0x56_0028;
-    const LENGTH: u32 = 0x7_405C;
-    if f.host.starts_with("/dev") {
-        return None;
-    }
-    let size = || {
-        let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
-        unsafe { libc::fstatvfs(f.fd.as_raw_fd(), &mut v) };
-        v.f_blocks as u64 * v.f_frsize as u64
-    };
-    let b = Blob::default();
-    Some(Ok(match code {
-        DEVICE_NAME => {
-            let name = r"\Device\HarddiskVolume1";
-            (b.w(name.len() as u16 * 2).wide(name), true)
-        }
-        // A disk, the first, and its first partition.
-        NUMBER => (b.d(7).d(0).d(1), false),
-        EXTENTS => (b.d(1).d(0).d(0).d(0).q(1 << 20).q(size()), false),
-        // Yes, as the request succeeds.
-        IS_PARTITION => (b, false),
-        LENGTH => (b.q(size()), false),
-        PROPERTY => {
-            let [property, query]: [u32; 2] = match cx.at(6) {
-                Ok(v) if cx.d(7) >= 8 => v,
-                _ => return Some(Err(INVALID_PARAMETER)),
-            };
-            let b = match property {
-                // The device: not removable, with a queue, virtual; no names.
-                0 => b.d(0x28).d(0x28).b(0).b(0).b(0).b(1).d(0).d(0).d(0).d(0).d(0xE).d(0).d(0),
-                // Alignment: cache line, logical and physical sector.
-                6 => b.d(0x1C).d(0x1C).d(64).d(0).d(512).d(4096).d(0),
-                // Seeking costs nothing; unused blocks can be given back.
-                7 | 8 => b.d(12).d(12).d(u32::from(property == 8)),
-                _ => return Some(Err(NOT_SUPPORTED)),
-            };
-            // The caller may only want to know whether there is an answer.
-            (if query == 1 { Blob::default() } else { b }, true)
-        }
-        // Not a request that a volume of NT knows.
-        0x2D_5928 => return Some(Err(INVALID_DEVICE_REQUEST)),
-        _ => return None,
-    }))
-}
-
 fn control(cx: &mut Cx) -> Result<Status> {
     let Ok(f) = ob::file(cx.a(0)) else { return Err(INVALID_DEVICE_REQUEST) };
     let code = cx.d(5);
@@ -1648,19 +1609,19 @@ fn control(cx: &mut Cx) -> Result<Status> {
         put(cx.a(4), [u64::from(status), n]);
         return Ok(status);
     }
-    if let Some(r) = disk(cx, &f, code) {
+    if let Some(r) = super::disk::control(cx, &f, code) {
         // A file or directory does not pass these on; that tells a mount point from a folder.
         if fs::on_drive(&f.path).is_some() && !is_volume(&f.path) {
             return Err(INVALID_PARAMETER);
         }
-        let (b, whole) = r?;
+        let (b, least, cut) = r?;
         let (buf, room) = (cx.a(8), cx.d(9) as usize);
-        if !whole && b.0.len() > room {
+        if room < least {
             return Err(BUFFER_TOO_SMALL);
         }
         let n = b.0.len().min(room);
         unsafe { vm::store(buf, &b.0[..n]) };
-        let s = if n < b.0.len() { BUFFER_OVERFLOW } else { SUCCESS };
+        let s = if n < b.0.len() { cut } else { SUCCESS };
         put(cx.a(4), [u64::from(s), n as u64]);
         return Ok(s);
     }

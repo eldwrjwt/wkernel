@@ -13,6 +13,7 @@ pub mod atom;
 pub mod caches;
 pub mod condrv;
 pub mod devquery;
+pub mod disk;
 pub mod driverdb;
 pub mod exception;
 pub mod file;
