@@ -26,7 +26,7 @@ inline void must(const char *what, HRESULT r) {
 struct ApiWay {
   using Serialize = HRESULT (*)(const D3D12_ROOT_SIGNATURE_DESC *, ID3DBlob **);
   ID3D12Device *d;
-  ID3D12GraphicsCommandList *l;
+  ID3D12GraphicsCommandList2 *l;
   Serialize serialize;
   ID3D12CommandQueue *q;
   ID3D12CommandAllocator *a;
@@ -44,7 +44,7 @@ struct ApiWay {
     D3D12_COMMAND_QUEUE_DESC desc = {};
     q = made<ID3D12CommandQueue>("queue", IID_ID3D12CommandQueue, [&](auto... o) { return d->CreateCommandQueue(&desc, o...); });
     a = made<ID3D12CommandAllocator>("allocator", IID_ID3D12CommandAllocator, [&](auto... o) { return d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, o...); });
-    l = made<ID3D12GraphicsCommandList>("list", IID_ID3D12GraphicsCommandList, [&](auto... o) { return d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, nullptr, o...); });
+    l = made<ID3D12GraphicsCommandList2>("list", IID_ID3D12GraphicsCommandList2, [&](auto... o) { return d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, nullptr, o...); });
     f = made<ID3D12Fence>("fence", IID_ID3D12Fence, [&](auto... o) { return d->CreateFence(0, D3D12_FENCE_FLAG_NONE, o...); });
   }
   ApiWay(const ApiWay &) = delete;
@@ -570,6 +570,82 @@ template <class W> Picture indexed(W &w) {
   w.l->SetPipelineState(long_cut);
   w.l->DrawIndexedInstanced(UINT(long_strip.size()), 1, 0, -1000000, 5);
   return s.finish();
+}
+
+// Puts a picture together of copies alone: of images, parts of them, buffers, and what was drawn with several samples.
+// `regions`: resolves a part too. Observed: the runtime refuses that if the driver has no sample positions of a
+// program's own, and vkd3d-proton has none.
+template <class W> Picture copies(W &w, bool regions) {
+  Stage s(w);
+  constexpr uint32_t HALF = SIDE / 2;
+  constexpr auto TO = D3D12_RESOURCE_STATE_COPY_DEST, FROM = D3D12_RESOURCE_STATE_COPY_SOURCE, TARGET = D3D12_RESOURCE_STATE_RENDER_TARGET;
+  constexpr auto RESOLVED = D3D12_RESOURCE_STATE_RESOLVE_DEST, RESOLVE = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+  auto image = [&](uint32_t side, uint32_t slices, uint32_t mips, uint32_t samples, D3D12_RESOURCE_STATES state) {
+    auto flag = state == TO ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    return w.resource(D3D12_HEAP_TYPE_DEFAULT, {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, side, side, UINT16(slices), UINT16(mips), FORMAT, {samples, 0}, {}, flag}, state);
+  };
+  auto *first = image(16, 2, 2, 1, TO), *second = image(16, 2, 2, 1, TO);
+  auto *drawn = image(HALF, 1, 1, 4, TARGET), *whole = image(HALF, 1, 1, 1, RESOLVED), *part = image(HALF, 1, 1, 1, TARGET);
+  auto *bytes = w.resource(D3D12_HEAP_TYPE_DEFAULT, buffer_desc(8192), TO), *more_bytes = w.resource(D3D12_HEAP_TYPE_DEFAULT, buffer_desc(8192), TO);
+  for (uint32_t i = 0; i < 4; i++)
+    s.fill(first, i, 16 >> i % 2, 16 >> i % 2, 1, [&](uint32_t x, uint32_t y, uint32_t) { return 0xff000000 | x * 16 | y * 16 << 8 | i * 80 << 16; });
+  s.barrier({change(first, TO, FROM)});
+  w.l->CopyResource(second, first);
+  s.barrier({change(second, TO, FROM)});
+
+  auto *views = w.heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false);
+  auto drawn_view = w.cpu(views, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 0), part_view = w.cpu(views, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+  D3D12_RENDER_TARGET_VIEW_DESC v = {FORMAT, D3D12_RTV_DIMENSION_TEXTURE2DMS, {}};
+  w.d->CreateRenderTargetView(drawn, &v, drawn_view);
+  v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+  w.d->CreateRenderTargetView(part, &v, part_view);
+  auto *root = w.root({0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  auto desc = s.pipeline(root, BYTES(slopes_shader), BYTES(colored_shader));
+  desc.SampleDesc.Count = 4;
+  auto *pipeline = w.pipeline(desc);
+  s.begin_drawing();
+  constexpr float BLUE[] = {0, 0, 0.5f, 1}, RED[] = {0.5f, 0, 0, 1};
+  D3D12_VIEWPORT viewport = {0, 0, HALF, HALF, 0, 1};
+  w.l->DiscardResource(drawn, nullptr);
+  w.l->OMSetRenderTargets(1, &drawn_view, FALSE, nullptr);
+  w.l->ClearRenderTargetView(drawn_view, BLUE, 0, nullptr);
+  w.l->RSSetViewports(1, &viewport);
+  w.l->SetGraphicsRootSignature(root);
+  w.l->SetPipelineState(pipeline);
+  w.l->DrawInstanced(3, 7, 0, 0);
+  D3D12_RECT everything = {0, 0, HALF, HALF}, some = {4, 2, 20, 26};
+  D3D12_DISCARD_REGION region = {1, &everything, 0, 1};
+  w.l->DiscardResource(part, &region);
+  w.l->ClearRenderTargetView(part_view, RED, 0, nullptr);
+  s.barrier({change(drawn, TARGET, RESOLVE), change(part, TARGET, RESOLVED)});
+  w.l->ResolveSubresource(whole, 0, drawn, 0, FORMAT);
+  if (regions) w.l->ResolveSubresourceRegion(part, 0, 9, 5, drawn, 0, &some, FORMAT, D3D12_RESOLVE_MODE_AVERAGE);
+
+  // Rows of an image in a buffer, which goes through two others, and is changed in two places.
+  uint32_t rows[HALF / 2 * PITCH / 4];
+  for (uint32_t i = 0; i < HALF / 2 * PITCH / 4; i++) rows[i] = 0xff000000 | (i % 64 * 8) % 256 | i / 64 * 16 << 8;
+  w.l->CopyBufferRegion(bytes, 1024, s.up, s.put(rows, sizeof rows), sizeof rows);
+  s.barrier({change(bytes, TO, FROM)});
+  w.l->CopyResource(more_bytes, bytes);
+  s.barrier({change(more_bytes, TO, FROM), change(more_bytes, FROM, TO)});
+  D3D12_WRITEBUFFERIMMEDIATE_PARAMETER two[] = {{w.address(more_bytes) + 1024 + 5 * PITCH + 12, 0xffffffff}, {w.address(more_bytes) + 1024 + 6 * PITCH + 20, 0xff00ffff}};
+  w.l->WriteBufferImmediate(2, two, nullptr);
+
+  s.barrier({change(whole, RESOLVED, FROM), change(part, RESOLVED, FROM), change(more_bytes, TO, FROM), change(s.target, TARGET, TO)});
+  D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
+  to.pResource = s.target;
+  auto copy = [&](ID3D12Resource *r, uint32_t subresource, uint32_t x, uint32_t y, const D3D12_BOX *box) {
+    from.pResource = r, from.SubresourceIndex = subresource;
+    w.l->CopyTextureRegion(&to, x, y, 0, &from, box);
+  };
+  copy(whole, 0, 0, 0, nullptr);
+  copy(part, 0, HALF, 0, nullptr);
+  D3D12_BOX inside = {3, 2, 0, 14, 11, 1};
+  copy(second, 0, 0, HALF, nullptr), copy(second, 1, 16, HALF, nullptr), copy(second, 2, 1, HALF + 17, &inside), copy(second, 3, 16, HALF + 16, nullptr);
+  from = {};
+  from.pResource = more_bytes, from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, from.PlacedFootprint = {1024, {FORMAT, HALF, HALF / 2, 1, PITCH}};
+  w.l->CopyTextureRegion(&to, HALF, HALF, 0, &from, nullptr);
+  return s.finish(s.target, TO);
 }
 
 // As a file that common programs show, for who wants to see it.

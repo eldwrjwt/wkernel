@@ -85,7 +85,7 @@ static ID3DBlob *compiled(const char *entry, const char *target) {
 }
 
 // More than the driver can do has to fail where it is asked for, and hurt nothing else.
-static void too_much(Device &x, ID3D12Resource *target, D3D12_GRAPHICS_PIPELINE_STATE_DESC p) {
+static void too_much(Device &x, D3D12_GRAPHICS_PIPELINE_STATE_DESC p) {
   for (UINT count : {2048u, 2049u, 4000u}) {
     D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     ID3D12DescriptorHeap *heap = nullptr;
@@ -102,21 +102,20 @@ static void too_much(Device &x, ID3D12Resource *target, D3D12_GRAPHICS_PIPELINE_
     printf("4 samples without targets%s: %08lx\n", forced ? ", forced" : "", static_cast<unsigned long>(r));
     EXPECT(r < 0);
   }
-  // What is not written yet ends the list, and no more than that.
-  ID3D12CommandAllocator *pool;
-  ID3D12GraphicsCommandList *list;
-  DO(x.d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&pool)));
-  DO(x.d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, pool, nullptr, IID_PPV_ARGS(&list)));
-  D3D12_DISCARD_REGION all_of_it = {0, nullptr, 0, 1};
-  list->DiscardResource(target, &all_of_it);
-  HRESULT r = list->Close();
-  printf("a list with something that is not written: %08lx\n", static_cast<unsigned long>(r));
+  // What is not written yet cannot be made, and that is all.
+  D3D12_QUERY_HEAP_DESC queries = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4, 0};
+  ID3D12QueryHeap *heap = nullptr;
+  HRESULT r = x.d->CreateQueryHeap(&queries, IID_PPV_ARGS(&heap));
+  printf("something that is not written: %08lx\n", static_cast<unsigned long>(r));
   EXPECT(r < 0);
-  list->Release(), pool->Release();
+  D3D12_FEATURE_DATA_D3D12_OPTIONS3 o = {};
+  DO(x.d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o, sizeof o));
+  printf("lists that write numbers at once: %x\n", unsigned(o.WriteBufferImmediateSupportFlags));
+  EXPECT(o.WriteBufferImmediateSupportFlags & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT);
   DO(x.d->GetDeviceRemovedReason());
 }
 
-static std::vector<UINT> triangle(IDXGIAdapter *adapter, void (*also)(Device &, ID3D12Resource *target, D3D12_GRAPHICS_PIPELINE_STATE_DESC) = nullptr) {
+static std::vector<UINT> triangle(IDXGIAdapter *adapter, void (*also)(Device &, D3D12_GRAPHICS_PIPELINE_STATE_DESC) = nullptr) {
   Device x(adapter);
   D3D12_HEAP_PROPERTIES memory = {D3D12_HEAP_TYPE_DEFAULT, {}, {}, 0, 0};
   D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, SIDE, SIDE, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, {}, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -156,7 +155,7 @@ static std::vector<UINT> triangle(IDXGIAdapter *adapter, void (*also)(Device &, 
   p.SampleDesc.Count = 1;
   ID3D12PipelineState *pipeline;
   DO(x.d->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pipeline)));
-  if (also) also(x, target, p);
+  if (also) also(x, p);
 
   const float blue[] = {0, 0, 1, 1}, tint[] = {1, 0.75f, 0.5f, 0.75f};
   D3D12_VIEWPORT viewport = {0, 0, SIDE, SIDE, 0, 1};
@@ -197,7 +196,7 @@ static void same_pictures(IDXGIAdapter *first, IDXGIAdapter *warp) {
     const char *name;
     scenes::Picture (*draw)(Way &);
     int most;
-  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"indexed", scenes::indexed<Way>, 1}, {"compute", scenes::compute<Way>, 1}};
+  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"indexed", scenes::indexed<Way>, 1}, {"copies", [](Way &w) { return scenes::copies(w, false); }, 1}, {"compute", scenes::compute<Way>, 1}};
   for (auto &s : all) {
     scenes::Picture pictures[2];
     for (int i = 0; i < 2; i++) {

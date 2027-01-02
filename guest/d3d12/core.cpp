@@ -470,6 +470,24 @@ void set_render_targets(CommandList *l, uint32_t count, const size_t *descriptor
                            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE *>(depth_stencil));
 }
 
+void copy_resource(CommandList *l, Resource *to, Resource *from) { l->p->CopyResource(to->p, from->p); }
+void copy_buffer_region(CommandList *l, const Placement *to, const Placement *from, uint64_t size) {
+  l->p->CopyBufferRegion(to->resource->p, to->offset, from->resource->p, from->offset, size);
+}
+void resolve(CommandList *l, Resource *to, uint32_t to_subresource, Resource *from, uint32_t from_subresource, uint32_t format) {
+  l->p->ResolveSubresource(to->p, to_subresource, from->p, from_subresource, DXGI_FORMAT(format));
+}
+void resolve_region(CommandList *l, Resource *to, uint32_t to_subresource, uint32_t x, uint32_t y, Resource *from, uint32_t from_subresource,
+                    const Rect *rect, uint32_t format, uint32_t mode) {
+  // The API does not promise to leave the rectangle alone.
+  D3D12_RECT part;
+  if (rect) part = {rect->left, rect->top, rect->right, rect->bottom};
+  l->p->ResolveSubresourceRegion(to->p, to_subresource, x, y, from->p, from_subresource, rect ? &part : nullptr, DXGI_FORMAT(format), D3D12_RESOLVE_MODE(mode));
+}
+void discard(CommandList *l, Resource *r, const void *region) { l->p->DiscardResource(r->p, static_cast<const D3D12_DISCARD_REGION *>(region)); }
+void write_immediate(CommandList *l, uint32_t count, const void *what, const void *modes) {
+  l->p->WriteBufferImmediate(count, static_cast<const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *>(what), static_cast<const D3D12_WRITEBUFFERIMMEDIATE_MODE *>(modes));
+}
 void set_index_buffer(CommandList *l, const IndexBufferView *v) {
   static_assert(sizeof(IndexBufferView) == sizeof(D3D12_INDEX_BUFFER_VIEW));
   l->p->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW *>(v));
@@ -694,6 +712,12 @@ CommandListTable make_command_list_table() {
   t.clear_render_target = clear_render_target;
   t.clear_depth_stencil = clear_depth_stencil;
   t.copy_texture_region = copy_texture_region;
+  t.copy_resource = copy_resource;
+  t.copy_buffer_region = copy_buffer_region;
+  t.resolve = resolve;
+  t.resolve_region = resolve_region;
+  t.discard = discard;
+  t.write_immediate = write_immediate;
   t.set_topology = set_topology;
   t.set_viewports = set_viewports;
   t.set_scissors = set_scissors;

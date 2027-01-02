@@ -533,10 +533,15 @@ struct CommandListTable {
   void (*clear_render_target)(CommandList *, size_t descriptor, const float *color, uint32_t count, const Rect *);
   // flags: as in the API, which of both
   void (*clear_depth_stencil)(CommandList *, size_t descriptor, uint32_t flags, float depth, uint32_t stencil, uint32_t count, const Rect *);
-  void *discard;
+  // region: as in the API, null for all. What comes after it was seen as 1 and 5, and is not understood.
+  void (*discard)(CommandList *, Resource *, const void *region);
   void (*copy_texture_region)(CommandList *, const Placement *to, const Arrangement *, uint32_t x, uint32_t y, uint32_t z,
                               const Placement *from, const Arrangement *, const Box *);
-  void *copy_resource, *copy_tiles, *copy_buffer_region, *resolve, *execute_bundle, *execute_indirect, *old_barrier, *blt, *present,
+  void (*copy_resource)(CommandList *, Resource *to, Resource *from);
+  void *copy_tiles;
+  void (*copy_buffer_region)(CommandList *, const Placement *to, const Placement *from, uint64_t size);
+  void (*resolve)(CommandList *, Resource *to, uint32_t to_subresource, Resource *from, uint32_t from_subresource, uint32_t format);
+  void *execute_bundle, *execute_indirect, *old_barrier, *blt, *present,
       *begin_query, *end_query, *resolve_query_data;
   void (*set_predication)(CommandList *, Resource *, uint64_t offset, uint32_t operation);
   void (*set_topology)(CommandList *, uint32_t);
@@ -568,8 +573,12 @@ struct CommandListTable {
   void (*clear_root_arguments)(CommandList *);
   void *atomic_copy;
   void (*set_depth_bounds)(CommandList *, float min, float max);
-  void *set_sample_positions, *resolve_region, *set_protected_session,
-      *write_immediate, *set_view_instances, *initialize_meta_command, *execute_meta_command, *build_acceleration, *emit_acceleration,
+  void *set_sample_positions;
+  void (*resolve_region)(CommandList *, Resource *to, uint32_t to_subresource, uint32_t x, uint32_t y, Resource *from, uint32_t from_subresource,
+                         const Rect *, uint32_t format, uint32_t mode); // as in the API
+  void *set_protected_session;
+  void (*write_immediate)(CommandList *, uint32_t count, const void *what, const void *modes); // as in the API
+  void *set_view_instances, *initialize_meta_command, *execute_meta_command, *build_acceleration, *emit_acceleration,
       *copy_acceleration, *set_state_object, *dispatch_rays;
   void (*set_shading_rate)(CommandList *, uint32_t rate, const uint32_t *combiners);
   void *set_shading_rate_image, *dispatch_mesh;

@@ -118,6 +118,17 @@ template <class X> struct DriverWay {
       if (box) memcpy(&part, box, sizeof part);
       x.c.copy_texture_region(l, places, as, tx, ty, tz, places + 1, as + 1, box ? &part : nullptr);
     }
+    void CopyResource(ID3D12Resource *to, ID3D12Resource *from) { x.c.copy_resource(l, resource_of(to), resource_of(from)); }
+    void CopyBufferRegion(ID3D12Resource *to, UINT64 at, ID3D12Resource *from, UINT64 from_at, UINT64 size) {
+      ddi::Placement t = {resource_of(to), {at}}, f = {resource_of(from), {from_at}};
+      x.c.copy_buffer_region(l, &t, &f, size);
+    }
+    void ResolveSubresource(ID3D12Resource *to, UINT i, ID3D12Resource *from, UINT k, DXGI_FORMAT format) { x.c.resolve(l, resource_of(to), i, resource_of(from), k, format); }
+    void ResolveSubresourceRegion(ID3D12Resource *to, UINT i, UINT tx, UINT ty, ID3D12Resource *from, UINT k, const D3D12_RECT *r, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) {
+      x.c.resolve_region(l, resource_of(to), i, tx, ty, resource_of(from), k, reinterpret_cast<const ddi::Rect *>(r), format, mode);
+    }
+    void DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *region) { x.c.discard(l, resource_of(r), region); }
+    void WriteBufferImmediate(UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *what, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) { x.c.write_immediate(l, count, what, modes); }
     // What the runtime makes of each state. Observed.
     struct State {
       uint32_t state, sync, access, layout;
@@ -131,6 +142,8 @@ template <class X> struct DriverWay {
                                       {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0x9000, 0x10, 3},
                                       {D3D12_RESOURCE_STATE_DEPTH_WRITE, 0x20, 0x20, 4},
                                       {uint32_t(D3D12_RESOURCE_STATE_DEPTH_READ) | uint32_t(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), 0x30, 0xc0, 0x13},
+                                      {D3D12_RESOURCE_STATE_RESOLVE_DEST, 0x400, 0x1000, 10},
+                                      {D3D12_RESOURCE_STATE_RESOLVE_SOURCE, 0x400, 0x2000, 9},
                                       {D3D12_RESOURCE_STATE_RENDER_TARGET, 0x40, 8, 2}};
       for (auto &a : ALL)
         if (a.state == uint32_t(s)) return a;
@@ -296,6 +309,7 @@ template <class X> struct DriverWay {
       const D3D12_INPUT_ELEMENT_DESC &e = desc.InputLayout.pInputElementDescs[i];
       elements.push_back({e.InputSlot, e.AlignedByteOffset, uint32_t(e.Format), uint32_t(e.InputSlotClass), e.InstanceDataStepRate, i});
     }
+    p.samples = desc.SampleDesc.Count;
     p.strip_cut = desc.IBStripCutValue;
     p.layout = x.make(ddi::CreateElementLayout{elements.data(), uint32_t(elements.size())}, t.element_layout_size, t.create_element_layout, t.destroy_element_layout);
     p.vertex = x.shader(static_cast<const unsigned char *>(desc.VS.pShaderBytecode), root, t.create_vertex_shader);

@@ -47,6 +47,9 @@ the real reason.
 `guest_test12.exe` also loses the device on purpose if `lose.dll` stands in for the Vulkan library: in `System32`, rename
 `vulkan-1.dll` to `vulkan-2.dll` and copy `lose.dll` to `vulkan-1.dll`.
 
+Microsoft's runtime refuses `ResolveSubresourceRegion` for a driver without programmable sample positions, which vkd3d-proton does
+not have. The function is written, but no program gets to it. `ResolveSubresource` works.
+
 ## What a real GPU has to show
 
 So far all this ran on llvmpipe only, which forgives more than others may.

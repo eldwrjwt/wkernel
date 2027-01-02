@@ -45,6 +45,10 @@ Options options(ID3D12Device *d) {
   r.heap_tier = o.ResourceHeapTier;
   r.depth_bounds = o2.DepthBoundsTestSupported;
   r.copy_queue_timestamps = o3.CopyQueueTimestampQueriesSupported;
+  // Without these the runtime refuses the call, and the list with it.
+  auto writes = o3.WriteBufferImmediateSupportFlags;
+  r.write_immediate_queues = (writes & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT ? QUEUE_3D : 0) | (writes & D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE ? QUEUE_COMPUTE : 0) |
+                             (writes & D3D12_COMMAND_LIST_SUPPORT_FLAG_COPY ? QUEUE_COPY : 0);
   r.barycentrics = o3.BarycentricsSupported;
   r.barriers = 1; // the only ones that are written. The runtime makes them of the older ones too
   return r;
