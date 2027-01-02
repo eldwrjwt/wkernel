@@ -5,7 +5,7 @@
 //! process calls it, so that nobody else ever waits for it: whoever changes something leaves a note
 //! here and goes on. Without wishes there are neither notes nor the thread.
 use super::{
-    alpc, nsi,
+    alpc, echo, nsi,
     rpc::{Binding, Interface, Parameters},
     token::sid,
 };
@@ -33,6 +33,9 @@ const MOST: usize = 0x1_0000;
 
 /// Whether it was said that a wish is not understood.
 static STRANGE: AtomicBool = AtomicBool::new(false);
+
+/// How many results may wait to be told.
+const MOST_SAID: usize = 256;
 
 /// One table that one program wants to hear of.
 #[derive(Clone, PartialEq, Debug)]
@@ -63,9 +66,9 @@ impl Wish {
             return Err(NOT_SUPPORTED);
         }
         let w = Wish { module, table, client: word(0x38), scope: word(0x30), kinds: word(0x34) };
-        // Services for DHCP and reports have such ones, with 0x20000 for the table. They are kept
-        // like the others, but it is not known what they are for, and nothing is ever told of them.
-        if (module == 0 || w.kinds != 1) && !STRANGE.swap(true, Relaxed) {
+        // Such ones are kept like the others, but it is not known what they are for, and nothing is
+        // ever told of them.
+        if w.kinds != 1 && !STRANGE.swap(true, Relaxed) {
             gap!("network store: nothing is known to tell to {w:x?}");
         }
         Ok((w, long(0x40)))
@@ -85,6 +88,8 @@ struct Note {
     table: u32,
     key: Vec<u8>,
     kind: Kind,
+    /// What is said instead of a row that is kept. It is only said once.
+    says: Option<Vec<u8>>,
 }
 
 /// What is known of the service that registers.
@@ -148,7 +153,7 @@ impl News {
         if self.count.load(Acquire) == 0 {
             return;
         }
-        let n = Note { module, table, key: key.into(), kind };
+        let n = Note { module, table, key: key.into(), kind, says: None };
         let mut s = self.state.lock();
         // One that is not told yet will tell this as well.
         if !s.wants(&n) || s.notes.contains(&n) {
@@ -157,6 +162,27 @@ impl News {
         s.notes.push_back(n);
         drop(s);
         self.bell.ring();
+    }
+    /// Notes something for which no row is kept. It is never told twice, and what is too much is lost.
+    pub fn say(&self, module: u32, table: u32, key: &[u8], what: Vec<u8>) {
+        let n = Note { module, table, key: key.into(), kind: Kind::Changed, says: Some(what) };
+        let mut s = self.state.lock();
+        if !s.wants(&n) {
+            return;
+        }
+        if s.notes.iter().filter(|n| n.says.is_some()).count() >= MOST_SAID
+            && let Some(i) = s.notes.iter().position(|n| n.says.is_some())
+        {
+            s.notes.remove(i);
+            gap!("the service nsi does not listen, so what it was to be told is lost");
+        }
+        s.notes.push_back(n);
+        drop(s);
+        self.bell.ring();
+    }
+    pub fn is_wanted(&self, module: u32, table: u32) -> bool {
+        let n = Note { module, table, key: vec![], kind: Kind::Changed, says: None };
+        self.state.lock().wants(&n)
     }
     /// The next note, and the process to tell it to.
     fn next(&self) -> Option<(u32, Note)> {
@@ -176,17 +202,19 @@ impl News {
         }
     }
 
-    /// A process has ended.
-    pub fn forget(&self, pid: u32) {
+    /// A process has ended. Whether it was the service.
+    pub fn forget(&self, pid: u32) -> bool {
         if self.count.load(Acquire) == 0 {
-            return;
+            return false;
         }
         let mut s = self.state.lock();
         if s.service == pid {
             note!("the service nsi is gone, and with it {} wishes for news", s.wishes.len());
             s.clear(0);
             self.count.store(0, Release);
+            return true;
         }
+        false
     }
 }
 
@@ -214,8 +242,10 @@ fn serve() {
     let mut pause = Duration::ZERO;
     while !thread().dying() {
         let count = news.bell.count();
+        // This may have something to say.
+        let due = echo::expire(Instant::now());
         let Some((service, n)) = news.next() else {
-            news.bell.sleep(count, None);
+            news.bell.sleep(count, due);
             continue;
         };
         let r = tell(&mut binding, service, &n);
@@ -224,17 +254,28 @@ fn serve() {
             pause = Duration::ZERO;
             continue;
         };
+        let asked = binding.is_some();
         binding = None;
         if pause.is_zero() {
             gap!("the service nsi cannot be told of a change in the network: {e:#x}");
         }
-        news.again(service, n);
+        // After a call that failed nobody knows whether it arrived. To look again does no harm.
+        if n.says.is_none() || !asked {
+            news.again(service, n);
+        } else {
+            gap!("an answer to a program was lost on the way to the service nsi");
+        }
         pause = (pause * 2).clamp(Duration::from_secs(1), PATIENCE);
         let until = Instant::now() + pause;
         // New notes do not make it better.
         while !thread().dying() && news.bell.sleep(news.bell.count(), Some(until)) {}
     }
     news.served.store(false, Release);
+}
+
+/// The thread is to see when the next echo is due.
+pub fn look() {
+    kernel().news.bell.ring();
 }
 
 /// Calls the service.
@@ -254,7 +295,7 @@ fn tell(binding: &mut Option<(u32, Binding)>, service: u32, n: &Note) -> Result<
         *binding = Some((service, last?));
     }
     let (_, b) = binding.as_mut().unwrap();
-    let row = nsi::changeable(n.module, n.table, &n.key);
+    let row = n.says.clone().or_else(|| nsi::changeable(n.module, n.table, &n.key));
     let answer = b.call(TELL, &parameters(n, row.as_deref()), until)?;
     match answer.first_chunk().map(|a| u32::from_le_bytes(*a)) {
         Some(0) => Ok(()),
@@ -372,7 +413,7 @@ mod tests {
     }
     #[test]
     fn what_the_service_is_sent() {
-        let n = Note { module: 0xEB00_4A11, table: 1, key: vec![1, 2, 3, 4, 5, 6, 7, 8], kind: Kind::Changed };
+        let n = Note { module: 0xEB00_4A11, table: 1, key: vec![1, 2, 3, 4, 5, 6, 7, 8], kind: Kind::Changed, says: None };
         let p = parameters(&n, None);
         let words: Vec<u32> = p.as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         // The beginning is as in the messages of programs that register for a table.

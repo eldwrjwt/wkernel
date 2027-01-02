@@ -25,6 +25,7 @@ use super::{
     Attributes, Cx,
     adapter::{self, RESOLVER, adapter},
     ancillary,
+    echo,
     filters::{FROM_APP, FROM_NO_APP, LOOPBACK, Place, RAW, WILDCARD},
     io::{self, Call, Device, Io, Request},
     narrow::{self, word},
@@ -54,7 +55,7 @@ pub(super) const INVALID_ADDRESS_COMPONENT: Status = 0xC000_0207;
 const ADDRESS_ALREADY_EXISTS: Status = 0xC000_020A;
 const CONNECTION_RESET: Status = 0xC000_020D;
 const CONNECTION_REFUSED: Status = 0xC000_0236;
-const NETWORK_UNREACHABLE: Status = 0xC000_023C;
+pub const NETWORK_UNREACHABLE: Status = 0xC000_023C;
 const HOST_UNREACHABLE: Status = 0xC000_023D;
 const PORT_UNREACHABLE: Status = 0xC000_023F;
 const INVALID_CONNECTION: Status = 0xC000_0140;
@@ -125,7 +126,7 @@ struct Ask {
 const NOT_YET: i32 = i32::MIN;
 const ALLOWED: i32 = i32::MAX;
 
-fn errno() -> i32 {
+pub fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
@@ -155,7 +156,7 @@ fn host_name(fd: i32, other: bool) -> Result<Vec<u8>> {
     v.truncate(n as usize);
     Ok(v)
 }
-fn checked(r: i32) -> Result<i32> {
+pub fn checked(r: i32) -> Result<i32> {
     if r < 0 { Err(failure(errno())) } else { Ok(r) }
 }
 
@@ -201,7 +202,7 @@ fn address(name: &[u8]) -> &[u8] {
     if within.iter().any(|w| a[..12] == *w) { &a[12..] } else { a }
 }
 /// Whether a host address is on this machine.
-fn near(name: &[u8]) -> bool {
+pub fn near(name: &[u8]) -> bool {
     here(address(name))
 }
 fn here(address: &[u8]) -> bool {
@@ -240,7 +241,7 @@ fn end(name: &[u8]) -> Option<Name> {
 }
 /// Whether guests may not speak to a host address outside: this machine, groups, and what only
 /// the machine itself is to reach, such as the metadata service of its cloud.
-fn barred(name: &[u8]) -> bool {
+pub fn barred(name: &[u8]) -> bool {
     near(name)
         || address(name) == RESOLVER && !resolver(name)
         || match address(name) {
@@ -679,7 +680,7 @@ impl Socket {
             [_, _, p] => p,
         } as u8;
         let flags = flags | if self.kind[1] == libc::SOCK_RAW { RAW } else { 0 };
-        kernel().filters.allow(&Question { place, owner: &self.owner, protocol, near, far, flags })
+        kernel().filters.allow(&Question { place, owner: &self.owner, protocol, near, far, error: None, flags })
     }
     /// Whether it may take an address of the host, or have any free port if that is 0.
     fn may_bind(&self, name: &[u8]) -> Result<()> {
@@ -1429,7 +1430,7 @@ fn other_machine(to: &[u8]) -> std::result::Result<(), i32> {
 }
 
 /// Makes sure that `to` is another machine, and gives a socket of the host's namespace for it.
-fn outside(kind: Option<[i32; 3]>, to: &[u8]) -> Result<Option<OwnedFd>> {
+pub fn outside(kind: Option<[i32; 3]>, to: &[u8]) -> Result<Option<OwnedFd>> {
     let ask = Arc::new(Ask { kind, to: to.to_vec(), answer: AtomicI32::new(NOT_YET), bell: Bell::default() });
     let net = &kernel().net;
     net.asks.lock().push(ask.clone());
@@ -1443,6 +1444,13 @@ fn outside(kind: Option<[i32; 3]>, to: &[u8]) -> Result<Option<OwnedFd>> {
             fd => return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
         };
     }
+}
+
+/// Has the thread that watches sockets look at a descriptor of [`echo`].
+pub fn watch(fd: i32, number: u64, events: i32) -> Result<()> {
+    let mut e = libc::epoll_event { events: events as u32, u64: number };
+    let epoll = kernel().net.epoll.load(Acquire);
+    checked(unsafe { libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, fd, &mut e) }).map(|_| ())
 }
 
 /// Gives the loopback interface the addresses of the adapter, each without its network: what is
@@ -1526,6 +1534,10 @@ pub fn prepare(reach: bool) {
             let n = unsafe { libc::epoll_wait(net.epoll.load(Acquire), all.as_mut_ptr(), 64, -1) };
             for e in &all[..n.max(0) as usize] {
                 let id = e.u64;
+                if id & echo::MARK != 0 {
+                    echo::ready(id);
+                    continue;
+                }
                 let socket = net.all.lock().get(&id).and_then(Weak::upgrade);
                 if let Some(s) = socket {
                     s.go_on();

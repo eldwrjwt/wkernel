@@ -34,6 +34,7 @@ pub mod wmi;
 pub mod claims;
 pub mod cng;
 pub mod counterset;
+pub mod echo;
 pub mod etw;
 pub mod hybrid;
 pub mod job;

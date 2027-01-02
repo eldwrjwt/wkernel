@@ -161,6 +161,8 @@ pub struct Question<'a> {
     pub protocol: u8,
     pub near: Option<End>,
     pub far: Option<End>,
+    /// The kind and the code of an error, if they are known.
+    pub error: Option<(u8, u8)>,
     /// See `filters`.
     pub flags: u64,
 }
@@ -188,6 +190,8 @@ impl Traffic for Question<'_> {
             Field::SystemPort => Some(Value::Number(0)),
             Field::Interface => way(Some(LOOPBACK_INTERFACE), adapter::KIND.into()),
             Field::Luid => way(None, adapter::LUID),
+            Field::Kind => self.error.map(|e| Value::Number(e.0.into())),
+            Field::Code => self.error.map(|e| Value::Number(e.1.into())),
             Field::Tunnel => way(Some(0), 0),
             Field::Profile => {
                 let v6 = self.near.or(self.far).is_some_and(|e| e.v6);
@@ -445,7 +449,7 @@ mod tests {
         let owner = Owner::of(r"\??\C:\A.exe", 8);
         let f = Filters::default();
         let ask = |f: &Filters, place, flags| {
-            f.allow(&Question { place, owner: &owner, protocol: 6, near: None, far: Some(end("10.0.0.1", 9)), flags })
+            f.allow(&Question { place, owner: &owner, protocol: 6, near: None, far: Some(end("10.0.0.1", 9)), error: None, flags })
         };
         let all = |f: &Filters| [ask(f, Place::Accept, 0), ask(f, Place::Accept, LOOPBACK), ask(f, Place::Connect, 0)];
         assert_eq!(all(&f), [false, true, true]);
@@ -465,13 +469,16 @@ mod tests {
     fn what_a_socket_says_of_itself() {
         let owner = Owner::of(r"\??\C:\Windows\A.exe", 8);
         let (near, far) = (Some(end("127.0.0.1", 80)), Some(end("::1", 90)));
-        let q = Question { place: Place::Connect, owner: &owner, protocol: 17, near, far, flags: LOOPBACK };
+        let q = Question { place: Place::Connect, owner: &owner, protocol: 17, near, far, error: None, flags: LOOPBACK };
         let text = "\\device\\harddiskvolume1\\windows\\a.exe\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(q.value(Field::App), Some(Value::Bytes(text)));
         assert_eq!(q.value(Field::Near), Some(Value::Number(0x7F00_0001)));
         assert_eq!((q.value(Field::NearKind), q.value(Field::FarPort)), (Some(Value::Number(1)), Some(Value::Number(90))));
         assert_eq!(q.value(Field::Package), Some(Value::Sid(sid(0, &[0]))));
         assert_eq!(q.value(Field::Interface), Some(Value::Number(24)));
+        assert_eq!([q.value(Field::Kind), q.value(Field::Code)], [None, None]);
+        let e = Question { place: Place::Error, error: Some((3, 1)), ..q };
+        assert_eq!([e.value(Field::Kind), e.value(Field::Code)], [3, 1].map(|n| Some(Value::Number(n))));
         assert_eq!(Question { flags: 0, ..q }.value(Field::Interface), None);
         // Without an adapter there is no way outside, and the one within has no number.
         assert_eq!([Field::Luid, Field::Profile, Field::Epoch].map(|f| q.value(f)), [None, None, None]);

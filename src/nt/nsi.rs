@@ -8,6 +8,7 @@ use super::{
     Blob, Cx, access,
     adapter::{self, Adapter, Limits, adapter},
     afd::{self, LISTENS, Seen},
+    echo,
     narrow,
     news::{self, Kind, Wish},
     sddl,
@@ -38,8 +39,8 @@ const ACTIVE: u32 = 1;
 /// The modules of interfaces and of the two versions of the protocol, by the part of their
 /// identifiers that differs from others'.
 const INTERFACES: u32 = 0xEB00_4A11;
-const VERSION_4: u32 = 0xEB00_4A00;
-const VERSION_6: u32 = 0xEB00_4A01;
+pub const VERSION_4: u32 = 0xEB00_4A00;
+pub const VERSION_6: u32 = 0xEB00_4A01;
 /// And those of who uses them.
 const DATAGRAMS: u32 = 0xEB00_4A02;
 const STREAMS: u32 = 0xEB00_4A03;
@@ -49,6 +50,8 @@ const BEST: u32 = 0;
 /// How the protocol is set up in a compartment, and for all of them, with counts.
 const SETUP: u32 = 2;
 const PROTOCOL: u32 = 6;
+/// Nothing is kept there: to write a row is to ask for an echo.
+pub const ECHOES: u32 = 4;
 const PROTOCOL_INTERFACES: u32 = 7;
 const ADDRESSES: u32 = 10;
 const NEIGHBOURS: u32 = 11;
@@ -422,8 +425,12 @@ fn register(code: u32, b: &[u8]) -> Result<()> {
     news::may_register()?;
     let word = |i: usize| b.as_chunks().0.get(i).map(|w| u64::from_le_bytes(*w)).ok_or(INVALID_PARAMETER);
     let (id, table, me) = (word(1)?, word(2)? as u32, thread().pid);
-    // Some name no module.
-    let module: u32 = if id == 0 { 0 } else { unsafe { read(id + 8) } };
+    // The service itself reads the module once the kernel has taken a wish, so there must be one.
+    // Calls that reach a restarted service in another encoding than it expects have none.
+    if id == 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let module: u32 = unsafe { read(id + 8) };
     if code == DEREGISTER {
         note!("network store: no more news of module {module:x} table {table}");
         return kernel().news.remove(me, module, table, word(3)?);
@@ -460,6 +467,18 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     // A length and a kind come before the identifier.
     let module: u32 = unsafe { read(id + 8) };
     note!("network store {code:#x} module {module:x} table {table}");
+    if let (SET_ROW, VERSION_4 | VERSION_6, ECHOES) = (code, module, table) {
+        /// The other half of the word is what is to be done with the row.
+        const SEND: u64 = 6 << 32 | ACTIVE as u64;
+        const FORGET: u64 = 7 << 32 | ACTIVE as u64;
+        let key = bytes(word(5)?, (word(6)? as u32).min(0x40) as usize);
+        match word(4)? {
+            SEND => echo::send(module == VERSION_6, &key, &bytes(word(7)?, (word(8)? as u32).min(0x100) as usize))?,
+            FORGET => echo::cancel(&key),
+            _ => return Err(NOT_SUPPORTED),
+        }
+        return Ok((SUCCESS, 0));
+    }
     if let SET_PARAMETER | SET_ROW = code {
         // Like the questions; what would be kept for the next start, or makes a new row, is not.
         if word(4)? != ACTIVE.into() {

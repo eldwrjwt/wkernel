@@ -194,7 +194,7 @@ mod tests {
         let mut address = [0; 16];
         address[..4].copy_from_slice(&[10, 0, 0, 1]);
         let near = Some(End { address, v6: false, port: Some(80) });
-        let b = describe(&Question { place: Place::Listen, owner: &owner, protocol: 6, near, far: None, flags: 0 }, false, 0x44);
+        let b = describe(&Question { place: Place::Listen, owner: &owner, protocol: 6, near, far: None, error: None, flags: 0 }, false, 0x44);
         assert_eq!((b.len(), b[0x18], &b[0x30..0x34], b[0x42], b[0x44]), (SIZE, 0x44, &[1, 0, 0, 10][..], 80, 6));
         assert_eq!((&b[0x48..0x4A], b[0x64], &b[0x68..0x6C]), (&[4, 8][..], 29, &b"\\\0d\0"[..]));
     }

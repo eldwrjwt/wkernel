@@ -103,6 +103,9 @@ pub enum Field {
     /// A number that is another one after each change of its medium. Services compare it.
     Epoch,
     Package,
+    /// Of a message that says that something could not be delivered.
+    Kind,
+    Code,
 }
 
 /// The field with a number in a layer; `None` for those of which nothing is known here.
@@ -149,6 +152,8 @@ fn field(layer: u16, number: u16) -> Option<Field> {
         DISCARDED => &[(9, Flags)],
         ERROR_IN => &[
             (7, Luid),
+            (8, Kind),
+            (9, Code),
             (12, Interface),
             (13, Tunnel),
             (14, Luid),
@@ -158,7 +163,7 @@ fn field(layer: u16, number: u16) -> Option<Field> {
             (19, Profile),
             (20, Epoch),
         ],
-        ERROR_OUT => &[(10, Flags)],
+        ERROR_OUT => &[(4, Kind), (10, Flags)],
         _ => &[],
     };
     let first = match v4 {
@@ -319,6 +324,18 @@ impl Filter {
                 None
             }
         }
+        /// A message about an error, of this kind.
+        struct Said(u8);
+        impl Traffic for Said {
+            fn value(&self, field: Field) -> Option<Value> {
+                (field == Field::Kind).then_some(Value::Number(self.0.into()))
+            }
+            fn grants(&self, _: &[u8]) -> Option<bool> {
+                None
+            }
+        }
+        /// All kinds of them, of both versions of the protocol.
+        const ERRORS: [u8; 9] = [1, 2, 3, 4, 5, 11, 12, 100, 137];
         if self.flags & !(LAST_WORD | QUIET) != 0 {
             return false;
         }
@@ -332,6 +349,8 @@ impl Filter {
             ERROR_IN | ASSIGNMENT | LISTEN | ACCEPT | CONNECT => true,
             // Nobody asks there. What comes and goes within the machine must not depend on it;
             // the rest the host drops or answers itself, and guests never see it.
+            // A rule about echoes also comes to the layer of errors, where it can stop nothing.
+            ERROR_OUT if stops && ERRORS.iter().all(|k| self.meant(&Said(*k)) == Some(false)) => true,
             DISCARDED | STREAM | ERROR_OUT | FLOW => !stops || self.meant(&Within) == Some(false),
             _ => false,
         }
@@ -1082,6 +1101,7 @@ mod tests {
         assert_eq!(add(wanted(ERROR_OUT, 1, (1, 1), BLOCK, outside())), Ok(()));
         assert_eq!(add(wanted(ERROR_OUT, 1, (1, 1), BLOCK, vec![])), Err(NOT_SUPPORTED));
         assert_eq!(add(wanted(ERROR_OUT, 1, (1, 1), PERMIT, vec![])), Ok(()));
+        assert_eq!([8, 3].map(|k| add(wanted(ERROR_OUT, 1, (1, 1), BLOCK, vec![(4, 0, 2, number(k))])).is_ok()), [true, false]);
         assert_eq!(add(Wanted { callout: 1, ..wanted(STREAM, 1, (1, 1), CALLOUT, vec![]) }), Ok(()));
         assert_eq!(add(Wanted { callout: 9, ..wanted(STREAM, 1, (1, 1), CALLOUT, vec![]) }), Err(NOT_SUPPORTED));
         assert_eq!(add(wanted(DISCARDED + 2, 1, (1, 1), BLOCK, vec![(9, 8, 3, number(3))])), Ok(()));
