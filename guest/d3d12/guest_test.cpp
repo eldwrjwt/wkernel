@@ -84,6 +84,10 @@ static ID3DBlob *compiled(const char *entry, const char *target) {
   return code;
 }
 
+static HRESULT serialize(const D3D12_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob) {
+  return function<decltype(D3D12SerializeRootSignature)>("d3d12.dll", "D3D12SerializeRootSignature")(desc, D3D_ROOT_SIGNATURE_VERSION_1, blob, nullptr);
+}
+
 // More than the driver can do has to fail where it is asked for, and hurt nothing else.
 static void too_much(Device &x, D3D12_GRAPHICS_PIPELINE_STATE_DESC p) {
   for (UINT count : {2048u, 2049u, 4000u}) {
@@ -103,12 +107,18 @@ static void too_much(Device &x, D3D12_GRAPHICS_PIPELINE_STATE_DESC p) {
     EXPECT(r < 0);
   }
   // What is not written yet cannot be made, and that is all.
-  D3D12_HEAP_DESC alone = {65536, {D3D12_HEAP_TYPE_DEFAULT, {}, {}, 0, 0}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
-  D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, {}, D3D12_RESOURCE_FLAG_NONE};
-  ID3D12Heap *heap = nullptr;
-  ID3D12Resource *placed = nullptr;
-  HRESULT r = x.d->CreateHeap(&alone, IID_PPV_ARGS(&heap));
-  if (r >= 0) r = x.d->CreatePlacedResource(heap, 0, &image, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&placed)), heap->Release();
+  D3D12_ROOT_SIGNATURE_DESC streams = {0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT};
+  ID3DBlob *blob;
+  ID3D12RootSignature *root;
+  DO(serialize(&streams, &blob));
+  DO(x.d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+  D3D12_SO_DECLARATION_ENTRY place = {0, "SV_Position", 0, 0, 4, 0};
+  UINT stride = 16;
+  p.pRootSignature = root, p.PS = {}, p.SampleDesc.Count = 1, p.RasterizerState.ForcedSampleCount = 0;
+  p.StreamOutput = {&place, 1, &stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
+  ID3D12PipelineState *writes = nullptr;
+  HRESULT r = x.d->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&writes));
+  root->Release(), blob->Release();
   printf("something that is not written: %08lx\n", static_cast<unsigned long>(r));
   EXPECT(r < 0);
   D3D12_FEATURE_DATA_D3D12_OPTIONS3 o = {};
@@ -192,10 +202,6 @@ static std::vector<UINT> triangle(IDXGIAdapter *adapter, void (*also)(Device &, 
   return picture;
 }
 
-// The scenes that draw_test has too. Numbers are rounded, so a color may be off by a little.
-static HRESULT serialize(const D3D12_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob) {
-  return function<decltype(D3D12SerializeRootSignature)>("d3d12.dll", "D3D12SerializeRootSignature")(desc, D3D_ROOT_SIGNATURE_VERSION_1, blob, nullptr);
-}
 // The clock of the GPU has to run as the queue says, and the time of its work has to fit into that of the processor.
 static void clock(IDXGIAdapter *adapter) {
   Device x(adapter);
@@ -241,13 +247,14 @@ static void changes(IDXGIAdapter *adapter, bool warp) {
   DO(x.d->GetDeviceRemovedReason());
 }
 
+// The scenes that draw_test has too. Numbers are rounded, so a color may be off by a little.
 static void same_pictures(IDXGIAdapter *first, IDXGIAdapter *warp) {
   using Way = scenes::ApiWay;
   struct {
     const char *name;
     scenes::Picture (*draw)(Way &);
     int most;
-  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"indexed", scenes::indexed<Way>, 1}, {"copies", [](Way &w) { return scenes::copies(w, false); }, 1}, {"queries", [](Way &w) { return scenes::queries(w, false); }, 1}, {"bundles", scenes::bundles<Way>, 1}, {"indirect", scenes::indirect<Way>, 1}, {"compute", scenes::compute<Way>, 1}};
+  } all[] = {{"views", scenes::views<Way>, 1}, {"cubes", scenes::cubes<Way>, 1}, {"depth", scenes::depth<Way>, 1}, {"indexed", scenes::indexed<Way>, 1}, {"copies", [](Way &w) { return scenes::copies(w, false); }, 1}, {"queries", [](Way &w) { return scenes::queries(w, false); }, 1}, {"placed", scenes::placed<Way>, 1}, {"bundles", scenes::bundles<Way>, 1}, {"indirect", scenes::indirect<Way>, 1}, {"compute", scenes::compute<Way>, 1}};
   for (auto &s : all) {
     scenes::Picture pictures[2];
     for (int i = 0; i < 2; i++) {

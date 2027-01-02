@@ -55,6 +55,13 @@ struct ApiWay {
     D3D12_HEAP_PROPERTIES memory = {where, {}, {}, 0, 0};
     return made<ID3D12Resource>("resource", IID_ID3D12Resource, [&](auto... o) { return d->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &desc, state, clear, o...); });
   }
+  ID3D12Heap *memory(D3D12_HEAP_TYPE where, uint64_t size) {
+    D3D12_HEAP_DESC desc = {size, {where, {}, {}, 0, 0}, 0, D3D12_HEAP_FLAG_NONE};
+    return made<ID3D12Heap>("heap", IID_ID3D12Heap, [&](auto... o) { return d->CreateHeap(&desc, o...); });
+  }
+  ID3D12Resource *placed(ID3D12Heap *in, uint64_t at, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES state) {
+    return made<ID3D12Resource>("placed resource", IID_ID3D12Resource, [&](auto... o) { return d->CreatePlacedResource(in, at, &desc, state, nullptr, o...); });
+  }
   void *map(ID3D12Resource *r) {
     void *p;
     return must("map", r->Map(0, nullptr, &p)), p;
@@ -726,6 +733,60 @@ template <class W> Picture queries(W &w, bool apart) {
   if (memcmp(&p[0], COUNTS, sizeof COUNTS) || memcmp(&p[SIDE], VERTICES, sizeof VERTICES))
     printf("FAILED: %u and %u drawn, %u and %u, %u vertices, %u triangles\n", p[0], p[2], p[4], p[6], p[SIDE], p[SIDE + 2]), fflush(stdout), exit(1);
   return p;
+}
+
+// Memory first, and then what is in it: two buffers side by side, two images one after the other at the same place,
+// and two small ones where only small ones may be. A quarter of the picture for each.
+template <class W> Picture placed(W &w) {
+  Stage s(w);
+  constexpr auto TO = D3D12_RESOURCE_STATE_COPY_DEST, FROM = D3D12_RESOURCE_STATE_COPY_SOURCE, TARGET = D3D12_RESOURCE_STATE_RENDER_TARGET;
+  constexpr uint32_t HALF = SIDE / 2;
+  auto image = [](uint32_t width, uint64_t alignment, D3D12_RESOURCE_FLAGS flags) {
+    return D3D12_RESOURCE_DESC{D3D12_RESOURCE_DIMENSION_TEXTURE2D, alignment, width, HALF, 1, 1, FORMAT, {1, 0}, {}, flags};
+  };
+  auto *seen = w.memory(D3D12_HEAP_TYPE_UPLOAD, 4 * 65536), *hidden = w.memory(D3D12_HEAP_TYPE_DEFAULT, 8 * 65536);
+  ID3D12Resource *buffers[2];
+  uint32_t *bytes[2];
+  for (uint32_t i = 0; i < 2; i++) {
+    buffers[i] = w.placed(seen, (i + 1) * 65536, buffer_desc(65536), D3D12_RESOURCE_STATE_GENERIC_READ);
+    bytes[i] = static_cast<uint32_t *>(w.map(buffers[i]));
+  }
+  for (uint32_t i = 0; i < 2; i++)
+    for (uint32_t k = 0; k < 65536 / 4; k++) bytes[i][k] = 0xff000000 | (i ? k * 0x010305 : k * 0x070200 + 0x40) % 0x1000000;
+  for (auto *b : buffers) w.unmap(b);
+  auto *first = w.placed(hidden, 2 * 65536, image(HALF, 0, {}), TO);
+  auto *second = w.placed(hidden, 2 * 65536, image(HALF, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), TARGET);
+  ID3D12Resource *small[] = {w.placed(hidden, 65536 + 4096, image(HALF / 2, 4096, {}), TO), w.placed(hidden, 65536 + 2 * 4096, image(HALF / 2, 4096, {}), TO)};
+
+  auto copy = [&](ID3D12Resource *to, uint32_t x, uint32_t y, ID3D12Resource *from, uint32_t width, bool rows) {
+    D3D12_TEXTURE_COPY_LOCATION a = {}, b = {};
+    a.pResource = to, b.pResource = from;
+    if (rows) b.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, b.PlacedFootprint = {0, {FORMAT, width, HALF, 1, PITCH}};
+    w.l->CopyTextureRegion(&a, x, y, 0, &b, nullptr);
+  };
+  s.begin_drawing();
+  s.barrier({change(s.target, TARGET, TO)});
+  copy(first, 0, 0, buffers[0], HALF, true);
+  for (uint32_t i = 0; i < 2; i++) copy(small[i], 0, 0, buffers[i], HALF / 2, true);
+  s.barrier({change(first, TO, FROM), change(small[0], TO, FROM), change(small[1], TO, FROM)});
+  copy(s.target, 0, 0, first, HALF, false);
+  copy(s.target, HALF, 0, buffers[1], HALF, true);
+  for (uint32_t i = 0; i < 2; i++) copy(s.target, HALF + i * HALF / 2, HALF, small[i], HALF / 2, false);
+
+  D3D12_RESOURCE_BARRIER now_second = {};
+  now_second.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+  s.barrier({now_second});
+  auto *views = w.heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+  auto at = w.cpu(views, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 0);
+  D3D12_RENDER_TARGET_VIEW_DESC view = {FORMAT, D3D12_RTV_DIMENSION_TEXTURE2D, {}};
+  w.d->CreateRenderTargetView(second, &view, at);
+  constexpr float BLUE[] = {0, 0.2f, 1, 1}, YELLOW[] = {1, 1, 0, 1};
+  constexpr D3D12_RECT MIDDLE = {5, 9, 20, 27};
+  w.l->ClearRenderTargetView(at, BLUE, 0, nullptr);
+  w.l->ClearRenderTargetView(at, YELLOW, 1, &MIDDLE);
+  s.barrier({change(second, TARGET, FROM)});
+  copy(s.target, 0, HALF, second, HALF, false);
+  return s.finish(s.target, TO);
 }
 
 // Lists in a list. They have vertices and a place from the one that runs them, which goes on with their indices.

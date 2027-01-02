@@ -193,6 +193,9 @@ struct CreateHeap { // D3D12DDIARG_CREATEHEAP_0001
 // D3D12DDI_MEMORY_POOL and D3D12DDI_CPU_PAGE_PROPERTY.
 constexpr uint32_t POOL_0 = 0, POOL_1 = 1, NOT_AVAILABLE = 0, WRITE_COMBINED = 1, WRITE_BACK = 2;
 
+// What may be in a heap. Observed: always all of it, as the adapter says that heaps are for everything.
+constexpr uint32_t HAS_BUFFERS = 2, HAS_OTHER_IMAGES = 4, HAS_TARGETS = 0x20;
+
 // The place of a resource in another: a heap has one that is as large as itself. Observed.
 struct Placement {
   Resource *resource;

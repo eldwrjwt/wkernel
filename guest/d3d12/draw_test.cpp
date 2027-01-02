@@ -240,6 +240,17 @@ struct Driver {
     return m;
   }
 
+  // In a heap that is there, at a multiple of `alignment`.
+  ddi::Resource *placed(const ddi::CreateResource &r, uint32_t alignment) {
+    ddi::AllocationInfo i;
+    t.resource_allocation_info(d, &r, 1, alignment, 1, &i);
+    if (!i.size || i.size > 65536 || i.alignment > alignment) printf("FAILED: a placed resource of %llu bytes\n", static_cast<unsigned long long>(i.size)), exit(1);
+    auto *m = memory<ddi::Resource>(t.heap_and_resource_sizes(d, nullptr, &r, nullptr).resource);
+    DO(t.create_heap_and_resource(d, nullptr, nullptr, nullptr, &r, nullptr, nullptr, m));
+    all.push_back([=, this] { t.destroy_heap_and_resource(d, nullptr, m), free(m); });
+    return m;
+  }
+
   ddi::RootSignature *root() {
     ddi::RootParameter p = {};
     p.type = ddi::RootParameter::CONSTANTS;
@@ -700,6 +711,7 @@ static int pictures() {
   compare("indexed", [](auto &w) { return scenes::indexed(w); });
   compare("copies", [](auto &w) { return scenes::copies(w, true); });
   compare("queries", [](auto &w) { return scenes::queries(w, std::is_same_v<decltype(w), scenes::ApiWay &>); });
+  compare("placed", [](auto &w) { return scenes::placed(w); });
   compare("bundles", [](auto &w) { return scenes::bundles(w); });
   compare("indirect", [](auto &w) { return scenes::indirect(w); });
   compare("compute", [](auto &w) { return scenes::compute(w); });

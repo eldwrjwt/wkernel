@@ -12,6 +12,7 @@ template <class X> struct DriverWay {
     ddi::Heap *heap;
     ddi::Resource *resource;
     bool buffer;
+    uint64_t at; // in the heap
   };
   static Made *of(ID3D12Resource *r) { return reinterpret_cast<Made *>(r); }
   static ddi::Resource *resource_of(ID3D12Resource *r) { return r ? of(r)->resource : nullptr; }
@@ -166,6 +167,10 @@ template <class X> struct DriverWay {
       // Observed: buffers are said to be written to by ray tracing too.
       constexpr uint32_t BUFFER_SYNC = 0x180D000, BUFFER_ACCESS = 0xC010;
       for (UINT i = 0; i < count; i++) {
+        if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+          all[i].type = ddi::Barrier::GLOBAL, all[i].buffer = {1, 1, 0, 0, nullptr};
+          continue;
+        }
         bool change = b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         ID3D12Resource *r = change ? b[i].Transition.pResource : b[i].UAV.pResource;
         if (!r || of(r)->buffer) {
@@ -244,22 +249,40 @@ template <class X> struct DriverWay {
     x.c.reset(list.l, &with);
     x.defaults(list.l);
   }
-  ID3D12Resource *resource(D3D12_HEAP_TYPE where, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear = nullptr) {
+  static ddi::CreateResource described(const D3D12_RESOURCE_DESC &desc, uint32_t layout) {
     ddi::CreateResource c = {};
     bool buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     c.type = desc.Dimension, c.width = desc.Width, c.height = desc.Height, c.depth_or_slices = desc.DepthOrArraySize, c.mips = desc.MipLevels;
     c.format = desc.Format, c.samples = desc.SampleDesc.Count, c.layout = 1;
     bool target = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     c.flags = ddi::READ_BY_SHADERS | (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ? ddi::DEPTH_STENCIL : 0) | (target ? ddi::RENDER_TARGET : 0) | (buffer || desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ? ddi::UNORDERED : 0);
-    c.barrier_layout = where == D3D12_HEAP_TYPE_UPLOAD ? 31 : List::state(state).layout;
-    auto m = x.resource(c, where == D3D12_HEAP_TYPE_DEFAULT ? ddi::NOT_AVAILABLE : ddi::WRITE_BACK, reinterpret_cast<const ddi::ClearValue *>(clear));
-    auto *made = new Made{m.heap, m.resource, buffer};
+    c.barrier_layout = layout;
+    return c;
+  }
+  static uint32_t layout(D3D12_RESOURCE_STATES s) { return s == D3D12_RESOURCE_STATE_GENERIC_READ ? 31 : List::state(s).layout; }
+  Made *keep(const Made &m) {
+    auto *made = new Made(m);
     x.all.push_back([=] { delete made; });
-    return reinterpret_cast<ID3D12Resource *>(made);
+    return made;
+  }
+  Made *resource(D3D12_HEAP_TYPE where, const ddi::CreateResource &c, const D3D12_CLEAR_VALUE *clear) {
+    auto m = x.resource(c, where == D3D12_HEAP_TYPE_DEFAULT ? ddi::NOT_AVAILABLE : ddi::WRITE_BACK, reinterpret_cast<const ddi::ClearValue *>(clear));
+    return keep({m.heap, m.resource, c.type == D3D12_RESOURCE_DIMENSION_BUFFER, 0});
+  }
+  ID3D12Resource *resource(D3D12_HEAP_TYPE where, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear = nullptr) {
+    return reinterpret_cast<ID3D12Resource *>(resource(where, described(desc, layout(state)), clear));
+  }
+  // The runtime makes a heap with a buffer as large as itself, and names that as the place of what goes into it.
+  ID3D12Heap *memory(D3D12_HEAP_TYPE where, uint64_t size) { return reinterpret_cast<ID3D12Heap *>(resource(where, described(scenes::buffer_desc(size), 0), nullptr)); }
+  ID3D12Resource *placed(ID3D12Heap *in, uint64_t at, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES state) {
+    auto *whole = reinterpret_cast<Made *>(in);
+    ddi::CreateResource c = described(desc, layout(state));
+    c.reuse = {whole->resource, {at}};
+    return reinterpret_cast<ID3D12Resource *>(keep({whole->heap, x.placed(c, desc.Alignment ? uint32_t(desc.Alignment) : 65536), c.type == D3D12_RESOURCE_DIMENSION_BUFFER, at}));
   }
   void *map(ID3D12Resource *r) {
     void *p;
-    return scenes::must("map", x.t.map_heap(x.d, of(r)->heap, &p)), p;
+    return scenes::must("map", x.t.map_heap(x.d, of(r)->heap, &p)), static_cast<char *>(p) + of(r)->at;
   }
   void unmap(ID3D12Resource *r) { x.t.unmap_heap(x.d, of(r)->heap); }
   uint64_t address(ID3D12Resource *r) { return x.t.resource_address(x.d, of(r)->resource); }

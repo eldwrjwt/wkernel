@@ -28,12 +28,14 @@ struct ddi::Resource {
   uint32_t dimension;
   Viewed viewed_as;
   Surface *surface; // not null: a picture for the screen, and `p` is its buffer
+  ID3D12Heap *heap; // not null: others can be placed in it
 
   static Viewed viewed(const Resource *r) { return r ? r->viewed_as : Viewed{}; }
   static ID3D12Resource *of(const Resource *r) { return r ? r->p : nullptr; }
 };
 struct ddi::Heap {
   ID3D12Resource *whole; // the resource that it was made with
+  ID3D12Heap *p;         // null if there is nothing else in it
 };
 struct ddi::DescriptorHeap {
   ID3D12DescriptorHeap *p;
@@ -159,46 +161,84 @@ D3D12_RESOURCE_DESC1 resource_desc(const CreateResource &c) {
   return desc;
 }
 
+// What an image has to ask for to be at a multiple of this, where only small ones may be. 0 if all may.
+uint64_t small_alignment(uint64_t at, uint32_t samples) {
+  uint64_t usual = samples > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  if (at % usual == 0) return 0;
+  return samples > 1 ? D3D12_SMALL_MSAA_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+}
+
 Result create_heap_and_resource(Device *d, const CreateHeap *h, Heap *heap, void *, const CreateResource *c, const ClearValue *clear,
                                 void *session, Resource *r) {
-  if (h) heap->whole = nullptr;
-  if (c) r->p = nullptr, r->surface = nullptr;
-  if (!h || !c) return refuse("memory", "a heap or a resource alone is not written yet", NOT_IMPLEMENTED);
+  if (h) *heap = {nullptr, nullptr};
+  if (c) *r = {nullptr, 0, {}, nullptr, nullptr};
+  if (!c || (!h && !c->reuse.resource)) return refuse("memory", "a heap without a resource, or a resource without memory", INVALID);
   if (session || c->row_major) return refuse("resource", "protected, or with an arrangement of its own", NOT_IMPLEMENTED);
   if (c->flags & ~(RENDER_TARGET | DEPTH_STENCIL | READ_BY_SHADERS | UNORDERED)) return refuse("resource", "flags that we do not know", NOT_IMPLEMENTED);
-  if (h->pool > POOL_1 || h->cpu_page > WRITE_BACK) return refuse("heap", "a kind of memory that we do not know", INVALID);
+  if (h && (h->pool > POOL_1 || h->cpu_page > WRITE_BACK)) return refuse("heap", "a kind of memory that we do not know", INVALID);
   if (c->cast_count && !c->cast_formats) return refuse("resource", "formats are missing", INVALID);
   constexpr D3D12_CPU_PAGE_PROPERTY PAGES[] = {D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
                                                D3D12_CPU_PAGE_PROPERTY_WRITE_BACK};
-  D3D12_HEAP_PROPERTIES memory = {D3D12_HEAP_TYPE_CUSTOM, PAGES[h->cpu_page], h->pool == POOL_0 ? D3D12_MEMORY_POOL_L0 : D3D12_MEMORY_POOL_L1,
-                                  h->creation_node, h->visible_nodes};
   bool buffer = c->type == D3D12_RESOURCE_DIMENSION_BUFFER;
   D3D12_RESOURCE_DESC1 desc = resource_desc(*c);
   // A buffer has no layout, but the interface gives it one from the state that the program named.
   D3D12_BARRIER_LAYOUT layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
   if (!buffer && !barrier_layout(c->barrier_layout, layout)) return refuse("resource", "a layout that we do not know", INVALID);
   static_assert(sizeof(ClearValue) == sizeof(D3D12_CLEAR_VALUE) && sizeof(DXGI_FORMAT) == sizeof(uint32_t));
-  Result result = d->p->CreateCommittedResource3(&memory, D3D12_HEAP_FLAG_NONE, &desc, layout, buffer ? nullptr : reinterpret_cast<const D3D12_CLEAR_VALUE *>(clear),
-                                                 nullptr, c->cast_count, reinterpret_cast<const DXGI_FORMAT *>(c->cast_formats), IID_ID3D12Resource, address(&r->p));
-  if (result < 0) return say("resource", result);
+  auto *color = buffer ? nullptr : reinterpret_cast<const D3D12_CLEAR_VALUE *>(clear);
+  auto *casts = reinterpret_cast<const DXGI_FORMAT *>(c->cast_formats);
+  ID3D12Heap *in = nullptr;
+  uint64_t offset = 0;
+  if (!h) {
+    in = c->reuse.resource->heap, offset = c->reuse.offset;
+    if (!in) return refuse("resource", "its place is not in a heap", INVALID);
+    if (!buffer) desc.Alignment = small_alignment(offset, c->samples);
+  }
+  Result result = OK;
+  if (h) {
+    D3D12_HEAP_DESC all = {};
+    all.SizeInBytes = h->size, all.Alignment = h->alignment;
+    all.Properties = {D3D12_HEAP_TYPE_CUSTOM, PAGES[h->cpu_page], h->pool == POOL_0 ? D3D12_MEMORY_POOL_L0 : D3D12_MEMORY_POOL_L1, h->creation_node, h->visible_nodes};
+    // Observed: the runtime gives a heap a buffer as large as itself, and says nothing of its state. A buffer of a
+    // program's that has none either becomes a heap as well, which does no harm.
+    if (buffer && !c->barrier_layout && c->width == h->size) {
+      all.Flags = D3D12_HEAP_FLAGS((h->flags & HAS_BUFFERS ? 0 : D3D12_HEAP_FLAG_DENY_BUFFERS) | (h->flags & HAS_OTHER_IMAGES ? 0 : D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES) |
+                                   (h->flags & HAS_TARGETS ? 0 : D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES));
+      result = d->p->CreateHeap(&all, IID_ID3D12Heap, address(&heap->p));
+      if (result < 0) return say("heap", result);
+      in = r->heap = heap->p;
+    } else {
+      result = d->p->CreateCommittedResource3(&all.Properties, D3D12_HEAP_FLAG_NONE, &desc, layout, color, nullptr, c->cast_count, casts, IID_ID3D12Resource, address(&r->p));
+    }
+  }
+  if (in) {
+    ID3D12Device10 *more;
+    result = d->p->QueryInterface(IID_ID3D12Device10, address(&more));
+    if (result >= 0) result = more->CreatePlacedResource2(in, offset, &desc, layout, color, c->cast_count, casts, IID_ID3D12Resource, address(&r->p)), more->Release();
+  }
+  if (result < 0) {
+    if (h && heap->p) heap->p->Release(), heap->p = nullptr;
+    return say("resource", result);
+  }
   r->dimension = c->type;
   uint32_t slices = c->type == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : c->depth_or_slices;
   r->viewed_as = {c->samples > 1, slices > 1, slices > 6};
-  heap->whole = r->p;
+  if (h) heap->whole = r->p;
   return OK;
 }
 HeapAndResourceSizes heap_and_resource_sizes(Device *, const CreateHeap *, const CreateResource *, void *) { return {sizeof(Heap), sizeof(Resource)}; }
 Result open_heap_and_resource(Device *d, const OpenHeap *o, Heap *heap, void *runtime, void *session, Resource *r) {
-  if (heap) heap->whole = nullptr;
+  if (heap) *heap = {nullptr, nullptr};
   if (!r || session) return refuse("opened resource", "a heap alone, or protected", NOT_IMPLEMENTED);
-  *r = {nullptr, D3D12_RESOURCE_DIMENSION_TEXTURE2D, {}, nullptr};
+  *r = {nullptr, D3D12_RESOURCE_DIMENSION_TEXTURE2D, {}, nullptr, nullptr};
   Result result = open_surface(d->p, d->with, o, runtime, &r->surface);
   if (r->surface) r->p = r->surface->buffer;
   return result;
 }
-void destroy_heap_and_resource(Device *d, Heap *, Resource *r) {
+void destroy_heap_and_resource(Device *d, Heap *h, Resource *r) {
   if (r && r->surface) return close_surface(d->with, r->surface);
   if (r && r->p) r->p->Release();
+  if (h && h->p) h->p->Release();
 }
 Result map_heap(Device *, Heap *h, void **out) { return h->whole ? say("map", h->whole->Map(0, nullptr, out)) : INVALID; }
 void unmap_heap(Device *, Heap *h) {
@@ -221,7 +261,9 @@ void fill_allocation(Device *d, const D3D12_RESOURCE_DESC1 &desc, uint32_t align
   memset(i->planes_change_swizzle, 0xff, sizeof i->planes_change_swizzle);
 }
 void resource_allocation_info(Device *d, const CreateResource *c, uint32_t, uint32_t alignment, uint32_t, AllocationInfo *i) {
-  fill_allocation(d, resource_desc(*c), alignment, i);
+  auto desc = resource_desc(*c);
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) desc.Alignment = small_alignment(alignment, c->samples);
+  fill_allocation(d, desc, alignment, i);
 }
 void existing_resource_allocation_info(Device *d, Resource *r, AllocationInfo *i) {
   ID3D12Resource2 *more;
