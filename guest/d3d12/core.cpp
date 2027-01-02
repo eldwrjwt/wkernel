@@ -42,10 +42,9 @@ struct ddi::CommandQueue {
 };
 struct ddi::Fence {}; // the kernel has it, and the runtime asks that
 struct ddi::CommandPool {
-  ID3D12CommandAllocator *p; // null until a recorder uses it: only that says for which queues
+  ID3D12CommandAllocator *p; // null until a list uses it: only that says for which queues
 };
 struct ddi::CommandRecorder {
-  D3D12_COMMAND_LIST_TYPE type;
   CommandPool *pool;
 };
 struct ddi::CommandList {
@@ -361,16 +360,9 @@ void reset_command_pool(Device *d, CommandPool *p) {
   Result r = p->p ? say("command pool", p->p->Reset()) : OK;
   if (r < 0) d->fail(r);
 }
-Result create_command_recorder(Device *, const CreateCommandRecorder *c, CommandRecorder *r) {
-  *r = {list_type(c->queue_flags), nullptr};
-  return OK;
-}
-void set_command_pool(Device *d, CommandRecorder *r, CommandPool *p) {
-  r->pool = p;
-  if (!p || p->p) return;
-  Result result = say("command pool", d->p->CreateCommandAllocator(r->type, IID_ID3D12CommandAllocator, address(&p->p)));
-  if (result < 0) d->fail(result);
-}
+// Its queues do not matter. Observed: one for all of them records a list that only copies.
+Result create_command_recorder(Device *, const CreateCommandRecorder *, CommandRecorder *r) { return *r = {nullptr}, OK; }
+void set_command_pool(Device *, CommandRecorder *r, CommandPool *p) { r->pool = p; }
 
 Result create_command_list(Device *d, const CreateCommandList *c, CommandList *l, void *runtime) {
   *l = {nullptr, d, runtime, OK};
@@ -388,7 +380,9 @@ void fail(CommandList *l, const char *what, const char *why, Result r) {
 void reset(CommandList *l, const ResetCommandList *c) {
   l->failed = OK;
   CommandPool *pool = c->recorder ? c->recorder->pool : nullptr;
-  Result r = pool && pool->p ? l->p->Reset(pool->p, nullptr) : INVALID;
+  Result r = pool ? OK : INVALID;
+  if (pool && !pool->p) r = l->device->p->CreateCommandAllocator(l->p->GetType(), IID_ID3D12CommandAllocator, address(&pool->p));
+  if (r >= 0) r = l->p->Reset(pool->p, nullptr);
   if (r < 0) fail(l, "command list", "cannot start", r);
 }
 void close(CommandList *l) {
