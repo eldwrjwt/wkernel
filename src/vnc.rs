@@ -811,6 +811,8 @@ mod tests {
         assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
         // It is in use, and later only left behind.
         assert!(socket(path).is_err());
+        // A process that another test has just started may have it as well for a moment.
+        unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&l), libc::SHUT_RDWR) };
         drop(l);
         drop(socket(path).unwrap());
         std::fs::remove_file(path).unwrap();
