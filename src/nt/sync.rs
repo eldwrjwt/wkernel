@@ -36,14 +36,9 @@ pub fn create(cx: &Cx, object: Object) -> Result<Status> {
     let name = a.full()?;
     if let Some(n) = &name {
         note!("name {n}");
-        if a.flags & Attributes::OPENIF == 0 && ob::exists(n) {
-            return Err(OBJECT_NAME_COLLISION);
-        }
     }
-    let (h, existed) = ob::create_as(object, name.clone(), cx.d(1), a.handle() | a.flags & 0x10)?;
-    if !existed {
-        super::security::assign(h, &a, name.as_deref())?;
-    }
+    let new = if a.flags & Attributes::OPENIF == 0 { ob::NEW } else { 0 };
+    let (h, existed) = ob::create_with(object, name, cx.d(1), a.handle() | a.flags & 0x10 | new, a.descriptor())?;
     cx.put(0, h);
     Ok(if existed { OBJECT_NAME_EXISTS } else { SUCCESS })
 }
@@ -52,7 +47,7 @@ pub fn open(cx: &mut Cx, kind: &str) -> Result<Status> {
     let a = Attributes::read(cx.a(2));
     let name = a.full()?.ok_or(OBJECT_NAME_INVALID)?;
     note!("name {name}");
-    cx.put(0, ob::open(&name, cx.d(1), a.handle(), Some(kind))?);
+    cx.put(0, ob::open_from(a.base(&name), &name, cx.d(1), a.handle(), Some(kind))?);
     Ok(SUCCESS)
 }
 

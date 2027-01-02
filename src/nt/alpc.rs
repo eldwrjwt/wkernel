@@ -12,6 +12,7 @@ use super::{
     Attributes, Blob, Cx, Handler, put, reply,
     sync::deadline,
     message::{self, Form, HEADER, Raw},
+    rights, security,
     token::{Token, effective},
     ustr,
 };
@@ -186,7 +187,9 @@ fn security_context(a: u64) -> Arc<Token> {
 }
 /// A token for a thread that takes the place of who has `token`, with no more than `level`.
 fn acting(token: &Arc<Token>, level: u32) -> Arc<Token> {
-    if token.kind == 2 && token.level <= level { token.clone() } else { token.copy(2, level).into() }
+    // One with a descriptor of its own is not for others.
+    let fits = token.kind == 2 && token.level <= level && token.security.lock().is_none();
+    if fits { token.clone() } else { token.copy(2, level).into() }
 }
 
 #[derive(Clone)]
@@ -477,7 +480,7 @@ fn join(server: &Arc<Port>, client: &Arc<Port>) -> Result<()> {
         return Ok(());
     }
     let back = Port::new(0x200, None);
-    let (m, _) = connect(&back, r"\SeLsaCommandPort", vec![0; 0x18], Cargo::default(), false, None)?;
+    let (m, _) = connect(&back, r"\SeLsaCommandPort", true, vec![0; 0x18], Cargo::default(), false, None)?;
     note!("the reference monitor asks for a connection, message {}", m.id);
     // Ends only know each other weakly, and these have no handles.
     kernel::kernel().ports.lock().extend([own, back]);
@@ -593,13 +596,9 @@ fn port(h: u64) -> Result<Arc<Port>> {
 }
 
 /// A handle for a port of the calling process.
-fn publish(p: &Arc<Port>, name: Option<String>, access: u32, flags: u32) -> Result<u64> {
-    if let Some(n) = &name
-        && ob::exists(n)
-    {
-        return Err(OBJECT_NAME_COLLISION);
-    }
-    let (h, _) = ob::create_as(Object::Port(p.clone()), name, access, flags)?;
+fn publish(p: &Arc<Port>, name: Option<String>, flags: u32, given: Option<security::Descriptor>) -> Result<u64> {
+    const ALL: u32 = 0x1F_0001;
+    let (h, _) = ob::create_with(Object::Port(p.clone()), name, ALL, flags | ob::NEW, given)?;
     let id = tables().find(h, 0)?;
     p.id.store(u64::from(id.0) + 1, Release);
     Ok(h)
@@ -620,9 +619,7 @@ fn create(oa: u64, max: u64, attrs: u64) -> Result<u64> {
     note!("port {name:?} messages of {max:#x}");
     let p = Port::new(max as usize, None);
     p.set(attrs);
-    let h = publish(&p, name.clone(), 0x1F_0001, a.handle())?;
-    super::security::assign(h, &a, name.as_deref())?;
-    Ok(h)
+    publish(&p, name, a.handle(), a.descriptor())
 }
 
 /// Where an attribute is in ALPC_MESSAGE_ATTRIBUTES, if there is room for it.
@@ -1056,17 +1053,22 @@ fn transact(cx: &mut Cx) -> Result<Status> {
     Ok(SUCCESS)
 }
 
-/// Connects `p` to a named port. Returns the request, which is answered or will be.
-fn connect(p: &Arc<Port>, name: &str, data: Vec<u8>, c: Cargo, wait: bool, until: Option<Instant>) -> Result<(Arc<Message>, Option<Answer>)> {
+/// Connects `p` to a named port. Returns the request, which is answered or will be. The caller must
+/// be one who may, unless it is for the kernel's `own`.
+fn connect(p: &Arc<Port>, name: &str, own: bool, data: Vec<u8>, c: Cargo, wait: bool, until: Option<Instant>) -> Result<(Arc<Message>, Option<Answer>)> {
     note!("connect to {name}");
     let server = {
         let mut t = tables();
         let path = t.follow(name, true);
-        let id = t.lookup(&path).ok_or(OBJECT_NAME_NOT_FOUND)?;
-        match t.object(id) {
-            Object::Port(p) => p.clone(),
-            _ => return Err(OBJECT_TYPE_MISMATCH),
+        if !own {
+            security::pass(&mut t, &path, "", None)?;
         }
+        let id = t.lookup(&path).ok_or(OBJECT_NAME_NOT_FOUND)?;
+        let Object::Port(p) = t.object(id).clone() else { return Err(OBJECT_TYPE_MISMATCH) };
+        if !own {
+            security::admit(&mut t, id, rights::port::CONNECT)?;
+        }
+        p
     };
     let kind = CONNECTION_REQUEST | CONTINUATION;
     if server.kernel.is_some() {
@@ -1113,7 +1115,7 @@ fn accept(cx: &mut Cx, server: &Arc<Port>, form: Form, request: u64, context: Op
     p.fetches.store(server.fetches.load(Acquire), Release);
     p.context.store(context.unwrap_or(0), Release);
     link(&p, &m.port)?;
-    let h = publish(&p, None, 0x1F_0001, 0)?;
+    let h = publish(&p, None, 0, None)?;
     if context.is_none() {
         p.context.store(h, Release);
     }
@@ -1142,14 +1144,14 @@ fn alpc_connect(cx: &mut Cx, name: String, attrs: u64) -> Result<Status> {
     p.set(attrs);
     p.quiet.store(attrs == 0 || unsafe { vm::read::<u32>(attrs) } & TAKES_REQUESTS == 0, Release);
     p.state.lock().client = Client::new(if attrs == 0 { 0 } else { attrs + 4 });
-    let (m, a) = connect(&p, &name, data, c, wait, until)?;
+    let (m, a) = connect(&p, &name, false, data, c, wait, until)?;
     if let Some(a) = a {
         let n = message::write(msg, form, room.filter(|_| msg != 0), m.id, a.kind, a.from, &a.data)?;
         if wide { put(psize, n) } else { put(psize, n as u32) }
         deliver(back.at(), &p, (0, m.context, m.id, a.number), None, vec![], None)?;
         back.give();
     }
-    cx.put(0, publish(&p, None, 0x1F_0001, super::Attributes::read(cx.a(2)).handle())?);
+    cx.put(0, publish(&p, None, super::Attributes::read(cx.a(2)).handle(), None)?);
     Ok(SUCCESS)
 }
 
@@ -1178,7 +1180,7 @@ fn lpc_connect(cx: &mut Cx, server_view: usize) -> Result<Status> {
         put(sv + 8, [0u64, 0]);
     }
     p.state.lock().client = Client::new(cx.a(2));
-    let (m, a) = connect(&p, &name, data, c, true, None)?;
+    let (m, a) = connect(&p, &name, false, data, c, true, None)?;
     if cv != 0 {
         put(cv + 0x20, [base, m.remote.load(Acquire)]);
     }
@@ -1189,7 +1191,7 @@ fn lpc_connect(cx: &mut Cx, server_view: usize) -> Result<Status> {
     }
     put(plen, n as u32);
     put(pmax, 0x148u32);
-    cx.put(0, publish(&p, None, 0x1F_0001, 0)?);
+    cx.put(0, publish(&p, None, 0, None)?);
     Ok(SUCCESS)
 }
 

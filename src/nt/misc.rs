@@ -199,10 +199,8 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtCreatePrivateNamespace", |cx| {
         let path = private(cx, 3);
-        if ob::exists(&path) {
-            return Err(OBJECT_NAME_COLLISION);
-        }
-        let (h, _) = ob::create(Object::Directory { path: path.clone() }, Some(path), cx.d(1));
+        let a = Attributes::read(cx.a(2));
+        let (h, _) = ob::create_with(Object::Directory { path: path.clone() }, Some(path), cx.d(1), ob::NEW, a.descriptor())?;
         cx.put(0, h);
         Ok(SUCCESS)
     }),
@@ -371,7 +369,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         if t.lookup(&name).is_some() {
             return Err(IMAGE_ALREADY_LOADED);
         }
-        t.add(Object::Opaque("Driver"), Some(&name));
+        t.found(Object::Opaque("Driver"), &name);
         drop(t);
         Ok(crate::km::run_driver(&key))
     }),
@@ -393,13 +391,14 @@ pub const TABLE: &[(&str, Handler)] = &[
 
 
 /// Private namespaces are directories that are found by their boundary, not by a name.
+pub const PRIVATE: &str = r"\Private\";
 fn private(cx: &Cx, at: usize) -> String {
     let b = cx.a(at);
     // OBJECT_BOUNDARY_DESCRIPTOR: version, number of items, total size.
     let n = unsafe { vm::read::<u32>(b + 8) } as usize;
     let bytes = unsafe { vm::slice(b, n) };
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!(r"\Private\{hex}")
+    format!("{PRIVATE}{hex}")
 }
 
 fn make_directory(cx: &mut Cx) -> Result<Status> {

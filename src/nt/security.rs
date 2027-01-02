@@ -1,7 +1,7 @@
 //! Security descriptors of objects: what they were made with, what they inherit from the
 //! directory they are in, and what is asked and set later.
 use super::{
-    Attributes, Blob, Cx, Handler, rights,
+    Blob, Cx, Handler, rights,
     access::{MAXIMUM_ALLOWED, Mapping, specific},
     reply,
     token::{Sid, Token, effective, read_sid, sid},
@@ -26,6 +26,13 @@ const CONTAINER_INHERIT: u8 = 2;
 const NO_PROPAGATE: u8 = 4;
 const INHERIT_ONLY: u8 = 8;
 const INHERITED: u8 = 0x10;
+
+// Control bits: inheritance is not to touch a list, or has made it. For a DACL the latter stays only
+// where it is asked for, and not in what is given to something new.
+const PROTECTED: u16 = 0x3000;
+const DACL_INHERIT_ASKED: u16 = 0x100;
+const DACL_INHERITED: u16 = 0x400;
+const SACL_INHERITED: u16 = 0x800;
 
 /// The parts of a security descriptor; an ACL without bytes is a null one.
 #[derive(Clone, Default)]
@@ -132,10 +139,11 @@ pub fn spelled(kind: &str, access: u32) -> u32 {
     };
     implied.iter().filter(|(more, _)| a & more != 0).fold(a, |a, (_, less)| a | less)
 }
-/// Replaces the generic rights in an entry.
+/// Replaces the generic rights in an entry, and leaves out what the kind does not have.
 fn map(body: &mut [u8], kind: &str) {
     let Some(m) = body.first_chunk_mut::<4>() else { return };
-    let mapped = specific(u32::from_le_bytes(*m), &mapping(kind));
+    let map = mapping(kind);
+    let mapped = specific(u32::from_le_bytes(*m), &map) & map[3];
     *m = mapped.to_le_bytes();
 }
 
@@ -188,9 +196,21 @@ impl Descriptor {
         b.0
     }
 
-    /// The entries of this DACL that go to something made inside of the object.
+    /// The control bits that stay when it is set for an object.
+    fn keeps(&self) -> u16 {
+        let asked = self.control & DACL_INHERIT_ASKED != 0;
+        self.control & (PROTECTED | if asked { DACL_INHERITED } else { 0 })
+    }
+
+    fn has_sacl(&self) -> bool {
+        self.sacl.as_ref().is_some_and(|s| !entries(s).is_empty())
+    }
+
+    /// The entries of this DACL that go to something made inside of the object. They are marked as
+    /// such if its own are.
     fn inherited(&self, container: bool, kind: &str, owner: &Sid, group: &Sid) -> Option<Vec<u8>> {
         let dacl = self.dacl.as_ref()?;
+        let mark = if self.control & DACL_INHERITED != 0 { INHERITED } else { 0 };
         let mut out = vec![];
         for (ace, flags, body) in entries(dacl) {
             let keep = flags & (OBJECT_INHERIT | CONTAINER_INHERIT);
@@ -204,19 +224,20 @@ impl Descriptor {
                         b.extend(real);
                     }
                 }
-                out.push((ace, INHERITED, b));
+                out.push((ace, mark, b));
             }
             // What is made inside of a container in turn gets the entry as it was.
             if container && keep != 0 && flags & NO_PROPAGATE == 0 {
-                out.push((ace, keep | INHERIT_ONLY | INHERITED, body.to_vec()));
+                out.push((ace, keep | INHERIT_ONLY | mark, body.to_vec()));
             }
         }
         (!out.is_empty()).then(|| acl(dacl[0], &out))
     }
 }
 
-/// The label of something that `token` makes, if it gets one by itself. Processes, threads and tokens
-/// always do, that of `level`, and the first two are not to be read from below either.
+/// The label of something that `token` makes, if it gets one by itself. Processes, threads, tokens and
+/// jobs always do. The first two have that of who they are, `level`, and are not to be read from below
+/// either.
 fn label(kind: &str, token: &Token, level: u32) -> Option<Vec<u8>> {
     const MEDIUM: u32 = 0x2000;
     const LABEL: u8 = 0x11;
@@ -225,16 +246,35 @@ fn label(kind: &str, token: &Token, level: u32) -> Option<Vec<u8>> {
     let own = token.state.lock().integrity;
     let (level, policy) = match kind {
         "Process" | "Thread" => (level, NO_WRITE_UP | NO_READ_UP),
-        "Token" => (level, NO_WRITE_UP),
-        _ if own < MEDIUM => (own, NO_WRITE_UP),
+        "Token" => (own, NO_WRITE_UP),
+        _ if own < MEDIUM || kind == "Job" => (own, NO_WRITE_UP),
         _ => return None,
     };
     Some(acl(2, &[(LABEL, 0, Blob::default().d(policy).0.into_iter().chain(sid(16, &[level])).collect())]))
 }
 
+/// A list with the rights that the kind has. Where an entry is only inherited it stays as it is.
+fn mapped(list: &[u8], kind: &str) -> Vec<u8> {
+    if list.is_empty() {
+        return vec![];
+    }
+    let all = entries(list).into_iter().map(|(ace, flags, body)| {
+        let mut b = body.to_vec();
+        if flags & INHERIT_ONLY == 0 {
+            map(&mut b, kind);
+        }
+        (ace, flags, b)
+    });
+    acl(list[0], &all.collect::<Vec<_>>())
+}
+
 /// The descriptor of something new: `d` is what its maker gave, `parent` what the directory has
 /// that it is in.
 fn complete(mut d: Descriptor, kind: &str, parent: Option<&Descriptor>, token: &Token, level: u32) -> Descriptor {
+    d.control &= PROTECTED;
+    if d.has_sacl() || parent.is_some_and(Descriptor::has_sacl) || matches!(kind, "Process" | "Thread" | "Token" | "Job") {
+        d.control |= SACL_INHERITED;
+    }
     if !d.sacl.as_ref().is_some_and(|s| entries(s).iter().any(|e| e.0 == 0x11))
         && let Some(l) = label(kind, token, level)
     {
@@ -253,22 +293,21 @@ fn complete(mut d: Descriptor, kind: &str, parent: Option<&Descriptor>, token: &
     if d.group.is_empty() {
         d.group = s.group.clone();
     }
-    // Generic rights stand for those of the kind, but not where they are only inherited.
-    let mapped = |l: &[u8]| {
-        let all = entries(l).into_iter().map(|(ace, flags, body)| {
-            let mut b = body.to_vec();
-            if flags & INHERIT_ONLY == 0 {
-                map(&mut b, kind);
-            }
-            (ace, flags, b)
-        });
-        acl(l[0], &all.collect::<Vec<_>>())
+    let mapped = |l: &[u8]| mapped(l, kind);
+    let list = match (&d.dacl, parent.and_then(|p| p.inherited(kind == "Directory", kind, &d.owner, &d.group))) {
+        (Some(l), _) => mapped(l),
+        (None, Some(more)) => {
+            d.control |= parent.map_or(0, |p| p.control & DACL_INHERITED);
+            more
+        }
+        (None, None) => {
+            let (own, admins) = (mapped(&s.dacl), sid(5, &[32, 544]));
+            let named = entries(&own).iter().any(|e| e.2[4..] == admins);
+            // Administrators can always look at a token.
+            if kind == "Token" && !named { with(&own, &admins, rights::token::QUERY) } else { own }
+        }
     };
-    d.dacl = Some(match &d.dacl {
-        Some(l) if l.is_empty() => vec![],
-        Some(l) => mapped(l),
-        None => parent.and_then(|p| p.inherited(kind == "Directory", kind, &d.owner, &d.group)).unwrap_or_else(|| mapped(&s.dacl)),
-    });
+    d.dacl = Some(list);
     d
 }
 
@@ -279,36 +318,112 @@ pub fn of_subject(kind: &str, given: u64, token: &Token, level: u32) -> Arc<Desc
     complete(d, kind, None, token, level).into()
 }
 
-/// Gives a new object its descriptor, from the attributes it is made with or the directory it
-/// is in. Without either it has none, which stands for the defaults of a token.
-pub fn assign(handle: u64, a: &Attributes, name: Option<&str>) -> Result<()> {
-    let mut t = tables();
-    let id = t.handle(crate::ob::holder(), handle)?.id;
-    let parent = name
-        .and_then(|n| n.rsplit_once('\\'))
-        .and_then(|(p, _)| t.lookup(&t.follow(if p.is_empty() { r"\" } else { p }, true)))
-        .and_then(|p| t.security(p).clone());
-    if a.security == 0 && parent.is_none() {
-        return Ok(());
+/// The descriptor of a new object of the caller's: with a name it always has one, from who made it,
+/// from the directory it is in, or as his token says. Without either it restricts nobody.
+pub fn of_object(t: &mut Tables, kind: &str, name: Option<&str>, given: Option<Descriptor>) -> Option<Arc<Descriptor>> {
+    let parent = name.and_then(|n| directory(t, n)).and_then(|p| t.security(p).clone());
+    if name.is_none() && given.is_none() {
+        return None;
     }
-    let kind = t.object(id).kind();
-    let d = if a.security == 0 { Descriptor::default() } else { unsafe { Descriptor::read(a.security) } };
-    let d = complete(d, kind, parent.as_deref(), &effective(), 0);
-    *t.security(id) = Some(Arc::new(d));
-    Ok(())
+    Some(complete(given.unwrap_or_default(), kind, parent.as_deref(), &effective(), 0).into())
+}
+
+/// The descriptor of a named object that the kernel makes itself.
+pub fn of_kernel(path: &str, kind: &str) -> Arc<Descriptor> {
+    const ALL: u32 = 1 << 28;
+    const SEE: u32 = 1 << 31 | 1 << 29;
+    const TRAVERSE: u32 = rights::directory::TRAVERSE;
+    let (everyone, restricted, system, admins) = (sid(1, &[0]), sid(5, &[12]), sid(5, &[18]), sid(5, &[32, 544]));
+    // ALL APPLICATION PACKAGES, and those that have less.
+    let (apps, lesser_apps, creator) = (sid(15, &[2, 1]), sid(15, &[2, 2]), sid(3, &[0]));
+    let inherit = OBJECT_INHERIT | CONTAINER_INHERIT | INHERIT_ONLY;
+    let list: Vec<(u8, u32, Sid)> = match path {
+        r"\Security" => vec![(0, ALL, system), (0, SEE, admins), (0, TRAVERSE, everyone)],
+        r"\??" | r"\GLOBAL??" => vec![
+            (0, SEE, everyone.clone()),
+            (0, ALL, system.clone()),
+            (inherit, 1 << 29, everyone),
+            (inherit, ALL, admins),
+            (inherit, ALL, system),
+            (inherit, ALL, creator),
+        ],
+        // The service that starts the hosts of user-mode drivers has its own SID.
+        r"\UMDFCommunicationPorts" => {
+            let hosts = sid(5, &[80, 2652678385, 582572993, 1835434367, 1344795993, 749280709]);
+            vec![(0, ALL, system), (0, ALL, hosts)]
+        }
+        r"\KernelObjects" | r"\Callback" => vec![(0, SEE, everyone), (0, ALL, system), (0, ALL, admins)],
+        r"\KernelObjects\SuperfetchScenarioNotify" | r"\KernelObjects\SuperfetchParametersChanged" => {
+            vec![(0, ALL, admins), (0, ALL, system)]
+        }
+        p if p.starts_with(r"\KernelObjects\") => {
+            vec![(0, SEE, everyone), (0, ALL, admins), (0, ALL, system), (0, SEE, apps), (0, SEE, lesser_apps)]
+        }
+        p if p.starts_with(r"\KnownDlls") => {
+            vec![(0, ALL, admins), (0, SEE, everyone), (0, SEE, apps), (0, SEE, restricted), (0, SEE, lesser_apps)]
+        }
+        r"\" | r"\ArcName" | r"\Device" | r"\DriverStore" | r"\DriverStore\Nodes" => {
+            vec![(0, SEE, everyone), (0, ALL, system), (0, ALL, admins), (0, SEE, restricted)]
+        }
+        _ if kind == "SymbolicLink" => {
+            vec![(0, SEE, everyone), (0, ALL, system), (0, ALL, admins), (0, SEE, restricted)]
+        }
+        // As the token of the system says.
+        _ => vec![],
+    };
+    let entries: Vec<_> = list.iter().map(|(f, mask, who)| (0, *f, Blob::default().d(*mask).0.into_iter().chain(who.iter().copied()).collect())).collect();
+    let dacl = (!entries.is_empty()).then(|| acl(2, &entries));
+    complete(Descriptor { dacl, ..Default::default() }, kind, None, &Token::system(), 0).into()
+}
+
+/// The descriptor of a token. One that the kernel made for a process is as if the process had made
+/// it; one to act as somebody else is for who got it and for who that is.
+pub fn of_token(x: &Token) -> Arc<Descriptor> {
+    if let Some(d) = &*x.security.lock() {
+        return d.clone();
+    }
+    if x.kind == 1 {
+        return complete(Descriptor::default(), "Token", None, x, 0).into();
+    }
+    let own = crate::kernel::me().token.lock().clone();
+    let mut who = vec![own.user.clone(), x.user.clone(), sid(5, &[32, 544]), sid(5, &[18])];
+    if own.is_restricted() {
+        who.push(sid(5, &[12]));
+    }
+    let entry = |s: Sid| (0, 0, Blob::default().d(1 << 28).0.into_iter().chain(s).collect());
+    let dacl = Some(acl(2, &who.into_iter().map(entry).collect::<Vec<_>>()));
+    complete(Descriptor { dacl, ..Default::default() }, "Token", None, x, 0).into()
+}
+
+/// The descriptor that an object has.
+fn of_any(t: &mut Tables, id: ObjId) -> Option<Arc<Descriptor>> {
+    match t.object(id) {
+        Object::Token(x) => Some(of_token(x)),
+        _ => t.security(id).clone(),
+    }
+}
+
+/// The directory that an object of this name is in.
+fn directory(t: &Tables, path: &str) -> Option<ObjId> {
+    let (parent, _) = path.rsplit_once('\\')?;
+    t.lookup(if parent.is_empty() { r"\" } else { parent })
 }
 
 /// What is refused; of the rest it is only told.
 static HELD: AtomicU32 = AtomicU32::new(PROCESSES | RIGHTS);
 const PROCESSES: u32 = 1;
 const RIGHTS: u32 = 2;
+const TOKENS: u32 = 4;
+const OBJECTS: u32 = 8;
 
-/// `--refuse`: a list of what is refused to who may not have it: processes and threads, and calls by
-/// handles without the right.
+/// `--refuse`: a list of what is refused to who may not have it: processes and threads, tokens, named
+/// objects, and calls by handles without the right.
 pub fn set_held(list: &str) {
     let bit = |k: &str| match k {
         "processes" => PROCESSES,
         "rights" => RIGHTS,
+        "tokens" => TOKENS,
+        "objects" => OBJECTS,
         "none" => 0,
         k => {
             eprintln!("wkernel: --refuse {k} is not known");
@@ -353,19 +468,26 @@ fn allowed(t: &mut Tables, id: ObjId) -> u32 {
     if dominates(crate::kernel::me().protection, protection) { !0 } else { rest }
 }
 
+/// A token that only tells who somebody is opens nothing.
+fn may_act(token: &Token) -> Result<()> {
+    const IMPERSONATION: u32 = 2;
+    if token.kind == 2 && token.level < IMPERSONATION { Err(BAD_IMPERSONATION_LEVEL) } else { Ok(()) }
+}
+
 /// The rights to an object that `token` gets who wants it, by its descriptor. One without restricts
 /// nothing.
 fn judge(t: &mut Tables, id: ObjId, want: u32, token: &Token) -> Result<u32> {
     const SE_DEBUG: u32 = 20;
     const HIGH: u32 = 0x3000;
+    may_act(token)?;
     let kind = t.object(id).kind();
     let map = mapping(kind);
     let all = spelled(kind, want);
     let subject = matches!(kind, "Process" | "Thread");
-    let mut r = match t.security(id) {
+    let mut r = match of_any(t, id) {
         // The privilege is of no use to who is below high integrity.
         Some(_) if subject && token.has(SE_DEBUG) && token.state.lock().integrity >= HIGH => all,
-        Some(d) => super::access::granted(d, token, want, &map)?,
+        Some(d) => super::access::granted(&d, token, want, &map)?,
         None => all,
     };
     let left = allowed(t, id);
@@ -383,13 +505,52 @@ pub fn admit(t: &mut Tables, id: ObjId, want: u32) -> Result<u32> {
         return Ok(want);
     }
     judge(t, id, want, &effective()).or_else(|e| {
-        let what = match t.object(id) {
-            Object::Process(p) => format!("process {} {}", p.pid, p.path),
-            Object::Thread(x) => format!("thread {} of {}", x.tid, x.pid),
-            o => o.kind().into(),
+        let (bit, what) = match t.object(id) {
+            Object::Process(p) => (PROCESSES, format!("process {} {}", p.pid, p.path)),
+            Object::Thread(x) => (PROCESSES, format!("thread {} of {}", x.tid, x.pid)),
+            o => (OBJECTS, format!("{} {}", o.kind(), t.name_of(id))),
         };
-        settle(PROCESSES, format_args!("{what} for {want:#x}"), want, e)
+        settle(bit, format_args!("{what} for {want:#x}"), want, e)
     })
+}
+
+/// The same for the token `x`, which `token` opens.
+pub fn admit_to(x: &Token, want: u32, token: &Token) -> Result<u32> {
+    if crate::km::is_caller() {
+        return Ok(want);
+    }
+    may_act(token)
+        .and_then(|()| super::access::granted(&of_token(x), token, want, &mapping("Token")))
+        .or_else(|e| settle(TOKENS, format_args!("token of {} for {want:#x}", super::access::text(&x.user)), want, e))
+}
+
+/// Whether the caller may pass through the directories to the object `path`, or make one there of
+/// the kind `new`. Nearly everybody has the privilege to pass through all. Those up to `base` were
+/// passed through before.
+pub fn pass(t: &mut Tables, path: &str, base: &str, new: Option<&str>) -> Result<()> {
+    use rights::directory::*;
+    const CHANGE_NOTIFY: u32 = 23;
+    if crate::km::is_caller() {
+        return Ok(());
+    }
+    let token = effective();
+    let refused = |e, what, d: &str| settle(OBJECTS, format_args!("to {what} directory {d}"), (), e);
+    if !token.has(CHANGE_NOTIFY) {
+        let base = if path.starts_with(base) { base.len().max(1) } else { 1 };
+        for end in path.match_indices('\\').map(|(i, _)| i.max(1)).filter(|i| *i >= base) {
+            if let Some(d) = t.lookup(&path[..end]) {
+                judge(t, d, TRAVERSE, &token).map(drop).or_else(|e| refused(e, "pass through the", &path[..end]))?;
+            }
+        }
+    }
+    if let Some(kind) = new
+        && !path.starts_with(super::misc::PRIVATE)
+    {
+        let d = directory(t, path).ok_or(OBJECT_PATH_NOT_FOUND)?;
+        let need = if kind == "Directory" { CREATE_SUBDIRECTORY } else { CREATE_OBJECT };
+        judge(t, d, need, &token).map(drop).or_else(|e| refused(e, "make something in the", path))?;
+    }
+    Ok(())
 }
 
 /// A call by a handle that lacks a right for it.
@@ -429,17 +590,24 @@ fn to_set(info: u32) -> u32 {
         | if info & 8 != 0 { rights::SYSTEM_SECURITY } else { 0 }
 }
 
-fn of(h: u64, need: u32) -> Result<Arc<Descriptor>> {
+/// The descriptor of the object of a handle, and the kind of that.
+fn of(h: u64, need: u32) -> Result<(Arc<Descriptor>, &'static str)> {
     let d = {
         let mut t = tables();
         let id = object_of(&mut t, h, need)?;
-        t.security(id).clone()
+        (of_any(&mut t, id), t.object(id).kind())
     };
-    Ok(d.unwrap_or_else(|| {
+    // Keys and files are not kept with their descriptors yet. What has no name needs none.
+    let (d, kind) = d;
+    if d.is_none() && !matches!(kind, "Key" | "File") {
+        return Ok((Default::default(), kind));
+    }
+    let d = d.unwrap_or_else(|| {
         let t = effective();
         let s = t.state.lock();
         Descriptor { owner: s.owner.clone(), group: s.group.clone(), dacl: Some(s.dacl.clone()), ..Default::default() }.into()
-    }))
+    });
+    Ok((d, kind))
 }
 
 pub const TABLE: &[(&str, Handler)] = &[
@@ -455,7 +623,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     }),
     ("NtSetCachedSigningLevel", |_| Err(NOT_SUPPORTED)),
     ("NtQuerySecurityObject", |cx: &mut Cx| {
-        let d = of(cx.a(0), to_see(cx.d(1)))?.write(cx.d(1));
+        let d = of(cx.a(0), to_see(cx.d(1)))?.0.write(cx.d(1));
         cx.put(4, d.len() as u32);
         if (cx.d(3) as usize) < d.len() {
             return Err(BUFFER_TOO_SMALL);
@@ -465,7 +633,9 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtSetSecurityObject", |cx| {
         let (h, info) = (cx.a(0), cx.d(1));
         let new = unsafe { Descriptor::read(cx.a(2)) };
-        let mut d = (*of(h, to_set(info))?).clone();
+        let control = new.keeps();
+        let (old, kind) = of(h, to_set(info))?;
+        let mut d = (*old).clone();
         if info & 1 != 0 {
             d.owner = new.owner;
         }
@@ -473,14 +643,19 @@ pub const TABLE: &[(&str, Handler)] = &[
             d.group = new.group;
         }
         if info & 4 != 0 {
-            d.dacl = new.dacl;
+            d.control = d.control & !(PROTECTED | DACL_INHERITED) | control;
+            d.dacl = new.dacl.map(|l| mapped(&l, kind));
         }
         if info & 0x1F8 != 0 {
             d.sacl = new.sacl;
+            d.control = d.control & !SACL_INHERITED | if d.has_sacl() { SACL_INHERITED } else { 0 };
         }
         let mut t = tables();
         let id = object_of(&mut t, h, rights::NONE)?;
-        *t.security(id) = Some(Arc::new(d));
+        match t.object(id) {
+            Object::Token(x) => *x.security.lock() = Some(d.into()),
+            _ => *t.security(id) = Some(d.into()),
+        }
         Ok(SUCCESS)
     }),
 ];
@@ -538,6 +713,41 @@ mod tests {
         // A label that is given stays alone.
         let d = complete((*of_subject("Process", 0, &t, 0x3000)).clone(), "Event", None, &t, 0);
         assert_eq!(entries(d.sacl.as_ref().unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_directory_hands_on_its_entries() {
+        let t = Token::system();
+        let read = |flags| (0, flags, Blob::default().d(1 << 31).0.into_iter().chain(sid(1, &[0])).collect());
+        let list = acl(2, &[read(0), read(OBJECT_INHERIT | INHERIT_ONLY), read(CONTAINER_INHERIT | INHERIT_ONLY)]);
+        let mut parent = Descriptor { dacl: Some(list), ..Default::default() };
+        let of = |p: &Descriptor, kind| {
+            let d = complete(Descriptor::default(), kind, Some(p), &t, 0);
+            let list = entries(d.dacl.as_ref().unwrap()).iter().map(|e| (e.1, e.2[..4].try_into().map(u32::from_le_bytes).unwrap())).collect::<Vec<_>>();
+            (d.control, list)
+        };
+        // Only these, in place of what the token says; generic rights stay so where they only wait.
+        let wait = CONTAINER_INHERIT | INHERIT_ONLY;
+        assert_eq!(of(&parent, "Event"), (0, vec![(0, 0x2_0001)]));
+        assert_eq!(of(&parent, "Directory"), (0, vec![(OBJECT_INHERIT | INHERIT_ONLY, 1 << 31), (0, 0x2_0003), (wait, 1 << 31)]));
+        parent.control = DACL_INHERITED;
+        assert_eq!(of(&parent, "Event"), (DACL_INHERITED, vec![(INHERITED, 0x2_0001)]));
+        // Without any, it is as the token says; what is given counts alone.
+        assert_eq!(of(&Descriptor::default(), "Event").1.len(), 2);
+        let given = complete(parent.clone(), "Event", Some(&parent), &t, 0);
+        assert_eq!((given.control, entries(given.dacl.as_ref().unwrap())[0].1), (0, 0));
+    }
+
+    #[test]
+    fn the_kernels_names_are_for_some() {
+        let may = |d: &Descriptor, kind, who: &Token, want| super::super::access::granted(d, who, want, &mapping(kind)).is_ok();
+        let user = Token { user: sid(5, &[21, 1, 2, 3, 1001]), ..Token::system() };
+        user.state.lock().groups = vec![(sid(1, &[0]), 7)];
+        for (path, kind, see, change) in [(r"\", "Directory", 1, 4), (r"\KernelObjects\LowMemoryCondition", "Event", 1, 2), (r"\KnownDlls", "Directory", 1, 4)] {
+            let d = of_kernel(path, kind);
+            assert!(may(&d, kind, &user, see) && !may(&d, kind, &user, change), "{path}");
+        }
+        assert!(!may(&of_kernel(r"\Security", "Directory"), "Directory", &user, 1));
     }
 
     #[test]

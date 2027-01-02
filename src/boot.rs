@@ -485,7 +485,7 @@ fn namespace(alone: bool) {
     let mut dirs = vec![
         r"\", r"\??", r"\GLOBAL??", r"\Device", r"\Driver", r"\FileSystem", r"\ObjectTypes",
         r"\KernelObjects", r"\Callback", r"\Security", r"\NLS", r"\ArcName",
-        r"\DriverStore", r"\DriverStore\Nodes",
+        r"\DriverStore", r"\DriverStore\Nodes", r"\UMDFCommunicationPorts",
     ];
     if alone {
         dirs.extend([
@@ -494,10 +494,10 @@ fn namespace(alone: bool) {
         ]);
     }
     for d in dirs {
-        t.add(Object::Directory { path: d.into() }, Some(d));
+        t.found(Object::Directory { path: d.into() }, d);
     }
     // The disk that names of files lead to; `fs` opens what is on it.
-    t.add(Object::Opaque("Device"), Some(r"\Device\HarddiskVolume1"));
+    t.found(Object::Opaque("Device"), r"\Device\HarddiskVolume1");
     let lasting = fs::VOLUME.replace(r"\??", r"\GLOBAL??");
     let mut links = vec![
         (r"\SystemRoot", r"\Device\HarddiskVolume1\Windows"),
@@ -516,13 +516,13 @@ fn namespace(alone: bool) {
         ]);
     }
     for (from, to) in links {
-        t.add(Object::Link { target: to.into() }, Some(from));
+        t.found(Object::Link { target: to.into() }, from);
     }
     for c in crate::km::callback::OURS {
-        t.add(Object::Opaque(crate::km::callback::KIND), Some(c));
+        t.found(Object::Opaque(crate::km::callback::KIND), c);
     }
     for (port, name) in nt::alpc::services() {
-        t.add(Object::Port(port), Some(name));
+        t.found(Object::Port(port), name);
     }
     // Events of the kernel. Memory is always neither short nor used up.
     for (name, signaled) in [
@@ -545,9 +545,9 @@ fn namespace(alone: bool) {
         (r"\KernelObjects\BootLoaderTraceReady", false),
         (r"\KernelObjects\PhysicalMemoryChange", false),
     ] {
-        t.add(Object::Event { manual: true, signaled }, Some(name));
+        t.found(Object::Event { manual: true, signaled }, name);
     }
-    t.add(Object::Opaque("Partition"), Some(r"\KernelObjects\MemoryPartition0"));
+    t.found(Object::Opaque("Partition"), r"\KernelObjects\MemoryPartition0");
 }
 
 /// NAME@SECONDS[:SIGNAL], the time counting from when there is a process of that name.

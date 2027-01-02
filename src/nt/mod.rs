@@ -193,6 +193,14 @@ impl Attributes {
             }
         }
     }
+    /// The security descriptor, if there is one.
+    pub fn descriptor(&self) -> Option<security::Descriptor> {
+        (self.security != 0).then(|| unsafe { security::Descriptor::read(self.security) })
+    }
+    /// The part of the full name that is from the directory the name is relative to.
+    pub fn base<'a>(&self, full: &'a str) -> &'a str {
+        if self.root == 0 { "" } else { full.strip_suffix(&self.name).map_or("", |b| b.trim_end_matches('\\')) }
+    }
     /// The full object name, or `None` for an unnamed object.
     pub fn full(&self) -> Result<Option<String>> {
         use crate::ob::{self, Object};

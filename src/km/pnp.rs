@@ -330,7 +330,7 @@ fn switch(link: &str, on: bool) -> Status {
         let name = t.by_body(device).map(|d| t.name_of(d)).unwrap_or_default();
         let at = t.follow(link, false);
         if t.lookup(&at).is_none() {
-            t.add(Object::Link { target: name }, Some(&at));
+            t.found(Object::Link { target: name }, &at);
         }
         drop(t);
         for l in pnp().listeners.lock().iter().filter(|l| l.class == class) {

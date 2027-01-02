@@ -1,10 +1,10 @@
 //! Access checks: which rights a security descriptor gives to a token.
 //!
-//! Programs that ask are answered from here, and so is who opens a process or thread, or wants
-//! more rights with a copy of a handle. Other objects are still opened for everybody.
+//! Programs that ask are answered from here, and so is who opens an object, or wants more rights with
+//! a copy of a handle. Files and keys are still opened for everybody.
 use super::{
     Cx, Handler, rights,
-    token::{self, Token, sid},
+    token::{self, Token},
 };
 use crate::{status::*, vm};
 
@@ -20,6 +20,13 @@ const SE_RELABEL: u32 = 32;
 const MEDIUM: u32 = 0x2000;
 const ENABLED: u32 = 4;
 const DENY_ONLY: u32 = 0x10;
+/// PRINCIPAL_SELF: stands for the SID given with the check.
+const SELF: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 10, 0, 0, 0];
+/// OWNER RIGHTS.
+const OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
+/// ALL APPLICATION PACKAGES, and all those that have less.
+const APPS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0];
+const LESSER_APPS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0];
 
 /// GENERIC_MAPPING: read, write, execute, all.
 pub type Mapping = [u32; 4];
@@ -35,9 +42,11 @@ unsafe fn sid_at<'a>(p: u64) -> &'a [u8] {
     unsafe { vm::slice(p, 8 + 4 * vm::read::<u8>(p + 1) as usize) }
 }
 
-/// A security descriptor: its owner, its SACL if it has one, and its DACL if it has one that
-/// restricts anything.
-unsafe fn parts(sd: u64) -> (u64, u64, u64) {
+/// Where a security descriptor has its owner, its SACL if it has one, and its DACL if it has one
+/// that restricts anything.
+type Parts = (u64, u64, u64);
+
+unsafe fn parts(sd: u64) -> Parts {
     unsafe {
         let control: u16 = vm::read(sd + 2);
         let (owner, sacl, dacl) = if control & 0x8000 != 0 {
@@ -54,17 +63,13 @@ unsafe fn parts(sd: u64) -> (u64, u64, u64) {
 }
 
 /// The entries of an ACL: type, flags, mask, and where the rest is.
-unsafe fn entries(acl: u64) -> Vec<(u8, u8, u32, u64)> {
+unsafe fn entries(acl: u64) -> impl Iterator<Item = (u8, u8, u32, u64)> + Clone {
     let mut at = acl + 8;
-    unsafe {
-        (0..vm::read::<u16>(acl + 4))
-            .map(|_| {
-                let a = at;
-                at += u64::from(vm::read::<u16>(a + 2));
-                (vm::read(a), vm::read(a + 1), vm::read(a + 4), a + 8)
-            })
-            .collect()
-    }
+    (0..if acl == 0 { 0 } else { unsafe { vm::read::<u16>(acl + 4) } }).map(move |_| unsafe {
+        let a = at;
+        at += u64::from(vm::read::<u16>(a + 2));
+        (vm::read(a), vm::read(a + 1), vm::read(a + 4), a + 8)
+    })
 }
 
 /// The rights that its integrity leaves to a token, by the label of the object; one without is
@@ -75,8 +80,7 @@ unsafe fn left_by_label(sacl: u64, integrity: u32, map: &Mapping) -> u32 {
     const NO_WRITE_UP: u32 = 1;
     const NO_READ_UP: u32 = 2;
     const NO_EXECUTE_UP: u32 = 4;
-    let all = if sacl == 0 { vec![] } else { unsafe { entries(sacl) } };
-    let label = all.into_iter().find(|e| e.0 == LABEL && e.1 & 8 == 0);
+    let label = unsafe { entries(sacl) }.find(|e| e.0 == LABEL && e.1 & 8 == 0);
     let (level, policy) = label.map_or((MEDIUM, NO_WRITE_UP), |e| (unsafe { vm::read(e.3 + 8) }, e.2));
     if integrity >= level {
         return !0;
@@ -89,13 +93,11 @@ unsafe fn left_by_label(sacl: u64, integrity: u32, map: &Mapping) -> u32 {
 /// The rights granted out of those wanted, or a refusal.
 ///
 /// # Safety
-/// `sd` must be a security descriptor.
-unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
-    let (owner, sacl, dacl) = unsafe { parts(sd) };
+/// The parts must be those of a security descriptor.
+unsafe fn check((owner, sacl, dacl): Parts, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
     let s = t.state.lock();
-    // PRINCIPAL_SELF stands for the SID given with the check.
     fn real<'a>(x: &'a [u8], me: Option<&'a [u8]>) -> &'a [u8] {
-        if x == sid(5, &[10]) { me.unwrap_or(x) } else { x }
+        if x == SELF { me.unwrap_or(x) } else { x }
     }
     let listed = |list: &[(token::Sid, u32)], x: &[u8], deny: bool| {
         list.iter().any(|g| g.0 == x && (g.1 & ENABLED != 0 || deny && g.1 & DENY_ONLY != 0))
@@ -140,12 +142,12 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
         let who = unsafe { sid_at(e.3) };
         e.0 == 0 && e.1 & 8 == 0 && who.len() > 16 && who.starts_with(&[1, who[1], 0, 0, 0, 0, 0, 15, 2])
     };
-    if integrity < MEDIUM && entries.iter().any(for_app) {
+    if integrity < MEDIUM && entries.clone().any(|e| for_app(&e)) {
         note!("refused: integrity {integrity:#x}, and it is an app's");
         return Err(ACCESS_DENIED);
     }
     // An entry for OWNER RIGHTS replaces what owners have by themselves.
-    let limited = entries.iter().any(|e| e.0 < 2 && e.1 & 8 == 0 && unsafe { sid_at(e.3) } == sid(3, &[4]));
+    let limited = entries.clone().any(|e| e.0 < 2 && e.1 & 8 == 0 && unsafe { sid_at(e.3) } == OWNER);
     let owns = owner != 0 && has(unsafe { sid_at(owner) }, false);
     if owns && !limited {
         granted |= OWNER_RIGHTS;
@@ -154,8 +156,7 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
     // Whether an entry is for the app that the process is confined to.
     let app = |x: &[u8]| {
         t.package.as_ref().is_some_and(|p| {
-            // ALL APPLICATION PACKAGES, and all those that have less.
-            x == p.sid || x == sid(15, &[2, 1]) || x == sid(15, &[2, 2]) || p.capabilities.iter().any(|c| c.0 == x && c.1 & ENABLED != 0)
+            x == p.sid || x == APPS || x == LESSER_APPS || p.capabilities.iter().any(|c| c.0 == x && c.1 & ENABLED != 0)
         })
     };
     let mut apps = granted & SYSTEM_SECURITY;
@@ -185,7 +186,7 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
         if !deny && app(who) {
             apps |= specific(mask, map) & !denied;
         }
-        if has(who, deny) || owns && who == sid(3, &[4]) {
+        if has(who, deny) || owns && who == OWNER {
             let mask = specific(mask, map);
             if deny {
                 denied |= mask & !granted;
@@ -193,7 +194,7 @@ unsafe fn check(sd: u64, me: Option<&[u8]>, t: &Token, want: u32, map: &Mapping)
                 granted |= mask & !denied;
             }
         }
-        if restricted(who, deny) || restricted_owns && who == sid(3, &[4]) {
+        if restricted(who, deny) || restricted_owns && who == OWNER {
             let mask = specific(mask, map);
             if deny {
                 second_denied |= mask & !second;
@@ -227,16 +228,18 @@ pub fn text(sid: &[u8]) -> String {
 /// What a driver learns that asks whether `t` may do something.
 ///
 /// # Safety
-/// As with `check`.
+/// `sd` must be a security descriptor.
 pub unsafe fn ask(sd: u64, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
-    let r = unsafe { check(sd, None, t, want, map) };
+    let r = unsafe { check(parts(sd), None, t, want, map) };
     note!("a driver asks for {want:#x}: {r:x?}");
     r
 }
 
 /// What an object with the descriptor `d` grants to `t`.
 pub fn granted(d: &super::security::Descriptor, t: &Token, want: u32, map: &Mapping) -> Result<u32> {
-    let r = unsafe { check(d.write(0x17).as_ptr() as u64, None, t, want, map) };
+    let at = |b: &[u8]| if b.is_empty() { 0 } else { b.as_ptr() as u64 };
+    let list = |l: &Option<Vec<u8>>| at(l.as_deref().unwrap_or_default());
+    let r = unsafe { check((at(&d.owner), list(&d.sacl), list(&d.dacl)), None, t, want, map) };
     note!("a handle is to have {want:#x}: {r:x?}");
     r
 }
@@ -250,7 +253,7 @@ fn answer(cx: &mut Cx, t: &Token, at: [usize; 5]) -> Result<Status> {
     if cx.a(sd) == 0 {
         return Err(INVALID_PARAMETER);
     }
-    let r = unsafe { check(cx.a(sd), own.map(|p| sid_at(p)), t, cx.d(want), &map) };
+    let r = unsafe { check(parts(cx.a(sd)), own.map(|p| sid_at(p)), t, cx.d(want), &map) };
     note!("wants {:#x}: {r:x?}", cx.d(want));
     cx.put(granted, r.unwrap_or(0));
     cx.put(granted + 1, r.err().unwrap_or(SUCCESS));
@@ -281,7 +284,10 @@ pub const TABLE: &[(&str, Handler)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nt::{Blob, token::Package};
+    use crate::nt::{
+        Blob,
+        token::{Package, sid},
+    };
 
     /// A descriptor with entries that allow.
     fn descriptor(entries: &[(Vec<u8>, u32)]) -> Vec<u8> {
@@ -302,7 +308,7 @@ mod tests {
         let (system, apps, app, network) = (sid(5, &[18]), sid(15, &[2, 1]), sid(15, &[2, 7]), sid(15, &[3, 1]));
         let map = [1, 2, 4, 7];
         let sd = descriptor(&[(system, 7), (apps, 1), (network.clone(), 2), (app.clone(), 8)]);
-        let may = |t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        let may = |t: &Token, want| unsafe { check(parts(sd.as_ptr() as u64), None, t, want, &map) };
         let user = Token::system();
         assert_eq!(may(&user, 7), Ok(7));
         let package = |capabilities| Some(Package { sid: app.clone(), number: 1, capabilities });
@@ -322,7 +328,7 @@ mod tests {
         };
         let (low, medium, high) = (at(0x1000), at(0x2000), at(0x3000));
         let sd = descriptor(&[(sid(5, &[18]), 0xF_0007)]);
-        let may = |sd: &[u8], t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        let may = |sd: &[u8], t: &Token, want| unsafe { check(parts(sd.as_ptr() as u64), None, t, want, &map) };
         // Without a label it is medium.
         assert_eq!((may(&sd, &low, 5), may(&sd, &low, 2), may(&sd, &low, 0x1_0000)), (Ok(5), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
         assert_eq!((may(&sd, &low, MAXIMUM_ALLOWED), may(&sd, &medium, 0xF_0007)), (Ok(5 | may_own(&low)), Ok(0xF_0007)));
@@ -360,7 +366,7 @@ mod tests {
             }
             sd
         };
-        let may = |sd: &[u8], t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) }.unwrap_or(0);
+        let may = |sd: &[u8], t: &Token, want| unsafe { check(parts(sd.as_ptr() as u64), None, t, want, &map) }.unwrap_or(0);
         for who in [&app, &sid(15, &[3, 1]), &sid(15, &[2, 1]), &sid(15, &[2, 2])] {
             for label in [None, Some((0x1000, 1)), Some((0x2000, 1)), Some((0x2000, 7))] {
                 assert_eq!(may(&of(who, label), &boxed, MAXIMUM_ALLOWED), all, "{} {label:x?}", text(who));
@@ -389,7 +395,7 @@ mod tests {
         let (system, admins, service, all) = (sid(5, &[18]), sid(5, &[32, 544]), sid(5, &[80, 1]), sid(1, &[0]));
         let map = [1, 2, 4, 7];
         let sd = descriptor(&[(system.clone(), 7), (all.clone(), 1), (service.clone(), 2)]);
-        let may = |t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        let may = |t: &Token, want| unsafe { check(parts(sd.as_ptr() as u64), None, t, want, &map) };
         let t = Token::system().filter(0, &[], &[], vec![all.clone()]).unwrap();
         assert_eq!((may(&t, 1), may(&t, 2), may(&t, 4)), (Ok(1), Err(ACCESS_DENIED), Err(ACCESS_DENIED)));
         // Restricted for writing alone it still executes.
@@ -402,7 +408,7 @@ mod tests {
         assert_eq!(may(&t.unwrap(), 1), Err(ACCESS_DENIED));
         // What is given to a group that only denies is not had.
         let sd = descriptor(&[(admins.clone(), 7)]);
-        let may = |t: &Token, want| unsafe { check(sd.as_ptr() as u64, None, t, want, &map) };
+        let may = |t: &Token, want| unsafe { check(parts(sd.as_ptr() as u64), None, t, want, &map) };
         assert_eq!(may(&Token::system(), 1), Ok(1));
         assert_eq!(may(&Token::system().filter(0, &[admins], &[], vec![]).unwrap(), 1), Err(ACCESS_DENIED));
     }

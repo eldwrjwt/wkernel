@@ -5,7 +5,7 @@ use crate::{
     nt::{
         io::{Io, Request},
         rights,
-        security::Descriptor,
+        security::{self, Descriptor},
     },
     status::*,
 };
@@ -267,6 +267,8 @@ pub const INHERIT: u32 = 2;
 pub const PROTECT: u32 = 1;
 /// OBJ_KERNEL_HANDLE: the handle is one of the system process, valid in every process.
 pub const KERNEL: u32 = 0x200;
+/// For making an object: its name must be free. Not kept with the handle.
+pub const NEW: u32 = 0x1_0000;
 const KERNEL_BASE: u64 = 0xFFFF_FFFF_8000_0000;
 const SYSTEM: u32 = 4;
 
@@ -411,6 +413,13 @@ impl Tables {
             self.names.insert(k, (ObjId(i), n.into()));
         }
         ObjId(i)
+    }
+    /// Adds something with a name that the kernel makes itself.
+    pub fn found(&mut self, object: Object, name: &str) -> ObjId {
+        let d = security::of_kernel(name, object.kind());
+        let id = self.add(object, Some(name));
+        *self.security(id) = Some(d);
+        id
     }
     /// The memory that stands for an object.
     pub fn body(&mut self, id: ObjId) -> u64 {
@@ -630,7 +639,7 @@ impl Tables {
         self.hold_handle(h.id);
         let kernel = h.flags & KERNEL != 0 && !crate::km::is_guest();
         h.flags &= INHERIT | PROTECT;
-        h.access = crate::nt::security::spelled(self.slot(h.id).object.kind(), h.access);
+        h.access = security::spelled(self.slot(h.id).object.kind(), h.access);
         let pid = if kernel { SYSTEM } else { pid };
         let i = self.handles_of(pid).put(h);
         (i as u64 + 1) * 4 + if kernel { KERNEL_BASE } else { 0 }
@@ -645,7 +654,7 @@ impl Tables {
     pub fn find(&mut self, h: u64, need: u32) -> Result<ObjId> {
         let h = self.handle(holder(), h)?;
         if need & !h.access != 0 {
-            crate::nt::security::lacks(self.slot(h.id).object.kind(), h.access, need)?;
+            security::lacks(self.slot(h.id).object.kind(), h.access, need)?;
         }
         Ok(h.id)
     }
@@ -1007,16 +1016,39 @@ pub fn create(object: Object, name: Option<String>, access: u32) -> (u64, bool) 
 }
 
 pub fn create_as(object: Object, name: Option<String>, access: u32, flags: u32) -> Result<(u64, bool)> {
+    create_with(object, name, access, flags, None)
+}
+
+/// The same with the descriptor that the maker gives.
+pub fn create_with(
+    object: Object,
+    name: Option<String>,
+    access: u32,
+    flags: u32,
+    given: Option<Descriptor>,
+) -> Result<(u64, bool)> {
     let mut t = tables();
     let pid = holder();
+    let new = flags & NEW != 0;
+    let flags = flags & !NEW;
     let name = name.map(|n| t.follow(&n, false));
     if let Some(id) = name.as_ref().and_then(|n| t.lookup(n)) {
+        security::pass(&mut t, name.as_deref().unwrap_or_default(), "", None)?;
         if t.object(id).kind() != object.kind() {
             return Err(OBJECT_TYPE_MISMATCH);
         }
+        if new {
+            return Err(OBJECT_NAME_COLLISION);
+        }
+        let access = security::admit(&mut t, id, access)?;
         return Ok((t.give(pid, Handle { id, access, flags }), true));
     }
+    if let Some(n) = &name {
+        security::pass(&mut t, n, "", Some(object.kind()))?;
+    }
+    let descriptor = security::of_object(&mut t, object.kind(), name.as_deref(), given);
     let id = t.add(object, name.as_deref());
+    *t.security(id) = descriptor;
     let h = t.give(pid, Handle { id, access, flags });
     // OBJ_PERMANENT keeps the first reference.
     if flags & 0x10 == 0 {
@@ -1026,12 +1058,18 @@ pub fn create_as(object: Object, name: Option<String>, access: u32, flags: u32) 
 }
 
 pub fn open(name: &str, access: u32, flags: u32, kind: Option<&str>) -> Result<u64> {
+    open_from("", name, access, flags, kind)
+}
+/// The same with a name that starts with that of the directory `base`, which the caller has open.
+pub fn open_from(base: &str, name: &str, access: u32, flags: u32, kind: Option<&str>) -> Result<u64> {
     let mut t = tables();
     let path = t.follow(name, kind != Some("SymbolicLink"));
+    security::pass(&mut t, &path, base, None)?;
     let id = t.lookup(&path).ok_or_else(|| t.missing(&path))?;
     if kind.is_some_and(|k| k != t.object(id).kind()) {
         return Err(OBJECT_TYPE_MISMATCH);
     }
+    let access = security::admit(&mut t, id, access)?;
     hand(t, holder(), Handle { id, access, flags }, Why::Open)
 }
 
@@ -1127,7 +1165,7 @@ pub fn get_for(handle: u64, need: u32) -> Result<Object> {
 pub fn process_handle(p: &Process, access: u32, flags: u32) -> Result<u64> {
     let mut t = tables();
     let id = *t.processes.get(&p.pid).and_then(|p| p.id.get()).ok_or(PROCESS_IS_TERMINATING)?;
-    let access = crate::nt::security::admit(&mut t, id, access)?;
+    let access = security::admit(&mut t, id, access)?;
     Ok(t.give(holder(), Handle { id, access, flags }))
 }
 /// A handle to an object that the caller holds, instead of that.
@@ -1141,7 +1179,7 @@ pub fn give_held(id: ObjId, access: u32, flags: u32) -> u64 {
 pub fn thread_handle(t: &Thread, access: u32, flags: u32) -> Result<u64> {
     let mut g = tables();
     let id = *g.threads.get(&t.tid).and_then(|t| t.id.get()).ok_or(THREAD_IS_TERMINATING)?;
-    let access = crate::nt::security::admit(&mut g, id, access)?;
+    let access = security::admit(&mut g, id, access)?;
     Ok(g.give(holder(), Handle { id, access, flags }))
 }
 

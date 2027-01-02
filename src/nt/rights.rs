@@ -101,4 +101,10 @@ pub mod key {
 pub mod directory {
     pub const QUERY: u32 = 1;
     pub const TRAVERSE: u32 = 2;
+    pub const CREATE_OBJECT: u32 = 4;
+    pub const CREATE_SUBDIRECTORY: u32 = 8;
+}
+
+pub mod port {
+    pub const CONNECT: u32 = 1;
 }

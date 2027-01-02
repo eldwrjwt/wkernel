@@ -32,11 +32,19 @@
 
 ## What is refused to whom
 
-Processes and threads have security descriptors with integrity labels. Who opens one gets what these
-give to their token, as on Windows: a program with low integrity cannot write to the memory of one with more, and
-only who has the privilege to debug, and high integrity, gets around the descriptor. Protected processes
-give others little more than their name and state. Each call by a handle looks at the rights the handle
-was opened with; for files that is not done yet. Files, keys, and named objects such as events and sections
+Processes, threads, tokens and named objects have security descriptors with integrity labels. Who opens
+one gets what these give to their token, as on Windows: a program with low integrity cannot write to the memory
+of one with more, and only who has the privilege to debug, and high integrity, gets around the descriptor of
+a process. Protected processes give others little more than their name and state. Each call by a handle looks at
+the rights the handle was opened with; for files that is not done yet.
+
+A new object has the descriptor that its maker gives, or the entries that its directory hands on, or what
+the maker's token says. Names of the kernel itself have those of Windows 11. To pass through a directory without
+the right for it takes a privilege that sandboxes give up, and making something in one takes the right to do so.
+What a driver opens by name for a program, as win32k does with window stations and desktops, is not looked at yet.
+
+What may be refused is switched on by kind while it is young (`--refuse`). For processes, threads and handles
+that is so by default; for tokens and named objects what would be refused is only logged. Files and keys
 are still opened for everybody, so the sandbox of a browser runs, but does not protect yet.
 
 Our kernel lives in the address space of each guest process. A sandboxed process that runs its own

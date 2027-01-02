@@ -19,6 +19,7 @@ NT NtClearEvent(H);
 NT NtReadFile(H, H, H, H, IOSB *, void *, unsigned long, long long *, void *);
 NT NtOpenFile(H *, U32, OA *, IOSB *, U32, U32);
 NT NtOpenEvent(H *, U32, OA *);
+NT NtClose(H);
 NT NtWaitForSingleObject(H, int, long long *);
 NT NtSignalAndWaitForSingleObject(H, H, int, long long *);
 NT NtResumeThread(H, void *);
@@ -77,7 +78,7 @@ static void must(long status, int line) {
 }
 #define MUST(e) must(e, __LINE__)
 static USTR us(W *w) { W n = 0; while (w[n]) n++; USTR s = {n * 2, n * 2 + 2, w}; return s; }
-static USTR names[3];
+static USTR names[4];
 static OA named(int i) { OA a = {48, 0, &names[i], 0x40, 0, 0}; return a; }
 
 // One thread of each process is awake at a time. The other one answers.
@@ -142,6 +143,7 @@ void start(PEB *p) {
   names[0] = us(L"\\BenchPing");
   names[1] = us(L"\\BenchPong");
   names[2] = us(L"\\BenchPort");
+  names[3] = us(L"\\BenchEvent");
   if (p->params->cmd.buf[0] == 'e' || p->params->cmd.buf[0] == 'a') child();
   if (NtCreateEvent(&e, 0x1F0003, 0, 0, 0)) NtTerminateProcess((H)-1, 1);
   TIME("NtTestAlert", NtTestAlert());
@@ -149,6 +151,10 @@ void start(PEB *p) {
   TIME("NtSetEvent", NtSetEvent(e, 0));
   TIME("NtClearEvent", NtClearEvent(e));
   TIME("NtWaitForSingleObject", (NtSetEvent(e, 0), NtWaitForSingleObject(e, 0, 0)));
+  H named_event, other;
+  OA ev = named(3);
+  MUST(NtCreateEvent(&named_event, 0x1F0003, &ev, 1, 0));
+  TIME("NtOpenEvent, NtClose", (NtOpenEvent(&other, 0x100000, &ev), NtClose(other)));
   static char page[65536];
   USTR n = us(L"\\SystemRoot\\System32\\ntdll.dll");
   OA a = {48, 0, &n, 0x40, 0, 0};

@@ -5,6 +5,7 @@ use super::{
     claims::{self, Claim},
     put, reply,
     rights::{self, NONE, token as right},
+    security::{Descriptor, admit_to, of_subject, of_token, spelled},
 };
 use crate::{
     kernel::{Process, kernel, me, thread},
@@ -41,6 +42,8 @@ pub struct Token {
     pub parent: u64,
     /// The logon session of who asked for the logon, if he was told of it.
     pub origin: AtomicU64,
+    /// Who may have it. Without one the kernel made it, see `security::of_token`.
+    pub security: Mutex<Option<Arc<Descriptor>>>,
 }
 /// The two tokens of an administrator who approves what needs rights, each of a logon of its
 /// own. They are never freed: nothing tells when the last token of a logon is gone.
@@ -144,7 +147,12 @@ impl Token {
     /// may not, a token that only tells who that is.
     pub fn lent(self: Arc<Token>, own: &Token) -> Arc<Token> {
         const IDENTIFICATION: u32 = 1;
-        if self.suits(own) { self } else { self.copy(2, IDENTIFICATION).into() }
+        if self.suits(own) {
+            return self;
+        }
+        let new = self.copy(2, IDENTIFICATION);
+        *new.security.lock() = Some(of_subject("Token", 0, own, 0));
+        new.into()
     }
     /// Whether a privilege is there and enabled.
     fn enabled(&self, privilege: u32) -> bool {
@@ -339,6 +347,7 @@ impl Token {
             marks: 0,
             parent: 0,
             origin: AtomicU64::new(0),
+            security: Mutex::new(None),
         }
     }
     /// Whoever did not say who he is: in no group, not even that of everyone.
@@ -372,6 +381,7 @@ impl Token {
             marks: self.marks,
             parent: self.parent,
             origin: AtomicU64::new(self.origin.load(Relaxed)),
+            security: Mutex::new(None),
         }
     }
     /// One for a new process, which gets what may be inherited and what tells it from others.
@@ -440,14 +450,37 @@ pub fn get(h: u64, need: u32) -> Result<Arc<Token>> {
 fn open_process(cx: &mut Cx, out: usize, flags: u32) -> Result<Status> {
     let p: Arc<Process> = super::process::target(cx.a(0), rights::process::QUERY_LIMITED)?;
     let t = p.token.lock().clone();
-    cx.put(out, ob::create_as(Object::Token(t), None, cx.d(1), flags)?.0);
+    let access = admit_to(&t, cx.d(1), &effective())?;
+    cx.put(out, ob::create_as(Object::Token(t), None, access, flags)?.0);
     Ok(SUCCESS)
 }
+/// A token that the kernel gave to a thread becomes an object when it is first opened: the opener has
+/// what he asks for, and the thread goes on with the one that he sees.
 fn open_thread(cx: &mut Cx, out: usize, flags: u32) -> Result<Status> {
-    let t = super::thread::target(cx.a(0), rights::thread::QUERY_LIMITED)?;
-    let t = t.token.lock().clone().ok_or(NO_TOKEN)?;
-    cx.put(out, ob::create_as(Object::Token(t), None, cx.d(1), flags)?.0);
+    let thread = super::thread::target(cx.a(0), rights::thread::QUERY_LIMITED)?;
+    let t = thread.token.lock().clone().ok_or(NO_TOKEN)?;
+    let as_process = cx.d(2) & 0xFF != 0;
+    let bare = t.kind == 2 && t.security.lock().is_none();
+    let (t, access) = if bare {
+        let new = t.copy(2, t.level);
+        // Who may only look at who it is needs no protection.
+        *new.security.lock() = Some(if t.level < IMPERSONATION { Arc::default() } else { of_token(&t) });
+        let new = Arc::new(new);
+        *thread.token.lock() = Some(new.clone());
+        (new, spelled("Token", cx.d(1)))
+    } else {
+        let who = if as_process { me().token.lock().clone() } else { effective() };
+        let access = admit_to(&t, cx.d(1), &who)?;
+        (t, access)
+    };
+    cx.put(out, ob::create_as(Object::Token(t), None, access, flags)?.0);
     Ok(SUCCESS)
+}
+/// A handle to a token that the caller has made, with the descriptor that he gives or one by what
+/// he is himself.
+fn publish(t: Token, access: u32, a: &Attributes) -> Result<u64> {
+    *t.security.lock() = Some(of_subject("Token", a.security, &effective(), 0));
+    Ok(ob::create_as(Object::Token(t.into()), None, access, a.handle())?.0)
 }
 
 /// SIDs with attributes behind an array of pointers to them.
@@ -656,8 +689,9 @@ fn create(cx: &mut Cx, last: usize) -> Result<Status> {
         marks: 0,
         parent: 0,
         origin: AtomicU64::new(0),
+        security: Mutex::new(None),
     };
-    cx.put(0, ob::create(Object::Token(t.into()), None, cx.d(1)).0);
+    cx.put(0, publish(t, cx.d(1), &Attributes::read(cx.a(2)))?);
     Ok(SUCCESS)
 }
 
@@ -670,7 +704,6 @@ fn confine(cx: &mut Cx) -> Result<Status> {
     if sid.len() < 16 || sid[7] != 15 || sid[8] != 2 || t.package.is_some() {
         return Err(INVALID_PARAMETER);
     }
-    let flags = Attributes::read(cx.a(3)).handle();
     let at = cx.a(6);
     let capabilities = (0..u64::from(cx.d(5)))
         .map(|i| unsafe { (read_sid(vm::read(at + 16 * i)), vm::read(at + 8 + 16 * i)) })
@@ -700,7 +733,7 @@ fn confine(cx: &mut Cx) -> Result<Status> {
         s.integrity = LOW;
         s.dacl = super::security::with(&s.dacl, &sid, 1 << 28);
     }
-    cx.put(0, ob::create_as(Object::Token(new.into()), None, cx.d(2), flags)?.0);
+    cx.put(0, publish(new, cx.d(2), &Attributes::read(cx.a(3)))?);
     Ok(SUCCESS)
 }
 
@@ -863,14 +896,13 @@ pub const TABLE: &[(&str, Handler)] = &[
             1 | 2 => {}
             _ => return Err(INVALID_PARAMETER),
         }
-        let flags = Attributes::read(cx.a(2)).flags;
         let new = t.copy(kind, level);
         // Without any rights wanted it gets those of the handle that there is.
         let access = match cx.d(1) {
             0 => ob::tables().handle(ob::holder(), cx.a(0)).map_or(right::QUERY | right::QUERY_SOURCE, |h| h.access),
             a => a,
         };
-        cx.put(5, ob::create_as(Object::Token(new.into()), None, access, flags & 0x202)?.0);
+        cx.put(5, publish(new, access, &Attributes::read(cx.a(2)))?);
         Ok(SUCCESS)
     }),
     ("NtImpersonateThread", |cx| {
@@ -902,7 +934,7 @@ pub const TABLE: &[(&str, Handler)] = &[
         };
         let new = t.filter(cx.d(1), &sids(cx.a(2)), &remove, sids(cx.a(4)))?;
         note!("filtered with {:#x}", cx.d(1));
-        cx.put(5, ob::create(Object::Token(new.into()), None, 0xF_01FF).0);
+        cx.put(5, publish(new, 0xF_01FF, &Attributes::read(0))?);
         Ok(SUCCESS)
     }),
     ("NtCreateToken", |cx| create(cx, 9)),

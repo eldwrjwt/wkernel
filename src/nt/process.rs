@@ -612,7 +612,7 @@ fn create(cx: &mut Cx) -> Result<Status> {
     if pflags & CREATE_SESSION != 0 {
         let n = kernel().next_session.fetch_add(1, Relaxed);
         token.state.lock().session = n;
-        tables().add(Object::Opaque("Session"), Some(&format!(r"\KernelObjects\Session{n}")));
+        tables().found(Object::Opaque("Session"), &format!(r"\KernelObjects\Session{n}"));
     }
     let session = token.state.lock().session;
     let plan = Plan {

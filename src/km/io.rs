@@ -374,7 +374,7 @@ exports! { TABLE:
         let mut t = tables();
         let n = t.follow(&n, false);
         if t.lookup(&n).is_some() { return OBJECT_NAME_COLLISION }
-        t.add(Object::Link { target: to }, Some(&n));
+        t.found(Object::Link { target: to }, &n);
         SUCCESS
     }
     IoDeleteSymbolicLink(_name: u64) -> Status { SUCCESS }

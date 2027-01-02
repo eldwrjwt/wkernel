@@ -25,7 +25,10 @@ exports! { TABLE:
             Some(id) if t.object(id).kind() != KIND => return OBJECT_TYPE_MISMATCH,
             Some(id) => { t.hold(id); id }
             None if create == 0 => return OBJECT_NAME_NOT_FOUND,
-            None => t.add(Object::Opaque(KIND), name.as_deref()),
+            None => match &name {
+                Some(n) => t.found(Object::Opaque(KIND), n),
+                None => t.add(Object::Opaque(KIND), None),
+            },
         };
         let p = t.body(id);
         drop(t);
