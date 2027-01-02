@@ -10,6 +10,7 @@
 ![host](https://img.shields.io/badge/host-Linux-blue)
 ![architectures](https://img.shields.io/badge/arch-x86--64%20%7C%20ARM64%20(early)-informational)
 ![status](https://img.shields.io/badge/status-experimental-yellow)
+[![tests](https://github.com/eldwrjwt/wkernel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/eldwrjwt/wkernel/actions/workflows/tests.yml)
 [![licence](https://img.shields.io/badge/licence-Apache--2.0-green)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md)
@@ -39,8 +40,9 @@ wkernel 只替换 Windows 的一个部分：内核。上面的一切都是原版
 
 - 🚀 **约四秒启动 Windows 11** 到登录画面，也能完整跑完它的安装过程
 - 🪟 **进入桌面**：任务栏、开始菜单和搜索、文件资源管理器、设置、注销
-- 📦 **直接运行现成的软件**，用它们自己的安装程序：32 位的 7-Zip、Notepad++ 和 PuTTY；Chrome 能打开
-  简单的网页，但它的沙箱在这里还起不到保护作用
+- 📦 **直接运行现成的软件**，用它们自己的安装程序：Firefox、Visual Studio Code、
+  7-Zip、SumatraPDF、Notepad++、PuTTY 和 .NET 程序 ILSpy；Chrome 也能用，但它的沙箱在这里还起不到保护作用
+- 💪 **在 ARM64 上也能启动 Windows 11**，一直到桌面
 - 🖥️ **画出真正的窗口**：原版 `win32k`、`dxgkrnl`、`dwm` 不加修改地运行，圆角和阴影都在
 - ⌨️ **在 Linux 终端里用真正的 `cmd.exe`**，走 Windows 自己的控制台宿主
 - ⚙️ **运行真正的系统服务**：几十个，包括服务管理器、RPC、事件日志和安全子系统
@@ -55,7 +57,8 @@ wkernel 只替换 Windows 的一个部分：内核。上面的一切都是原版
 | Nano Server x64 | ✅ | 完整启动，可交互的 `cmd.exe` |
 | Server Core x64 | 🟡 | 启动到登录画面 |
 | Windows 11 x64 | 🟡 | 安装完成，用户能登录并使用桌面，还有不少小问题 |
-| ARM64 | 🧪 | 在模拟的机器上跑过简单程序 |
+| Nano Server ARM64 | 🟡 | 能启动，并在真机上通过我们的测试 |
+| Windows 11 ARM64 | 🧪 | 安装完成，能进桌面；目前只启动过几次 |
 
 | 功能 | |
 |---|:---:|
@@ -69,8 +72,9 @@ wkernel 只替换 Windows 的一个部分：内核。上面的一切都是原版
 | 打包应用（UWP），如“设置” | 🟡 |
 | 宿主上的实时窗口，或用 VNC 查看 | 🟡 |
 | 用宿主的 Vulkan 跑 Direct3D 11 | 🚧 |
+| 用宿主的 Vulkan 跑 Direct3D 12：画出了第一个三角形 | 🚧 |
 | 32 位程序 | 🟡 |
-| 在 ARM64 上运行 x64 程序 | 📋 |
+| 在 ARM64 上运行 x64 程序，用 Windows 自带的翻译器：目前是小程序 | 🧪 |
 
 <sub>✅ 可用 · 🟡 部分可用 · 🧪 初步尝试 · 🚧 正在做 · 📋 计划中 · ❌ 还不行</sub>
 

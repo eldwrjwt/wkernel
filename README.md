@@ -10,6 +10,7 @@ A Windows NT kernel written from scratch in Rust, running as an ordinary Linux p
 ![host](https://img.shields.io/badge/host-Linux-blue)
 ![architectures](https://img.shields.io/badge/arch-x86--64%20%7C%20ARM64%20(early)-informational)
 ![status](https://img.shields.io/badge/status-experimental-yellow)
+[![tests](https://github.com/eldwrjwt/wkernel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/eldwrjwt/wkernel/actions/workflows/tests.yml)
 [![licence](https://img.shields.io/badge/licence-Apache--2.0-green)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md)
@@ -40,8 +41,9 @@ like NT; to Linux it is a handful of ordinary processes.
 
 - 🚀 **Start Windows 11 in about four seconds**, up to the logon screen, and run its setup to the end
 - 🪟 **Bring up the desktop**: taskbar, Start menu with search, File Explorer, Settings and signing out
-- 📦 **Run programs as they come**, with their own installers: 7-Zip, Notepad++ and PuTTY in 32 bits,
-  and a first page in Chrome, whose sandbox does not protect here yet
+- 📦 **Run programs as they come**, with their own installers: Firefox, Visual Studio Code, 7-Zip,
+  SumatraPDF, Notepad++ and PuTTY, the .NET program ILSpy, and Chrome, whose sandbox does not protect here yet
+- 💪 **Start Windows 11 on ARM64 too**, up to its desktop
 - 🖥️ **Draw real windows**: the original `win32k`, `dxgkrnl` and `dwm` run unmodified, with
   rounded corners, shadows and all
 - ⌨️ **Give you a real `cmd.exe`** in your Linux terminal, through Windows' own console host
@@ -59,7 +61,8 @@ like NT; to Linux it is a handful of ordinary processes.
 | Nano Server x64 | ✅ | starts completely, interactive `cmd.exe` |
 | Server Core x64 | 🟡 | starts to the logon screen |
 | Windows 11 x64 | 🟡 | setup completes, a user is signed in and has a desktop; rough edges remain |
-| ARM64 | 🧪 | simple programs on an emulated machine |
+| Nano Server ARM64 | 🟡 | starts, and passes our tests for it on a real machine |
+| Windows 11 ARM64 | 🧪 | setup completes and the desktop appears; only started a few times so far |
 
 | Feature | |
 |---|:---:|
@@ -73,8 +76,9 @@ like NT; to Linux it is a handful of ordinary processes.
 | Packaged apps (UWP), such as Settings | 🟡 |
 | The screen in a window on the host, or for VNC viewers | 🟡 |
 | Direct3D 11 on the host's Vulkan | 🚧 |
+| Direct3D 12 on the host's Vulkan: a first triangle | 🚧 |
 | 32-bit programs | 🟡 |
-| x64 programs on ARM64 | 📋 |
+| x64 programs on ARM64, by Windows's own translator: small ones | 🧪 |
 
 <sub>✅ works · 🟡 works in part · 🧪 barely tried · 🚧 being worked on · 📋 planned · ❌ not yet</sub>
 
