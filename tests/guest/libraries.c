@@ -35,6 +35,9 @@ API long BCryptCloseAlgorithmProvider(H, U32);
 API long BCryptHash(H, B *, U32, B *, U32, B *, U32);
 API long BCryptGenRandom(H, B *, U32, U32);
 API long BCryptResolveProviders(const W *, U32, const W *, const W *, U32, U32, U32 *, void **);
+API long BCryptEnumContextFunctions(U32, const W *, U32, U32 *, void **);
+API long BCryptEnumContextFunctionProviders(U32, const W *, U32, const W *, U32 *, void **);
+API long BCryptQueryProviderRegistration(const W *, U32, U32, U32 *, void **);
 API void BCryptFreeBuffer(void *);
 // IPHLPAPI
 API U32 GetCurrentThreadCompartmentId(void);
@@ -89,6 +92,20 @@ static void cryptography(void) {
   struct { U32 n; struct { U32 interface; const W *function, *provider; } **list; } *r = refs;
   IS(r->n >= 1, 1); IS(r->list[0]->interface, 2); IS(same(r->list[0]->function, L"SHA256"), 1); IS(length(r->list[0]->provider) > 8, 1);
   BCryptFreeBuffer(refs);
+  // The cipher suites of TLS, in the order of preference.
+  struct { U32 n; const W **list; } *s = 0; int suite = 0; size = 0;
+  IS(BCryptEnumContextFunctions(1, L"SSL", 0x10002, &size, (void **)&s), 0); if (!s) return;
+  IS(s->n > 4, 1); for (U32 i = 0; i < s->n; i++) suite += same(s->list[i], L"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384");
+  IS(suite, 1); BCryptFreeBuffer(s); s = 0; size = 0;
+  IS(BCryptEnumContextFunctionProviders(1, 0, 0x10002, L"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", &size, (void **)&s), 0); if (!s) return;
+  IS(s->n, 1); IS(same(s->list[0], L"Microsoft SSL Protocol Provider"), 1); BCryptFreeBuffer(s); s = 0; size = 0;
+  // What that provider offers to programs.
+  struct { U32 aliases; const W **names; struct { const W *file; U32 n; struct { U32 interface, flags, n; const W **list; } **offers; } *user, *kernel; } *p = 0;
+  IS(BCryptQueryProviderRegistration(L"Microsoft SSL Protocol Provider", 1, 0x10002, &size, (void **)&p), 0); if (!p) return;
+  IS(same(p->user->file, L"ncryptsslp.dll"), 1); IS(p->kernel == 0, 1); IS(p->user->n, 1); IS(p->user->offers[0]->interface, 0x10002);
+  IS(p->user->offers[0]->n > 4, 1); IS(p->user->offers[0]->list[0][0], 'T'); BCryptFreeBuffer(p); p = 0; size = 0;
+  IS(BCryptQueryProviderRegistration(L"Microsoft SSL Protocol Provider", 1, 1, &size, (void **)&p), (long)0xC0000225);
+  IS(BCryptEnumContextFunctions(1, L"None such", 0x10002, &size, (void **)&s), (long)0xC0000225);
 }
 
 static void network(void) {

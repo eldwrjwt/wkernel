@@ -178,15 +178,15 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
     if word(0) != MAGIC {
         return Err(INVALID_PARAMETER);
     }
+    let text = |at: usize| -> Option<String> {
+        let from = u64::from_le_bytes(request[at..at + 8].try_into().unwrap());
+        let from = usize::try_from(from).ok()?;
+        Some(string(request.get(from..)?))
+    };
     match word(4) {
         // Notification when the configuration changes, which it does not.
         0x1_0500 | 0x1_0501 => Ok((SUCCESS, 0)),
         0x2_0000 if given >= 0x30 => {
-            let text = |at: usize| -> Option<String> {
-                let from = u64::from_le_bytes(request[at..at + 8].try_into().unwrap());
-                let from = usize::try_from(from).ok()?;
-                Some(string(request.get(from..)?))
-            };
             let (context, function, provider) = (text(8), text(0x18), text(0x20));
             note!("providers of {function:?} in {provider:?}, interface {:#x} mode {}", word(0x10), word(0x28));
             let refs = resolve(context.as_deref(), word(0x10), function, provider, word(0x28));
@@ -194,6 +194,33 @@ pub fn control(cx: &mut Cx) -> Result<(Status, u64)> {
                 return Err(NOT_FOUND);
             }
             answer(&marshal(&refs), out, room)
+        }
+        // What a provider says that it can do.
+        2 if given >= 0x28 => {
+            let name = text(8).ok_or(INVALID_PARAMETER)?;
+            let found = registration(&name, word(0x10), word(0x14)).ok_or(NOT_FOUND)?;
+            answer(&marshal_registration(&found), out, room)
+        }
+        // The names of the functions for an interface, such as the cipher suites of TLS, and of
+        // the providers of a function.
+        f @ (0x1_0202 | 0x1_0302) if given >= 0x68 => {
+            let table = match word(8) {
+                1 => "Local",
+                2 => "Domain",
+                _ => return Err(INVALID_PARAMETER),
+            };
+            let context = text(0x10).filter(|c| !c.is_empty()).unwrap_or("Default".into());
+            let mut r = registry();
+            let path = format!(r"{CONFIGURATION}\Configuration\{table}\{context}\{:08X}", word(0x18));
+            let mut key = open(&mut r, None, &path).ok_or(NOT_FOUND)?;
+            let mut list = "Functions";
+            if f == 0x1_0302 {
+                key = open(&mut r, Some(key), &text(0x20).ok_or(INVALID_PARAMETER)?).ok_or(NOT_FOUND)?;
+                list = "Providers";
+            }
+            let names = strings(&mut r, key, list);
+            drop(r);
+            answer(&functions(&names), out, room)
         }
         f => {
             gap!("cryptography configuration function {f:#x}");
@@ -241,6 +268,50 @@ fn strings(r: &mut Open, key: KeyId, name: &str) -> Vec<String> {
     u.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
 
+fn flags(r: &mut Open, key: KeyId) -> u32 {
+    let v = value(r, key, "Flags").unwrap_or_default();
+    v.first_chunk().map_or(0, |v| u32::from_le_bytes(*v))
+}
+
+/// Whether a mode asks for the images of programs, bit 1, or of the kernel, bit 2. Mode 4 takes
+/// what there is.
+fn wants(mode: u32, bit: u32) -> bool {
+    mode & bit != 0 || mode == 4
+}
+
+/// An interface, its flags and its functions.
+type Offer = (u32, u32, Vec<String>);
+
+struct Registration {
+    aliases: Vec<String>,
+    /// File and offers, for programs and for the kernel.
+    images: [Option<(String, Vec<Offer>)>; 2],
+}
+
+/// Interface 0 stands for all.
+fn registration(name: &str, mode: u32, interface: u32) -> Option<Registration> {
+    let mut r = registry();
+    let r = &mut r;
+    let key = open(r, None, &format!(r"{CONFIGURATION}\Providers\{name}"))?;
+    let mut image = |part: &str, bit: u32| {
+        let k = open(r, Some(key), part).filter(|_| wants(mode, bit))?;
+        let mut offers = vec![];
+        for i in (0..).map_while(|i| r.enum_subkey(k, i).ok()).collect::<Vec<_>>() {
+            let name = String::from_utf16_lossy(&i.name);
+            let Ok(number) = u32::from_str_radix(&name, 16) else { continue };
+            if interface == 0 || interface == number {
+                let i = open(r, Some(k), &name)?;
+                offers.push((number, flags(r, i), strings(r, i, "Functions")));
+            }
+        }
+        (!offers.is_empty()).then_some((string(&value(r, k, "Image")?), offers))
+    };
+    let images = [image("UM", 1), image("KM", 2)];
+    let found = images.iter().flatten().count();
+    // Mode 3 is for those with both.
+    (found > usize::from(mode == 3)).then(|| Registration { aliases: strings(r, key, "Aliases"), images })
+}
+
 fn resolve(context: Option<&str>, interface: u32, function: Option<String>, provider: Option<String>, mode: u32) -> Vec<Reference> {
     let mut r = registry();
     let r = &mut r;
@@ -268,13 +339,12 @@ fn resolve(context: Option<&str>, interface: u32, function: Option<String>, prov
                     continue;
                 }
                 let mut image = |part: &str, bit: u32| {
-                    if mode & bit == 0 {
+                    if !wants(mode, bit) {
                         return None;
                     }
                     let k = open(r, None, &format!(r"{CONFIGURATION}\Providers\{p}\{part}"))?;
                     let i = open(r, Some(k), &format!("{i:08X}"))?;
-                    let flags = value(r, i, "Flags").and_then(|v| Some(u32::from_le_bytes(v.get(..4)?.try_into().ok()?)));
-                    Some((string(&value(r, k, "Image")?), flags.unwrap_or(0)))
+                    Some((string(&value(r, k, "Image")?), flags(r, i)))
                 };
                 let images = [image("UM", 1), image("KM", 2)];
                 if images.iter().any(Option::is_some) {
@@ -292,37 +362,85 @@ fn properties(r: &mut Open, function: KeyId) -> Vec<(String, Vec<u8>)> {
     all.map(|v| (String::from_utf16_lossy(&v.name), v.data.to_vec())).collect()
 }
 
-/// CRYPT_PROVIDER_REFS with offsets from its start for pointers.
-fn marshal(refs: &[Reference]) -> Vec<u8> {
-    struct Out(Vec<u8>);
-    impl Out {
-        fn room(&mut self, n: usize) -> usize {
-            let at = self.0.len().next_multiple_of(8);
-            self.0.resize(at + n, 0);
-            at
-        }
-        fn d(&mut self, at: usize, v: u32) {
-            self.0[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        fn q(&mut self, at: usize, v: u64) {
-            self.0[at..at + 8].copy_from_slice(&v.to_le_bytes());
-        }
-        fn bytes(&mut self, slot: usize, b: &[u8]) {
-            let at = self.room(b.len());
-            self.0[at..at + b.len()].copy_from_slice(b);
-            self.q(slot, at as u64);
-        }
-        fn text(&mut self, slot: usize, s: &str) {
-            let b: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-            self.bytes(slot, &b);
-        }
-        /// An array of pointers, for which the slot gets the address.
-        fn array(&mut self, slot: usize, n: usize) -> usize {
-            let at = self.room(8 * n);
-            self.q(slot, if n == 0 { NONE } else { at as u64 });
-            at
+/// A structure with offsets from its start for pointers.
+struct Out(Vec<u8>);
+
+impl Out {
+    fn room(&mut self, n: usize) -> usize {
+        let at = self.0.len().next_multiple_of(8);
+        self.0.resize(at + n, 0);
+        at
+    }
+    fn d(&mut self, at: usize, v: u32) {
+        self.0[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn q(&mut self, at: usize, v: u64) {
+        self.0[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, slot: usize, b: &[u8]) {
+        let at = self.room(b.len());
+        self.0[at..at + b.len()].copy_from_slice(b);
+        self.q(slot, at as u64);
+    }
+    fn text(&mut self, slot: usize, s: &str) {
+        let b: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        self.bytes(slot, &b);
+    }
+    /// An array of pointers, for which the slot gets the address.
+    fn array(&mut self, slot: usize, n: usize) -> usize {
+        let at = self.room(8 * n);
+        self.q(slot, if n == 0 { NONE } else { at as u64 });
+        at
+    }
+    /// A number of strings and the address of the list of them.
+    fn names(&mut self, slot: usize, names: &[String]) {
+        self.d(slot, names.len() as u32);
+        let list = self.array(slot + 8, names.len());
+        for (i, name) in names.iter().enumerate() {
+            self.text(list + 8 * i, name);
         }
     }
+    fn end(mut self) -> Vec<u8> {
+        let end = self.0.len().next_multiple_of(8);
+        self.0.resize(end, 0);
+        self.0
+    }
+}
+
+/// CRYPT_CONTEXT_FUNCTIONS and CRYPT_CONTEXT_FUNCTION_PROVIDERS
+fn functions(names: &[String]) -> Vec<u8> {
+    let mut o = Out(vec![0; 0x10]);
+    o.names(0, names);
+    o.end()
+}
+
+/// CRYPT_PROVIDER_REG
+fn marshal_registration(r: &Registration) -> Vec<u8> {
+    let mut o = Out(vec![0; 0x20]);
+    o.names(0, &r.aliases);
+    for (slot, image) in [0x10, 0x18].into_iter().zip(&r.images) {
+        let Some((file, offers)) = image else {
+            o.q(slot, NONE);
+            continue;
+        };
+        let at = o.room(0x18);
+        o.q(slot, at as u64);
+        o.text(at, file);
+        o.d(at + 8, offers.len() as u32);
+        let list = o.array(at + 0x10, offers.len());
+        for (i, (interface, flags, functions)) in offers.iter().enumerate() {
+            let at = o.room(0x18);
+            o.q(list + 8 * i, at as u64);
+            o.d(at, *interface);
+            o.d(at + 4, *flags);
+            o.names(at + 8, functions);
+        }
+    }
+    o.end()
+}
+
+/// CRYPT_PROVIDER_REFS
+fn marshal(refs: &[Reference]) -> Vec<u8> {
     let mut o = Out(vec![0; 0x10]);
     o.d(0, refs.len() as u32);
     let list = o.array(8, refs.len());
@@ -352,7 +470,23 @@ fn marshal(refs: &[Reference]) -> Vec<u8> {
             o.d(at + 8, *flags);
         }
     }
-    let end = o.0.len().next_multiple_of(8);
-    o.0.resize(end, 0);
-    o.0
+    o.end()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registrations() {
+        let offers = vec![(0x1_0002, 1, vec!["A".to_string(), "BC".into()])];
+        let b = marshal_registration(&Registration { aliases: vec![], images: [Some(("x.dll".into(), offers)), None] });
+        let q = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        assert_eq!((q(0), q(8), q(0x18)), (0, NONE, NONE));
+        let image = q(0x10) as usize;
+        assert_eq!((string(&b[q(image) as usize..]), q(image + 8)), ("x.dll".into(), 1));
+        let offer = q(q(image + 0x10) as usize) as usize;
+        assert_eq!((q(offer), q(offer + 8)), (1 << 32 | 0x1_0002, 2));
+        assert_eq!(string(&b[q(q(offer + 0x10) as usize + 8) as usize..]), "BC");
+    }
 }
