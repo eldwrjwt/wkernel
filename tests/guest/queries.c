@@ -30,6 +30,10 @@ API U32 NtAlpcAcceptConnectPort(H *, H, U32, OA *, PORT *, void *, MESSAGE *, vo
 API U32 NtAlpcSendWaitReceivePort(H, U32, MESSAGE *, void *, MESSAGE *, U64 *, void *, I64 *);
 API U32 NtAlpcQueryInformation(H, U32, void *, U32, U32 *);
 API U32 NtAllocateVirtualMemory(H, void **, U64, U64 *, U32, U32);
+API U32 NtAllocateVirtualMemoryEx(H, void **, U64 *, U32, U32, U64 *, U32);
+API U32 NtCreateSection(H *, U32, void *, U64 *, U32, U32, H);
+API U32 NtMapViewOfSectionEx(H, H, void **, I64 *, U64 *, U32, U32, U64 *, U32);
+API U32 NtUnmapViewOfSection(H, void *);
 API U32 NtClose(H);
 API void RtlInitUnicodeString(STR *, const W *);
 API void ExitProcess(U32);
@@ -88,6 +92,13 @@ static void files(void) {
   named(L"C:\\Windows\\System32\\ntdll.dll\\", 4); NAMED(BASIC, 104, 0xC0000103, 0);
   named(L"C:", 4); NAMED(BASIC, 104, 0xC000000D, 0); named(L"NUL", 4); NAMED(BASIC, 104, 0xC0000003, 0);
   named(L"C:\\Windows\\System32\\ntdll.dll", 4); NAMED(SENSITIVE, 4, 0xC0000022, 0);
+  // The identity of a file for another one: no file has any.
+  struct { H to; U64 rest[5]; } track = {0}; H same, other;
+  named(temp, 4); named(L"queries one.txt", n + 4); IS(NtCreateFile(&h, 0x110183, &oa, &io, 0, 0x80, 7, 2, 0x1020, 0, 0), 0);
+  named(L"queries two.txt", n + 4); IS(NtCreateFile(&other, 0x110183, &oa, &io, 0, 0x80, 7, 2, 0x1020, 0, 0), 0); IS(NtCreateFile(&same, 0x100080, &oa, &io, 0, 0, 7, 1, 0x20, 0, 0), 0);
+  IS(NtSetInformationFile(h, &io, &track, 48, 36), 0xC000000D); track.to = other; IS(NtSetInformationFile(h, &io, &track, 48, 36), 0xC00002F0); IS(NtSetInformationFile(h, &io, &track, 12, 36), 0xC0000004);
+  IS(NtSetInformationFile(same, &io, &track, 16, 36), 0xC0000022); track.to = same; IS(NtSetInformationFile(h, &io, &track, 16, 36), 0xC0000022); track.to = (H)0x1234; IS(NtSetInformationFile(h, &io, &track, 16, 36), 0xC0000008);
+  NtClose(h); NtClose(same); NtClose(other); named(L"C:\\Windows\\System32\\ntdll.dll", 4);
   // Who may not read attributes does not get them.
   IS(NtCreateFile(&h, 0x100000, &oa, &io, 0, 0, 7, 1, 0x20, 0, 0), 0); IS(NtQueryInformationFile(h, &io, buf, 104, BASIC), 0xC0000022); NtClose(h);
 }
@@ -136,6 +147,13 @@ static void list(void) {
 }
 static void processes(void) {
   U64 v[2]; U32 n;
+  IS(NtQueryInformationProcess((H)-1, 47, 0, 0, &n), 0xC0000023); IS(n, 2); IS(NtQueryInformationProcess((H)-1, 47, buf, 3, &n), 0xC000000D); IS(NtQueryInformationProcess((H)-1, 47, buf, 2, 0), 0xC000000D); IS(NtQueryInformationProcess((H)-1, 47, buf, 2, &n), 0); IS(*(W *)buf, 0);
+  // What it has to give back of the memory that it may use: nothing. The version comes with the question.
+  U64 debt[4] = {3}; IS(NtQueryInformationProcess((H)-1, 65, debt, 32, 0), 0); IS(debt[0], 3); IS(debt[1] | debt[2] | debt[3], 0); IS(NtQueryInformationProcess((H)-1, 65, debt, 31, 0), 0xC0000004);
+  debt[0] = 2; IS(NtQueryInformationProcess((H)-1, 65, debt, 32, 0), 0xC0000059); debt[0] = 3; debt[1] = 1; IS(NtQueryInformationProcess((H)-1, 65, debt, 32, 0), 0xC000000D);
+#ifndef __aarch64__
+  IS(NtQuerySystemInformation(0xEC, buf, 4, &n), 0xC00000BB);
+#endif
   IS(NtQueryInformationThread((H)-2, 30, v, 16, &n), 0); IS(n, 16); IS(v[0] & 1, 1); IS(v[1], 0); IS(NtQueryInformationThread((H)-2, 30, buf, 32, 0), 0xC0000004);
   IS(NtQueryInformationProcess((H)-1, 50, buf, 0, &n), 0xC0000004); IS(n > 8, 1); IS(NtQueryInformationProcess((H)-1, 50, buf, n, 0), 0); IS(*(W *)(buf + 4) + 6, n);
   IS(NtQueryInformationProcess((H)-1, 19, buf, 4, 0), 0); IS(*(U32 *)buf, 0); IS(NtQueryInformationProcess((H)-1, 19, buf, 8, 0), 0xC0000004);
@@ -151,8 +169,25 @@ static void ports(void) {
   IS(NtAlpcQueryInformation(c, 12, v, 4, &got), 0xC0000004); IS(got, 8); IS(NtAlpcQueryInformation(c, 1, v, 8, 0), 0xC000000D);
 }
 
+// Memory for a kind of processor, which only images are for.
+static void machines(void) {
+#ifdef __aarch64__
+  U64 own = 0xAA64;
+#else
+  U64 own = 0x8664;
+#endif
+  U64 p[] = {6, 0}, size = 0x1000; void *at = 0; H f, image, plain; IOSB io; I64 from = 0;
+  IS(NtAllocateVirtualMemoryEx((H)-1, &at, &size, 0x3000, 4, p, 1), 0xC000000D);
+  named(L"C:\\Windows\\System32\\ntdll.dll", 4); IS(NtCreateFile(&f, 0x100021, &oa, &io, 0, 0, 7, 1, 0x20, 0, 0), 0); IS(NtCreateSection(&image, 0xF001F, 0, 0, 2, 0x1000000, f), 0);
+  size = 0x1000; IS(NtCreateSection(&plain, 0xF001F, 0, &size, 4, 0x8000000, 0), 0);
+  for (int i = 0; i < 4; i++) {
+    p[1] = i == 0 ? 0 : i == 1 ? own : i == 2 ? 0x14C : 0x1234;
+    at = 0; size = 0; U32 st = NtMapViewOfSectionEx(image, (H)-1, &at, &from, &size, 0, 2, p, 1); IS(i < 2 ? (int)st < 0 : st, i < 2 ? 0 : 0xC00000BB); if (at) NtUnmapViewOfSection((H)-1, at);
+    at = 0; size = 0; IS(NtMapViewOfSectionEx(plain, (H)-1, &at, &from, &size, 0, 4, p, 1), i ? 0xC000000D : 0);
+  }
+}
 void start(void) {
-  files(); pipes(); identifiers(); list(); processes(); ports();
+  files(); pipes(); identifiers(); list(); processes(); ports(); machines();
   text(bad ? "FAILED\r\n" : "all passed\r\n");
   ExitProcess(bad);
 }

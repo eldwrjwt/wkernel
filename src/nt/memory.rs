@@ -20,7 +20,10 @@ pub const TABLE: &[(&str, Handler)] = &[
         allocate(cx.a(0), cx.a(1), cx.a(3), cx.d(4), cx.d(5), limit, 0, false)
     }),
     ("NtAllocateVirtualMemoryEx", |cx| {
-        let (limit, align) = requirements(cx.a(5), cx.d(6));
+        let (limit, align, machine) = requirements(cx.a(5), cx.d(6));
+        if machine.is_some() {
+            return Err(INVALID_PARAMETER);
+        }
         allocate(cx.a(0), cx.a(1), cx.a(2), cx.d(3), cx.d(4), limit, align, is_for_native_code(cx.a(5), cx.d(6)))
     }),
     ("NtFreeVirtualMemory", |cx| {
@@ -111,9 +114,9 @@ fn nothing(cx: &mut Cx) -> Result<Status> {
     Ok(SUCCESS)
 }
 
-/// The highest address and the alignment that extended parameters ask for.
-pub fn requirements(list: u64, n: u32) -> (u64, u64) {
-    let (mut limit, mut align) = (u64::MAX, 0);
+/// The highest address, the alignment and the kind of processor that extended parameters ask for.
+pub fn requirements(list: u64, n: u32) -> (u64, u64, Option<u64>) {
+    let (mut limit, mut align, mut machine) = (u64::MAX, 0, None);
     for p in (0..u64::from(n)).map(|i| list + 16 * i) {
         let (kind, v): (u64, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
         match kind & 0xFF {
@@ -126,10 +129,11 @@ pub fn requirements(list: u64, n: u32) -> (u64, u64) {
             },
             // NUMA node and attribute flags do not change what is allocated.
             2 | 5 => {}
+            6 => machine = Some(v),
             k => gap!("extended memory parameter {k}"),
         }
     }
-    (limit, align)
+    (limit, align, machine)
 }
 
 /// Whether a translated program wants to put code for the processor there.

@@ -365,6 +365,27 @@ fn query(cx: &mut Cx) -> Result<Status> {
             let (flags, title) = window(&p)?;
             b.d(flags).w(title.encode_utf16().count() as u16 * 2).wide(&title)
         }
+        // The groups of processors that it uses: there is one.
+        47 if ret == 0 || len & 1 != 0 => return Err(INVALID_PARAMETER),
+        47 if len == 0 => {
+            put(ret, 2u32);
+            return Err(BUFFER_TOO_SMALL);
+        }
+        47 => b.w(0),
+        // PROCESS_COMMIT_RELEASE_INFORMATION: nothing to give back. The question has a version, flags
+        // and how much is given back.
+        65 if len != 32 => return Err(INFO_LENGTH_MISMATCH),
+        65 => {
+            let [version, flags, amount @ ..]: [u32; 4] = unsafe { read(buf) };
+            if version != 3 {
+                return Err(REVISION_MISMATCH);
+            }
+            if flags & !3 != 0 || amount != [0; 2] {
+                return Err(INVALID_PARAMETER);
+            }
+            unsafe { vm::write(buf, [u64::from(flags & 2) << 32 | 3, 0, 0, 0]) };
+            return Ok(SUCCESS);
+        }
         // What was done with each handle, which is kept for nobody.
         32 => return Err(INVALID_PARAMETER),
         // How long it has run, in three clocks, and whether it hangs. It is never suspended as a

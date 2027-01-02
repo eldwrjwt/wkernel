@@ -1352,6 +1352,22 @@ fn set(cx: &mut Cx) -> Result<Status> {
             }
         }
         14 => *f.pos.lock() = unsafe { vm::read(buf) },
+        // The identity of a file goes over to another, for shortcuts. That is an object ID, and
+        // no file has one.
+        36 => {
+            const WRITE_ATTRIBUTES: u32 = 0x100;
+            if len < 16 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            ob::get_for(cx.a(0), WRITE_ATTRIBUTES)?;
+            return Err(match unsafe { vm::read::<u64>(buf) } {
+                0 => INVALID_PARAMETER,
+                to => match ob::get_for(to, WRITE_ATTRIBUTES)? {
+                    Object::File(_) => OBJECTID_NOT_FOUND,
+                    _ => OBJECT_TYPE_MISMATCH,
+                },
+            });
+        }
         // The blocks are the host's affair, but what has none ends there.
         19 => {
             let size: u64 = unsafe { vm::read(buf) };

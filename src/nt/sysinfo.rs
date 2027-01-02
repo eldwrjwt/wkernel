@@ -411,6 +411,11 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
             b.zero(rest)
         }
         0x4F => return superfetch(buf, len, ret),
+        // Keys that sign pointers, which are a matter of ARM64.
+        0xEC if cfg!(target_arch = "x86_64") => {
+            put(ret, 0u32);
+            return Err(NOT_SUPPORTED);
+        }
         c => {
             gap!("NtQuerySystemInformation class {c:#x} length {len:#x}");
             return Err(INVALID_INFO_CLASS);
