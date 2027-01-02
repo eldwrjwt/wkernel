@@ -72,7 +72,7 @@ wkernel 只替换 Windows 的一个部分：内核。上面的一切都是原版
 | 打包应用（UWP），如“设置” | 🟡 |
 | 宿主上的实时窗口，或用 VNC 查看 | 🟡 |
 | 用宿主的 Vulkan 跑 Direct3D 11 | 🚧 |
-| 用宿主的 Vulkan 跑 Direct3D 12：绘制、纹理、深度和计算可用，还不能显示到窗口 | 🚧 |
+| 用宿主的 Vulkan 跑 Direct3D 12：绘制、纹理、深度、计算和窗口显示可用 | 🚧 |
 | 32 位程序 | 🟡 |
 | 在 ARM64 上运行 x64 程序，用 Windows 自带的翻译器，例如 `cmd.exe` 和 PowerShell | 🧪 |
 
