@@ -22,21 +22,24 @@ static void check(int line, U32 got, U32 want) {
   bad++; text("line 0x"); hex(line); text(": "); hex(got); text(", not "); hex(want); text("\r\n");
 }
 #define IS(a, b) check(__LINE__, (U32)(a), (U32)(b))
-enum { CONNECTED = 1, DISCONNECTED = 4, STATE = 8 };
+enum { CONNECTED = 1, CONNECT_QUERY = 2, DISCONNECTED = 4, STATE = 8 };
 
 void start(void) {
   SESSION *s = 0; U32 n = 0, *state; int ok;
   // The console may come after this program, or be on its way.
-  for (int i = 0; i < 300; i++) {
+  for (int i = 0;; i++) {
     ok = WTSEnumerateSessionsW(0, 0, 1, &s, &n);
     if (ok && n == 2 && s[1].state == CONNECTED) break;
+    // It stays like this while Windows 11 is set up, as nobody can sign in yet.
+    if (ok && n == 2 && s[1].state == CONNECT_QUERY && i >= 150) break;
+    if (i == 300) break;
     if (ok) WTSFreeMemory(s);
     Sleep(100);
   }
   IS(ok ? 0 : GetLastError(), 0); IS(n, 2);
   if (ok && n == 2) {
     IS(s[0].id, 0); IS(s[0].state, DISCONNECTED); IS(s[0].name[0], 'S');
-    IS(s[1].id, 1); IS(s[1].state, CONNECTED); IS(s[1].name[0], 'C');
+    IS(s[1].id, 1); IS(s[1].state == CONNECTED || s[1].state == CONNECT_QUERY, 1); IS(s[1].name[0], 'C');
     for (U32 i = 0; i < n; i++) { IS(WTSQuerySessionInformationW(0, i, STATE, (void **)&state, &n), 1); IS(n, 4); IS(*state, s[i].state); n = 2; }
   }
   text(bad ? "FAILED\r\n" : "all passed\r\n");
