@@ -17,6 +17,10 @@ fn unsupported(_: &mut Cx) -> Result<Status> {
 
 pub const TABLE: &[(&str, Handler)] = &[
     ("NtClose", |cx| {
+        // What stands for the own process, thread, session and tokens is no handle, but may be closed.
+        if let -6..=-1 = cx.a(0) as i64 {
+            return Ok(SUCCESS);
+        }
         ob::close(cx.a(0))?;
         super::apphive::settle();
         Ok(SUCCESS)
@@ -101,8 +105,11 @@ pub const TABLE: &[(&str, Handler)] = &[
                     }
                 };
                 let n = name.encode_utf16().count() as u16 * 2;
-                let p = if n == 0 { 0 } else { buf + 16 };
-                let r = reply(buf, len, ret, &Blob::default().w(n).w(n + 2).d(0).q(p).wide(&name).w(0).0);
+                let b = match n {
+                    0 => Blob::default().zero(16),
+                    _ => Blob::default().w(n).w(n + 2).d(0).q(buf + 16).wide(&name).w(0),
+                };
+                let r = reply(buf, len, ret, &b.0);
                 // For files it is the file system that answers, which says it in its own way.
                 match o {
                     Some(Object::File(_)) if r == Err(INFO_LENGTH_MISMATCH) && len >= 16 => Ok(BUFFER_OVERFLOW),

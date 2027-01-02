@@ -276,6 +276,11 @@ const SYSTEM: u32 = 4;
 fn owner(pid: u32, h: u64) -> (u32, u64) {
     if h as u32 >= 0x8000_0000 && (h as i32) < -0x100 { (SYSTEM, h & 0x7FFF_FFFF) } else { (pid, h) }
 }
+/// The same for a handle that is asked for. Those of the kernel are of no use to a program.
+fn reach(pid: u32, h: u64) -> Result<(u32, u64)> {
+    let at = owner(pid, h);
+    if at.1 != h && crate::km::is_guest() { Err(INVALID_HANDLE) } else { Ok(at) }
+}
 
 thread_local! {
     static HOLDER: Cell<u32> = const { Cell::new(0) };
@@ -645,7 +650,7 @@ impl Tables {
         (i as u64 + 1) * 4 + if kernel { KERNEL_BASE } else { 0 }
     }
     pub fn handle(&mut self, pid: u32, h: u64) -> Result<Handle> {
-        let (pid, h) = owner(pid, h);
+        let (pid, h) = reach(pid, h)?;
         let i = (h / 4).wrapping_sub(1) as usize;
         self.table(pid).get(i).copied().flatten().ok_or(INVALID_HANDLE)
     }
@@ -659,12 +664,12 @@ impl Tables {
         Ok(h.id)
     }
     pub fn handle_mut(&mut self, pid: u32, h: u64) -> Result<&mut Handle> {
-        let (pid, h) = owner(pid, h);
+        let (pid, h) = reach(pid, h)?;
         let i = (h / 4).wrapping_sub(1) as usize;
         self.table(pid).get_mut(i).and_then(Option::as_mut).ok_or(INVALID_HANDLE)
     }
     pub fn take(&mut self, pid: u32, h: u64) -> Result<()> {
-        let (pid, h) = owner(pid, h);
+        let (pid, h) = reach(pid, h)?;
         let old = self.handle(pid, h)?;
         self.loses(pid, old.id);
         self.handles_of(pid).clear((h / 4) as usize - 1);
