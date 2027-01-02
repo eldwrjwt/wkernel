@@ -491,9 +491,11 @@ const RIGHTS: u32 = 2;
 const TOKENS: u32 = 4;
 const OBJECTS: u32 = 8;
 const KEYS: u32 = 16;
+/// Each refusal is told once by each process.
+const TOLD: u32 = 32;
 
 /// `--refuse`: a list of what is refused to who may not have it: processes and threads, tokens, named
-/// objects, and calls by handles without the right.
+/// objects, keys, and calls by handles without the right.
 pub fn set_held(list: &str) {
     let bit = |k: &str| match k {
         "processes" => PROCESSES,
@@ -501,6 +503,7 @@ pub fn set_held(list: &str) {
         "tokens" => TOKENS,
         "objects" => OBJECTS,
         "keys" => KEYS,
+        "told" => TOLD,
         "none" => 0,
         k => {
             eprintln!("wkernel: --refuse {k} is not known");
@@ -512,15 +515,20 @@ pub fn set_held(list: &str) {
 
 /// What a refusal comes to.
 fn settle<T>(bit: u32, what: impl std::fmt::Display, instead: T, e: Status) -> Result<T> {
-    if HELD.load(Relaxed) & bit != 0 {
+    let held = HELD.load(Relaxed);
+    let refuses = held & bit != 0;
+    if !refuses || held & TOLD != 0 {
+        let user = super::access::text(&effective().user);
+        let text = format!("{user} in {}: {what}: {e:#x}", crate::kernel::me().path);
+        match refuses {
+            _ if !is_news(&text) => {}
+            true => crate::log::line(format_args!("wkernel: refused to {text}\n")),
+            false => gap!("would be refused to {text}"),
+        }
+    }
+    if refuses {
         note!("refused: {what}: {e:#x}");
         return Err(e);
-    }
-    let t = effective();
-    let user = super::access::text(&t.user);
-    let text = format!("{user} in {}: {what}: {e:#x}", crate::kernel::me().path);
-    if is_news(&text) {
-        gap!("would be refused to {text}");
     }
     Ok(instead)
 }
