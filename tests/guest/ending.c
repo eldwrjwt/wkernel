@@ -30,17 +30,18 @@ static void hex(U32 v) { char b[11]; int i = 10; b[i] = 0; do b[--i] = "01234567
 typedef volatile struct { U32 worked, late, others, first, made, threads, came_back, kept; } SHARED;
 static SHARED *s;
 static U32 *volatile on_stack;
+static volatile U32 ready;
 enum { MARK = 0x5a5a, FIRST = 5, SECOND = 7, IS_TERMINATING = 0xC000010A };
 
 static void work(void *i, void *c, H w) { if (s->others) s->late++; s->worked++; }
-static U32 thread(void *p) { volatile U32 mark = MARK; if (s->others) s->threads++; on_stack = (U32 *)&mark; Sleep(-1); return mark; }
+static U32 thread(void *p) { volatile U32 mark = MARK; if (s->others) s->threads++; on_stack = (U32 *)&mark; __atomic_fetch_add(&ready, 1, __ATOMIC_SEQ_CST); Sleep(-1); return mark; }
 
 static void child(void) {
   H w = CreateThreadpoolWork(work, 0, 0), t;
   for (int i = 0; i < 4; i++) CreateThread(0, 0, thread, 0, 0, 0);
   SubmitThreadpoolWork(w);
   WaitForThreadpoolWorkCallbacks(w, 0);
-  while (!on_stack) Sleep(1);
+  while (ready < 4) Sleep(1);
   s->others = 1;
   // Its workers are needed while they end.
   for (int i = 0; i < 50; i++) SubmitThreadpoolWork(w);
