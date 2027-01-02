@@ -63,7 +63,9 @@ pub fn staff(c: &Completion) {
     p.later(move || {
         let made = super::thread::spawn(g.start, g.arg, g.stack, false, true);
         if let Err(e) = made {
-            gap!("cannot make a pool worker: {e:#x}");
+            if e != PROCESS_IS_TERMINATING {
+                gap!("cannot make a pool worker: {e:#x}");
+            }
             let mut s = g.state.lock();
             s.total -= 1;
             // A worker that came back since then has been taken for this one.

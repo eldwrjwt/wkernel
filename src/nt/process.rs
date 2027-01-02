@@ -156,8 +156,14 @@ pub const TABLE: &[(&str, Handler)] = &[
             crate::boot::trace_callers(cx.frame.sp());
         }
         if cx.a(0) == 0 {
-            // Only the other threads end; the caller goes on to run its exit code.
-            end(me(), cx.d(1), false);
+            // Only the other threads end; the caller goes on to run its exit code. What those held
+            // stays locked, so none may follow that does not know of it.
+            let p = me();
+            let first = p.closing.compare_exchange(RUNNING, cx.d(1).into(), SeqCst, Relaxed).is_ok();
+            if !first || p.ending.load(Acquire) != RUNNING {
+                super::thread::exit(cx.d(1));
+            }
+            end(p, cx.d(1), false);
             return Ok(SUCCESS);
         }
         let p = target(cx.a(0), right::TERMINATE)?;

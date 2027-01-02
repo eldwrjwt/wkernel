@@ -609,7 +609,8 @@ fn end_step(step: u32, last: bool, code: u32) {
         }
         1 => crate::km::thread_leaves(),
         2 if last => {
-            let _ = p.ending.compare_exchange(RUNNING, code.into(), AcqRel, Relaxed);
+            let code = Some(p.closing.load(Acquire)).filter(|c| *c != RUNNING).unwrap_or(code.into());
+            let _ = p.ending.compare_exchange(RUNNING, code, AcqRel, Relaxed);
             if !super::process::alone(p, 1000) {
                 gap!("process {:#x} ends before all its threads", p.pid);
             }
@@ -631,7 +632,9 @@ fn end_step(step: u32, last: bool, code: u32) {
             unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut used) };
             *t.used.lock() = usage::at_end(&used);
             kernel::end_thread(&mut tables(), t, code);
-            if !last {
+            // A process that has ended its other threads still takes locks they waited for, and
+            // the lists of those who wait lie on their stacks.
+            if !last && p.closing.load(Acquire) == RUNNING {
                 free_memory(t.teb);
             }
         }
@@ -820,8 +823,19 @@ pub fn spawn(entry: u64, arg: u64, stack: (u64, u64), suspended: bool, quiet: bo
         // LoaderWorker is bit 13: a thread that the loader is not told about.
         note!("pool worker");
     }
+    let closing = || match me().closing.load(SeqCst) {
+        RUNNING => None,
+        code => Some(code as u32),
+    };
+    if closing().is_some() {
+        return Err(PROCESS_IS_TERMINATING);
+    }
     let start = prepare(me().peb.load(Relaxed), entry, arg, stack)?;
     let t = kernel::new_thread(start, entry, suspended)?;
+    // Who ends the others may not have seen this one.
+    if let Some(code) = closing() {
+        t.kill(code);
+    }
     let run = t.clone();
     let made = kernel::host_thread(1 << 17, move || guest_thread(run, start));
     if !made {

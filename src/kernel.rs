@@ -156,6 +156,8 @@ pub struct Process {
     pub exit: AtomicU64,
     /// The exit code for a process that is to end, or RUNNING.
     pub ending: AtomicU64,
+    /// The same of its threads but the one that ends them and goes on: no others follow.
+    pub closing: AtomicU64,
     pub started: u64,
     /// When it ended, and the time it had used in the kernel and outside.
     pub used: Mutex<[u64; 3]>,
@@ -571,6 +573,7 @@ pub fn spawn(plan: Plan) -> Result<(Arc<Process>, Arc<Thread>)> {
         live: AtomicU32::new(1),
         exit: AtomicU64::new(RUNNING),
         ending: AtomicU64::new(RUNNING),
+        closing: AtomicU64::new(RUNNING),
         graphical: AtomicU32::new(0),
         resolution: AtomicU32::new(0),
         starting: Mutex::default(),

@@ -13,7 +13,7 @@ for t in tokens unwind access; do scripts/pipes.sh $exe "$out/guests" "$nano" $t
 scripts/pipes.sh $exe "$out/guests" "$nano" names --refuse processes,rights,tokens,objects,keys
 scripts/output.sh $exe "$out/guests/hello.exe" "$out/output" "$nano" "$out/terminal/terminal.exe"
 all() {
-  for t in jobs queries calls devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks rest alerts hives firmware sockets; do echo "$t $nano"; done
+  for t in jobs queries calls devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks rest alerts ending hives firmware sockets; do echo "$t $nano"; done
   [ -z "$core" ] || for t in devices sessions states; do echo "$t $core"; done
   # Nano Server has no 32-bit part, and Server Core may be without.
   if [ $arch = arm64 ]; then echo "narrow: skipped, programs for x86 do not start on ARM64 yet" >&2
@@ -22,10 +22,10 @@ all() {
 }
 all | while read -r t root; do
   # They start a whole system and tell on its console how it went.
-  case $t in queries|calls|devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|descriptors|handles|locks|rest|alerts|hives|firmware) script=jobs;; sessions|states) script=devices;; *) script=$t;; esac
+  case $t in queries|calls|devmake|transact|writes|conopen|counters|ports|disconnect|stubs|places|deletes|mapped|attributes|descriptors|handles|locks|rest|alerts|ending|hives|firmware) script=jobs;; sessions|states) script=devices;; *) script=$t;; esac
   TEST=$t scripts/$script.sh $exe "$out/$t" "$root" "$out/terminal/terminal.exe" < /dev/null > "$out/$t.txt" 2>&1 || :
   # Each part says how it went; one that hangs says nothing.
-  case $t in sockets) parts=2;; narrow) parts=4;; *) parts=1;; esac
+  case $t in sockets) parts=2;; narrow) parts=5;; *) parts=1;; esac
   if grep -a 'FAILED' "$out/$t.txt" || [ "$(grep -ao 'all passed' "$out/$t.txt" | wc -l)" -lt $parts ]; then echo "$t: failed, see $out/$t.txt"; exit 1; fi
   echo "$t: passed"
 done
