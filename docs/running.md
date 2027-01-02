@@ -158,6 +158,16 @@ the path of the host's `libvulkan.so.1`.
 
 `guest/vulkan/test/run.sh` runs the tests of the bridge itself.
 
+## x64 programs on ARM64
+
+Windows' own translator runs them, and learns from the registry what the processor can do. That is what the host
+shows, with one exception. Some processors have the ordered loads of FEAT_LRCPC2 (`ldapur`), but let them wait for
+every earlier store of release, which those of FEAT_LRCPC (`ldapr`) need not. The translator would use `ldapur`, and
+programs take twice as long. So at the start both are measured, and if `ldapur` takes four times as long as `ldapr`,
+the guest hears of FEAT_LRCPC only: less than there is, but nothing that is not there. The log says what was
+measured and told.
+With `--host-lrcpc` the guest hears what the host has.
+
 ## When something goes wrong
 
 For finding out what goes wrong there are `--trace` (every system call; slow), `--trace-in` (those of

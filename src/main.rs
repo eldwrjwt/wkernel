@@ -28,7 +28,7 @@ mod win32k;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--trace-in PROGRAM] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--pku] [--run COMMAND]
+const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--trace-in PROGRAM] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--host-lrcpc] [--pku] [--run COMMAND]
                [--input PATH] [--screen FILE] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--files TABLE] [--refuse LIST] [--bare]
                PROGRAM [ARGS...]
   --root DIR  host directory that is drive C:
@@ -63,6 +63,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               only merge a differencing hive of a container image with the hive of the layer below
   --strict    stop at the first system call that is not implemented
   --slow      let every system call trap instead of rewriting the stubs of images
+  --host-lrcpc
+              on ARM64: tell programs that the processor has ldapur (FEAT_LRCPC2) also where that is slow
   --pku       keep guest code out of the kernel's heap with a memory protection key
   --run COMMAND
               with smss.exe as PROGRAM: start this in a console on the terminal when the system is up;
@@ -163,6 +165,10 @@ fn main() {
             "--walk" => km::debug::want_walk(&it.next().unwrap_or_default()),
             "--stop" => km::debug::set_stop(),
             "--slow" => trap::set_slow(),
+            "--host-lrcpc" => {
+                #[cfg(target_arch = "aarch64")]
+                arch::tell_host_level()
+            }
             "--pku" => {
                 if !heap::protect() {
                     eprintln!("wkernel: no memory protection keys here, going on without");

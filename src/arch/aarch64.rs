@@ -18,6 +18,9 @@ mod across;
 mod ordered;
 pub use ordered::told;
 
+mod lrcpc;
+pub use lrcpc::tell_host_level;
+
 mod access;
 pub use access::*;
 
@@ -40,19 +43,18 @@ pub fn processor_vendor() -> String {
 
 /// What the tables of a firmware have: the register with maker, part and revision.
 pub fn processor_id() -> u64 {
-    identity().iter().find(|r| r.0 == 0x4000).map_or(0, |r| r.1)
+    host_identity().iter().find(|r| r.0 == 0x4000).map_or(0, |r| r.1)
 }
 
 /// The processor's part number and revision.
 pub fn processor_level() -> (u16, u16) {
-    let midr = identity().iter().find(|r| r.0 == 0x4000).map_or(0, |r| r.1);
+    let midr = host_identity().iter().find(|r| r.0 == 0x4000).map_or(0, |r| r.1);
     ((midr >> 4) as u16 & 0xFFF, (midr >> 12) as u16 & 0xF00 | midr as u16 & 0xF)
 }
 
 /// The registers that tell what the processor is and can do, as far as the host shows them, by the
-/// numbers in the instructions that read them. Where the host shows less than there is, programs
-/// are not to use it either.
-pub fn identity() -> Vec<(u16, u64)> {
+/// numbers in the instructions that read them.
+fn host_identity() -> Vec<(u16, u64)> {
     macro_rules! read {
         ($($op1:literal $crm:literal $op2:literal),*) => {
             vec![$((0x4000 | $op1 << 11 | $crm << 3 | $op2, {
@@ -67,6 +69,16 @@ pub fn identity() -> Vec<(u16, u64)> {
     if unsafe { libc::getauxval(libc::AT_HWCAP) } & libc::HWCAP_CPUID != 0 {
         // MIDR, PFR0 to 2, ZFR0, SMFR0, DFR0 and 1, ISAR0 to 2, MMFR0 to 3.
         all.extend(read!(0 0 0, 0 4 0, 0 4 1, 0 4 2, 0 4 4, 0 4 5, 0 5 0, 0 5 1, 0 6 0, 0 6 1, 0 6 2, 0 7 0, 0 7 1, 0 7 2, 0 7 3));
+    }
+    all
+}
+/// What the registry tells programs of them: these instructions are not for programs of Windows.
+/// Where the host shows less than there is, programs are not to use it either, and one thing may be
+/// told of less, see `lrcpc`. For the first process, as it takes a measurement.
+pub fn identity() -> Vec<(u16, u64)> {
+    let mut all = host_identity();
+    for (_, v) in all.iter_mut().filter(|r| r.0 == lrcpc::REGISTER) {
+        *v = lrcpc::shown(*v);
     }
     all
 }
