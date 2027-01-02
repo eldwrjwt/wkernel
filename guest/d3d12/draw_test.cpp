@@ -17,6 +17,7 @@
 #include "container_reader.h"
 #include "core.h"
 #include "create.h"
+#include "lose.h"
 #include "shaders.h"
 
 System host;
@@ -45,10 +46,12 @@ constexpr Scene SCENES[] = {{"triangle", false, false, false}, {"geometry shader
                             {"all stages, lines", true, true, true}};
 using Picture = std::vector<uint32_t>;
 
+static bool may_be_lost;
 static HRESULT device_here(ID3D12Device **out) {
   static void *library = dlopen("libvulkan.so.1", RTLD_NOW);
   if (!library) puts(dlerror()), exit(1);
-  return new_device(reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vkGetInstanceProcAddr")), out);
+  lose::real = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vkGetInstanceProcAddr"));
+  return new_device(may_be_lost ? lose::of_instance : lose::real, out);
 }
 static void wait(ID3D12Device *d, ID3D12CommandQueue *q) {
   ID3D12Fence *f;
@@ -166,6 +169,7 @@ struct Driver {
   ddi::CommandListTable c;
   ddi::CommandListTable second;
   ddi::CommandQueueTable u;
+  static inline void (*on_error)(ddi::Result);
   ddi::DeviceSize size;
   ddi::CreateDevice with;
   static inline void *table_of_list; // what the driver said of the last one
@@ -175,7 +179,7 @@ struct Driver {
   Driver(const ddi::KernelCallbacks *kernel = nullptr, decltype(ddi::Callbacks::create_context_virtual) context = nullptr) {
     host.create = [](ID3D12Device **out) -> ddi::Result { return device_here(out); };
     host.log = [](const char *line) { puts(line); };
-    static ddi::Callbacks callbacks = {[](void *, ddi::Result r) { printf("FAILED: the driver reports %08x\n", unsigned(r)), exit(1); },
+    static ddi::Callbacks callbacks = {[](void *, ddi::Result r) { if (on_error) return on_error(r); printf("FAILED: the driver reports %08x\n", unsigned(r)), exit(1); },
                                              [](void *, ddi::Result r) { printf("FAILED: the list reports %08x\n", unsigned(r)), exit(1); },
                                              [](void *, void *table) { table_of_list = table; }, nullptr, nullptr, {}};
     callbacks.create_context_virtual = context;
@@ -482,6 +486,54 @@ static int order() {
   return failed;
 }
 
+// Work that waits and work that comes end when the GPU is gone. The runtime hears of it once for each queue.
+static int lost() {
+  using namespace std::chrono_literals;
+  Kernel kernel;
+  auto table = kernel.table();
+  static std::atomic<int> told;
+  static ddi::Result reason;
+  may_be_lost = true;
+  int failed = 0;
+  auto expect = [&](const char *what, bool so) { if (!so) failed++, printf("lost: %s: FAILED\n", what); };
+  {
+    Driver x(&table, kernel.context);
+    Driver::on_error = [](ddi::Result r) { reason = r, told++; };
+    auto *q = x.memory<ddi::CommandQueue>(64);
+    ddi::CreateCommandQueue c = {7, 1, 0, nullptr};
+    DO(x.t.create_command_queue(x.d, &c, q, nullptr));
+    auto soon = [&] {
+      std::unique_lock l(kernel.lock);
+      return kernel.moved.wait_for(l, 3s, [&] { return kernel.idle(); });
+    };
+    x.u.execute(q, 0, nullptr);
+    expect("the first work ends", soon() && !told);
+    kernel.wait_in_all(1);
+    x.u.execute(q, 0, nullptr);
+    lose::now = true;
+    kernel.signal(1, 1);
+    expect("work that is there ends", soon());
+    for (int i = 0; i < 3; i++) x.u.execute(q, 0, nullptr);
+    expect("work that comes ends", soon());
+    expect("the runtime hears of it once", told == 1 && reason == ddi::DEVICE_REMOVED);
+    x.t.destroy_command_queue(x.d, q), free(q);
+    lose::now = false;
+    // The program makes another device, on the same adapter.
+    auto *d = x.memory<ddi::Device>(x.a.device_size(x.adapter, &x.size));
+    auto again = x.with;
+    again.device = d;
+    expect("another device comes", x.a.create_device(x.adapter, &again) == ddi::OK);
+    q = x.memory<ddi::CommandQueue>(64);
+    DO(x.t.create_command_queue(d, &c, q, nullptr));
+    x.u.execute(q, 0, nullptr);
+    expect("the other works", soon() && told == 1);
+    x.t.destroy_command_queue(d, q), free(q), x.a.destroy_device(d), free(d);
+  }
+  Driver::on_error = nullptr, may_be_lost = false;
+  printf("lost: %s\n", failed ? "FAILED" : "ok");
+  return failed;
+}
+
 static int questions() {
   int failed = 0;
   Driver x;
@@ -725,7 +777,7 @@ static int damage(uint32_t count, uint32_t seed, bool code) {
 int main(int n, char **v) {
   if (n > 1 && !strcmp(v[1], "damage")) return damage(n > 2 ? atoi(v[2]) : 200, n > 3 ? atoi(v[3]) : 1, n > 4);
   if (n > 1 && !strcmp(v[1], "bench")) return bench(), 0;
-  int failed = pictures() + refusals() + questions() + order();
+  int failed = pictures() + refusals() + questions() + order() + lost();
   puts(failed ? "draw_test: FAILED" : "draw_test: ok");
   return failed != 0;
 }

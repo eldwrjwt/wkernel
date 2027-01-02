@@ -323,6 +323,8 @@ struct Rect {
 };
 
 // What the runtime does for a driver: D3D12DDI_CORELAYER_DEVICECALLBACKS_0062.
+// D3DDDIERR_DEVICEREMOVED. The runtime takes another number for a mistake of the driver's.
+constexpr Result DEVICE_REMOVED = int32_t(0x88760870);
 struct Callbacks {
   void (*set_error)(void *runtime_device, Result);
   void (*set_command_list_error)(void *runtime_list, Result);

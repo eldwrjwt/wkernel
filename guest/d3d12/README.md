@@ -20,7 +20,8 @@ says so once in the log, and fails where it can.
 | `create`, `settings` | a device of vkd3d-proton's, and its settings |
 | `windows` | the export and the log |
 | `core_test`, `draw_test` | tests without and with a GPU. `draw_test bench` measures, `draw_test damage` tries damaged parts. |
-| `guest_test` | `guest_test12.exe`, for the guest: a triangle on the first adapter and on WARP, the order of queues, what is too much |
+| `guest_test` | `guest_test12.exe`, for the guest: a triangle on the first adapter and on WARP, the order of queues, what is too much, processes that are killed |
+| `lose` | for tests: a Vulkan that loses the device when it is told to |
 
 `build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler
 checks memory in the tests too.
@@ -40,6 +41,9 @@ made, and the device stays good.
 
 Whatever goes wrong, the program hears that memory is short: with any other error of a driver the runtime gives up the device. The log has
 the real reason.
+
+`guest_test12.exe` also loses the device on purpose if `lose.dll` stands in for the Vulkan library: in `System32`, rename
+`vulkan-1.dll` to `vulkan-2.dll` and copy `lose.dll` to `vulkan-1.dll`.
 
 ## Licence
 

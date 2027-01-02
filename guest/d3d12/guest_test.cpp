@@ -45,6 +45,7 @@ struct Device {
   ID3D12GraphicsCommandList *l;
   ID3D12Fence *f;
   UINT64 n = 0;
+  bool lost = false; // as the test wants it
 
   explicit Device(IDXGIAdapter *adapter) {
     DO(function<decltype(D3D12CreateDevice)>("d3d12.dll", "D3D12CreateDevice")(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)));
@@ -55,7 +56,7 @@ struct Device {
     DO(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)));
   }
   ~Device() {
-    DO(d->GetDeviceRemovedReason());
+    EXPECT((d->GetDeviceRemovedReason() < 0) == lost);
     f->Release(), l->Release(), a->Release(), q->Release();
     EXPECT(!d->Release());
   }
@@ -221,6 +222,93 @@ static void order(IDXGIAdapter *adapter) {
   other->Release(), last->Release(), first->Release();
 }
 
+static double seconds() { return double(GetTickCount64()) / 1000; }
+
+// The program goes while its queue waits for what never comes.
+static void left_waiting(IDXGIAdapter *adapter) {
+  double start;
+  {
+    Device x(adapter);
+    ID3D12Fence *never;
+    DO(x.d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&never)));
+    DO(x.q->Wait(never, 1));
+    x.run();
+    start = seconds();
+    never->Release();
+  }
+  printf("a queue that waits for ever: gone after %.1f s\n", seconds() - start);
+  EXPECT(seconds() - start < 5);
+}
+
+// Another process, which says when it is at work, and works until it is killed. It always has work that waits.
+static void work_for_ever(IDXGIAdapter *adapter, HANDLE at_work) {
+  Device x(adapter);
+  ID3D12Fence *gate;
+  DO(x.d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+  DO(x.l->Close());
+  ID3D12CommandList *all[] = {x.l};
+  for (UINT64 i = 1;; i++) {
+    DO(x.q->Wait(gate, i));
+    x.q->ExecuteCommandLists(1, all);
+    DO(x.q->Signal(x.f, i));
+    x.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)->Release();
+    if (i > 4) DO(gate->Signal(i - 4)), DO(x.f->SetEventOnCompletion(i - 4, nullptr));
+    if (i == 20) SetEvent(at_work);
+  }
+}
+static void killed(IDXGIAdapter *adapter) {
+  Device x(adapter); // has to go on
+  DO(x.l->Close());
+  ID3D12CommandList *all[] = {x.l};
+  SECURITY_ATTRIBUTES inherit = {sizeof inherit, nullptr, TRUE};
+  for (int i = 0; i < 5; i++) {
+    HANDLE at_work = CreateEventA(&inherit, TRUE, FALSE, nullptr);
+    char line[MAX_PATH + 40];
+    line[0] = '"';
+    DWORD n = GetModuleFileNameA(nullptr, line + 1, MAX_PATH);
+    snprintf(line + 1 + n, sizeof line - 1 - n, "\" child %llu", static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(at_work)));
+    STARTUPINFOA start = {};
+    start.cb = sizeof start;
+    PROCESS_INFORMATION p;
+    if (!CreateProcessA(nullptr, line, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &start, &p)) printf("FAILED: no child\n"), ExitProcess(1);
+    HANDLE either[] = {at_work, p.hProcess};
+    EXPECT(WaitForMultipleObjects(2, either, FALSE, 20000) == WAIT_OBJECT_0);
+    Sleep(7 * i);
+    TerminateProcess(p.hProcess, 7);
+    EXPECT(WaitForSingleObject(p.hProcess, 5000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    GetExitCodeProcess(p.hProcess, &code);
+    EXPECT(code == 7);
+    x.q->ExecuteCommandLists(1, all);
+    DO(x.q->Signal(x.f, ++x.n)), x.wait();
+    CloseHandle(p.hProcess), CloseHandle(p.hThread), CloseHandle(at_work);
+  }
+  puts("5 processes killed at work");
+}
+
+// Needs lose.dll in the place of vulkan-1.dll.
+static void lost(IDXGIAdapter *adapter) {
+  auto *lose_now = reinterpret_cast<void (*)(bool)>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleA("vulkan-1.dll"), "lose_now")));
+  if (!lose_now) return;
+  double start = seconds();
+  {
+    Device x(adapter);
+    x.run(), x.wait();
+    lose_now(true);
+    ID3D12CommandList *all[] = {x.l};
+    x.q->ExecuteCommandLists(1, all);
+    x.q->Signal(x.f, ++x.n), x.f->SetEventOnCompletion(x.n, nullptr);
+    HRESULT r = x.d->GetDeviceRemovedReason();
+    printf("a lost device: %08lx after %.1f s\n", static_cast<unsigned long>(r), seconds() - start);
+    EXPECT(r < 0 && seconds() - start < 5);
+    x.lost = true;
+  }
+  lose_now(false);
+  Device again(adapter);
+  again.run(), again.wait();
+  puts("another device works");
+}
+
 static LONG WINAPI crashed(EXCEPTION_POINTERS *e) {
   auto *at = static_cast<char *>(e->ExceptionRecord->ExceptionAddress);
   if (!at) at = *reinterpret_cast<char **>(e->ContextRecord->Rsp), printf("a call of 0 from\n");
@@ -232,7 +320,7 @@ static LONG WINAPI crashed(EXCEPTION_POINTERS *e) {
   ExitProcess(1);
 }
 
-int main() {
+int main(int argc, char **argv) {
   SetUnhandledExceptionFilter(crashed);
   setvbuf(stdout, nullptr, _IONBF, 0);
   IDXGIFactory4 *f;
@@ -241,6 +329,7 @@ int main() {
   DO(CreateDXGIFactory1(IID_PPV_ARGS(&f)));
   DO(f->EnumAdapters(0, &first));
   DO(f->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
+  if (argc > 2 && !strcmp(argv[1], "child")) work_for_ever(first, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(strtoull(argv[2], nullptr, 10))));
   first->GetDesc(&desc);
   printf("the first adapter is %ls\n", desc.Description);
   auto own = triangle(first, too_much), theirs = triangle(warp);
@@ -254,6 +343,9 @@ int main() {
   printf("triangle: middle %08x corner %08x, %zu pixels covered, %zu elsewhere, %zu colors differ by at most %d\n", own[SIDE / 2 * SIDE + SIDE / 2], own[0], covered, elsewhere, rounded, most);
   EXPECT(covered > 100 && !elsewhere && most <= 1 && own[0] == CLEAR);
   order(first);
+  left_waiting(first);
+  killed(first);
+  lost(first);
   puts(failed ? "guest_test12: FAILED" : "guest_test12: ok");
   return failed;
 }

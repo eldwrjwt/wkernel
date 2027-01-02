@@ -69,9 +69,12 @@ struct Order {
   void *runtime;
   void *in, *out;
   KernelFence arrived, done;
+  const Callbacks *callbacks;
+  ID3D12Device *device;
   ID3D12CommandQueue *queue;
   ID3D12Fence *go, *finished; // the same two for vkd3d-proton
   uint64_t turn, work;
+  bool told; // that the device is lost
   Watcher arrivals, ends;
 
   Result make_fence(KernelFence *f) {
@@ -100,7 +103,7 @@ Result start_order(const CreateDevice &c, void *runtime_queue, ID3D12Device *dev
   if (!c.kernel) return OK;
   auto *o = new (std::nothrow) Order();
   if (!o) return OUT_OF_MEMORY;
-  o->kernel = c.kernel, o->runtime = c.runtime, o->queue = queue;
+  o->kernel = c.kernel, o->runtime = c.runtime, o->callbacks = c.callbacks, o->device = device, o->queue = queue;
   Result r = o->make_fence(&o->arrived);
   if (r >= 0) r = o->make_fence(&o->done);
   for (void **context : {&o->in, &o->out}) {
@@ -120,6 +123,8 @@ Result start_order(const CreateDevice &c, void *runtime_queue, ID3D12Device *dev
       });
       o->ends.start([o](uint64_t n) {
         o->finished->SetEventOnCompletion(n, nullptr); // without an event it waits; a lost device has all
+        // vkd3d-proton says it nowhere else. The program hears of it before its own fences come.
+        if (o->device->GetDeviceRemovedReason() < 0 && !o->told) o->told = true, o->callbacks->set_error(o->runtime, DEVICE_REMOVED);
         o->signal(o->done, n);
         return n;
       });
@@ -138,10 +143,9 @@ void before_work(Order *o) {
 
 void after_work(Order *o) {
   uint64_t n = ++o->work;
-  bool lost = o->queue->Signal(o->finished, n) < 0;
+  o->queue->Signal(o->finished, n);
   ContextFences f = {o->out, 1, &o->done.handle, &n, {}};
   o->kernel->wait_from_gpu(o->runtime, &f);
-  if (lost) o->finished->Signal(n); // others go on without the GPU
   o->ends.ask(n);
 }
 

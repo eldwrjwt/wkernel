@@ -47,3 +47,5 @@ libs="-Wl,--start-group $(find "$dir/build/libs" "$dir/build/subprojects" -name 
 x86_64-w64-mingw32-g++ $warn -flto -shared -static -s "$dir/out/"{create,adapter,core,order,shader,parts,windows,settings}.obj $libs $wrap \
   -lgdi32 -ldxgi -lole32 -lversion -lpathcch -o "$dir/out/wkgpu12.dll"
 x86_64-w64-mingw32-g++ $warn -static -s "$here/guest_test.cpp" -o "$dir/out/guest_test12.exe" -ldxgi -ldxguid
+printf 'LIBRARY vulkan-1.dll\nEXPORTS\n  vkGetInstanceProcAddr = wrapped\n  lose_now\n' > "$dir/out/lose.def"
+x86_64-w64-mingw32-g++ $warn $api -shared -static -s "$here/lose.cpp" "$dir/out/lose.def" -o "$dir/out/lose.dll"

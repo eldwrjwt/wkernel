@@ -16,5 +16,10 @@ HRESULT new_device(PFN_vkGetInstanceProcAddr vulkan, ID3D12Device **out) {
   vkd3d_device_create_info device = {};
   device.minimum_feature_level = D3D_FEATURE_LEVEL_11_0;
   device.instance_create_info = &instance;
+  HRESULT r = vkd3d_create_device(&device, IID_ID3D12Device, reinterpret_cast<void **>(out));
+  if (r < 0 || (*out)->GetDeviceRemovedReason() >= 0) return r;
+  // All in a process get the same one, also a lost one while anybody still has it.
+  (*out)->Release(), *out = nullptr;
+  device.independent = true;
   return vkd3d_create_device(&device, IID_ID3D12Device, reinterpret_cast<void **>(out));
 }
