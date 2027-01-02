@@ -75,22 +75,31 @@ pub fn now() -> Option<Time> {
 fn question(to: &OwnedFd, n: u64) -> Option<Time> {
     let fd = to.as_raw_fd();
     unsafe {
-        if libc::send(fd, (&raw const n).cast(), 8, libc::MSG_NOSIGNAL) != 8 {
+        if whole(|| libc::send(fd, (&raw const n).cast(), 8, libc::MSG_NOSIGNAL)) != 8 {
             return None;
         }
         loop {
             // A library that does not come back is none.
             let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            if libc::poll(&mut p, 1, 20_000) <= 0 {
+            if whole(|| libc::poll(&mut p, 1, 20_000) as isize) <= 0 {
                 return None;
             }
             let mut t = Time::default();
-            if libc::recv(fd, (&raw mut t).cast(), size_of::<Time>(), 0) != size_of::<Time>() as isize {
+            if whole(|| libc::recv(fd, (&raw mut t).cast(), size_of::<Time>(), 0)) != size_of::<Time>() as isize {
                 return None;
             }
             if t.question == n {
                 return Some(t);
             }
+        }
+    }
+}
+/// A call of the host's, again if a signal came: a thread that is to end gets one, and says nothing of the clock.
+fn whole(mut call: impl FnMut() -> isize) -> isize {
+    loop {
+        let r = call();
+        if r >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return r;
         }
     }
 }
@@ -104,7 +113,7 @@ pub fn tell(library: &str) {
 /// Answers until nobody can ask any more.
 fn answer(fd: i32, mut read: impl FnMut() -> Option<Time>) {
     let mut question = 0u64;
-    while unsafe { libc::recv(fd, (&raw mut question).cast(), 8, 0) } == 8 {
+    while whole(|| unsafe { libc::recv(fd, (&raw mut question).cast(), 8, 0) }) == 8 {
         let t = Time { question, ..read().unwrap_or_default() };
         unsafe { libc::send(fd, (&raw const t).cast(), size_of::<Time>(), libc::MSG_NOSIGNAL) };
     }

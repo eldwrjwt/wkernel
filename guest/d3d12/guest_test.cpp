@@ -219,6 +219,12 @@ static void clock(IDXGIAdapter *adapter) {
          (double(times[0]) - double(calibrated[0][0])) * 1e3 / double(frequency), (double(times[1]) - double(calibrated[0][0])) * 1e3 / double(frequency), gpu * 1e3, cpu * 1e3);
   EXPECT(calibrated[0][0] <= times[0] && times[0] <= times[1] && times[1] <= calibrated[1][0]);
   EXPECT(gpu > cpu * 0.9 && gpu < cpu * 1.1);
+  constexpr int QUESTIONS = 2000;
+  LARGE_INTEGER start, end;
+  QueryPerformanceCounter(&start);
+  for (int i = 0; i < QUESTIONS; i++) DO(x.q->GetClockCalibration(&calibrated[0][0], &calibrated[0][1]));
+  QueryPerformanceCounter(&end);
+  printf("clock: %.1f us for each question\n", double(end.QuadPart - start.QuadPart) * 1e6 / double(second.QuadPart) / QUESTIONS);
   back->Release(), heap->Release();
 }
 
@@ -328,6 +334,14 @@ static void left_waiting(IDXGIAdapter *adapter) {
   EXPECT(seconds() - start < 5);
 }
 
+[[noreturn]] static void ask_for_ever(IDXGIAdapter *adapter, HANDLE at_work) {
+  Device x(adapter);
+  UINT64 gpu, cpu;
+  DO(x.q->GetClockCalibration(&gpu, &cpu));
+  SetEvent(at_work);
+  for (;;) x.q->GetClockCalibration(&gpu, &cpu);
+}
+
 // Another process, which says when it is at work, and works until it is killed. It always has work that waits.
 static void work_for_ever(IDXGIAdapter *adapter, HANDLE at_work) {
   Device x(adapter);
@@ -344,17 +358,19 @@ static void work_for_ever(IDXGIAdapter *adapter, HANDLE at_work) {
     if (i == 20) SetEvent(at_work);
   }
 }
-static void killed(IDXGIAdapter *adapter) {
+static void killed(IDXGIAdapter *adapter, const char *at, int times) {
   Device x(adapter); // has to go on
   DO(x.l->Close());
+  UINT64 before[2], now[2], frequency;
+  DO(x.q->GetTimestampFrequency(&frequency)), DO(x.q->GetClockCalibration(&before[0], &before[1]));
   ID3D12CommandList *all[] = {x.l};
   SECURITY_ATTRIBUTES inherit = {sizeof inherit, nullptr, TRUE};
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < times; i++) {
     HANDLE at_work = CreateEventA(&inherit, TRUE, FALSE, nullptr);
     char line[MAX_PATH + 40];
     line[0] = '"';
     DWORD n = GetModuleFileNameA(nullptr, line + 1, MAX_PATH);
-    snprintf(line + 1 + n, sizeof line - 1 - n, "\" child %llu", static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(at_work)));
+    snprintf(line + 1 + n, sizeof line - 1 - n, "\" %s %llu", at, static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(at_work)));
     STARTUPINFOA start = {};
     start.cb = sizeof start;
     PROCESS_INFORMATION p;
@@ -369,9 +385,16 @@ static void killed(IDXGIAdapter *adapter) {
     EXPECT(code == 7);
     x.q->ExecuteCommandLists(1, all);
     DO(x.q->Signal(x.f, ++x.n)), x.wait();
+    // The answer to somebody who is gone would be older than the question.
+    LARGE_INTEGER asked;
+    QueryPerformanceCounter(&asked);
+    DO(x.q->GetClockCalibration(&now[0], &now[1]));
+    double gpu = double(now[0] - before[0]) / double(frequency), cpu = double(now[1] - before[1]) / 1e7;
+    EXPECT(now[0] > before[0] && now[1] >= UINT64(asked.QuadPart) && std::abs(gpu - cpu) < 0.01);
+    before[0] = now[0], before[1] = now[1];
     CloseHandle(p.hProcess), CloseHandle(p.hThread), CloseHandle(at_work);
   }
-  puts("5 processes killed at work");
+  printf("%d processes killed: %s\n", times, at);
 }
 
 // Needs lose.dll in the place of vulkan-1.dll.
@@ -417,7 +440,8 @@ int main(int argc, char **argv) {
   DO(CreateDXGIFactory1(IID_PPV_ARGS(&f)));
   DO(f->EnumAdapters(0, &first));
   DO(f->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
-  if (argc > 2 && !strcmp(argv[1], "child")) work_for_ever(first, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(strtoull(argv[2], nullptr, 10))));
+  if (argc > 2 && !strcmp(argv[1], "asking")) ask_for_ever(first, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(strtoull(argv[2], nullptr, 10))));
+  if (argc > 2 && !strcmp(argv[1], "working")) work_for_ever(first, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(strtoull(argv[2], nullptr, 10))));
   first->GetDesc(&desc);
   printf("the first adapter is %ls\n", desc.Description);
   auto own = triangle(first, too_much), theirs = triangle(warp);
@@ -436,7 +460,7 @@ int main(int argc, char **argv) {
   times(first), times(warp);
   order(first);
   left_waiting(first);
-  killed(first);
+  killed(first, "working", 5), killed(first, "asking", 30);
   lost(first);
   puts(failed ? "guest_test12: FAILED" : "guest_test12: ok");
   return failed;
