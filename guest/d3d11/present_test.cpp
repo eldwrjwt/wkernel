@@ -2,6 +2,7 @@
 // somebody else reads, between tokens. The kernel and that somebody are played here.
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -284,6 +285,47 @@ static void test_what_is_told() {
   }
 }
 
+// An image that two devices have.
+static void test_images() {
+  ID3D11Device *d[2], *other;
+  ID3D11DeviceContext *c[2];
+  for (int i = 0; i < 2; i++) DO(dxvk_create(D3D_FEATURE_LEVEL_11_0, &d[i])), d[i]->GetImmediateContext(&c[i]);
+  for (DXGI_FORMAT f : {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_A8_UNORM}) {
+    SharedImage s = {W, H, uint32_t(f), 1, 1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0};
+    int32_t number = -1;
+    ID3D11Resource *r[2] = {dxvk_surfaces.make_shared(d[0], s, &number), nullptr};
+    EXPECT(r[0] && number >= 0);
+    r[1] = dxvk_surfaces.open_shared(d[1], s, number);
+    EXPECT(r[1]);
+    r[1]->GetDevice(&other), other->Release();
+    EXPECT(other == d[1]);
+    // One paints, and the other sees it, also when the first has let go.
+    for (int i = 0; i < 2; i++) {
+      ID3D11RenderTargetView *v;
+      DO(d[i]->CreateRenderTargetView(r[i], nullptr, &v));
+      float colour[] = {.2f * (i + 1), .2f * (i + 1), .2f * (i + 1), .2f * (i + 1)};
+      c[i]->ClearRenderTargetView(v, colour), v->Release();
+      D3D11_TEXTURE2D_DESC t = {W, H, 1, 1, f, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+      D3D11_MAPPED_SUBRESOURCE m;
+      for (int k : {i, 1 - i}) {
+        if (!r[k]) continue;
+        ID3D11Texture2D *copy;
+        DO(d[k]->CreateTexture2D(&t, nullptr, &copy));
+        c[k]->CopyResource(copy, r[k]);
+        DO(c[k]->Map(copy, 0, D3D11_MAP_READ, 0, &m));
+        EXPECT(static_cast<uint8_t *>(m.pData)[(H - 1) * m.RowPitch] == 51 * (i + 1));
+        c[k]->Unmap(copy, 0), copy->Release();
+      }
+      if (!i) r[0]->Release(), r[0] = nullptr;
+    }
+    // More than there is in the memory.
+    s.height = 16 * H;
+    EXPECT(!dxvk_surfaces.open_shared(d[1], s, number) && !dxvk_surfaces.open_shared(d[1], s, -1));
+    r[1]->Release(), close(number);
+  }
+  for (int i = 0; i < 2; i++) c[i]->Release(), d[i]->Release();
+}
+
 static VkResult VKAPI_CALL lose(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) { return VK_ERROR_DEVICE_LOST; }
 static ID3D11Device *made;
 static void test_loss() {
@@ -304,6 +346,6 @@ int main() {
     printf("%s: ok\n", copied_by_processor ? "copied by the processor" : "copied by Vulkan");
     EXPECT(copied_by_processor == by_processor);
   }
-  test_what_is_told(), test_loss();
+  test_images(), test_what_is_told(), test_loss();
   puts("ok");
 }

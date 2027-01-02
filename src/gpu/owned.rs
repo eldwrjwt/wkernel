@@ -17,6 +17,7 @@ use crate::{
 use libc::*;
 use std::{
     cell::Cell,
+    os::fd::{FromRawFd, OwnedFd},
     sync::atomic::{AtomicU32, AtomicU64, Ordering::*},
 };
 
@@ -135,6 +136,7 @@ pub fn buried(host: u32) {
     if SIZE.load(Relaxed) == 0 {
         return;
     }
+    super::share::buried(host);
     for (i, r) in state().ranges.iter().enumerate().filter(|r| r.1.host.load(Acquire) == host) {
         let from = FIRST.load(Relaxed) + i as u32 * SIZE.load(Relaxed);
         close_all(from, from + SIZE.load(Relaxed));
@@ -228,6 +230,17 @@ fn take(fd: i64) -> i64 {
     let to = copy(fd as u64, 0);
     host(SYS_close, [fd as u64, 0, 0, 0, 0, 0]);
     to
+}
+
+/// The kernel's own of what a library has made for it, which is then closed.
+pub fn keep(fd: i32) -> Option<OwnedFd> {
+    let to = host(SYS_fcntl, [fd as u64, F_DUPFD_CLOEXEC as u64, 0, 0, 0, 0]);
+    host(SYS_close, [fd as u64, 0, 0, 0, 0, 0]);
+    (to >= 0).then(|| unsafe { OwnedFd::from_raw_fd(to as i32) })
+}
+/// One of the kernel's for the library of this process. Negative if it has too many.
+pub fn lend(fd: i32) -> i32 {
+    copy(fd as u64, 0) as i32
 }
 
 /// What a call that the filter stops does about descriptors.

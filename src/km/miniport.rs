@@ -11,7 +11,7 @@
 //! while Microsoft's own drivers ran here, and is marked as observed.
 use super::{ex, image, io, pnp, state};
 use crate::{
-    gpu::{self, host},
+    gpu::{self, host, share},
     lock::Mutex,
     nt::registry::registry,
     status::*,
@@ -455,7 +455,8 @@ extern "efiapi" fn create_device(_a: u64, p: u64) -> Status {
 }
 
 // Memory. That of the host's Vulkan is not seen here. What is: surfaces that another adapter reads,
-// the one with the screen. Our driver copies a picture there, and that adapter shows it.
+// the one with the screen. Our driver copies a picture there, and that adapter shows it. And images
+// that several devices use, whose memory `gpu::share` keeps for as long as the allocation is there.
 
 /// A surface for two adapters: rows of pixels in system memory. Also what our driver in the
 /// process is told of it, in this form.
@@ -504,6 +505,50 @@ impl Surface {
     }
 }
 
+/// What our driver in the process tells of a shared image. The rest is for the driver where it is opened.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Image {
+    /// `gpu::share`'s.
+    number: i32,
+    width: u32,
+    height: u32,
+    rest: [u32; 9],
+}
+/// What our handles are, of allocations and of each time that one is open.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Memory {
+    /// All zero if it is an image, which the processor does not see.
+    surface: Surface,
+    /// 0 if it is a surface.
+    image: i32,
+    /// The host process that has the image open.
+    who: u32,
+}
+impl Memory {
+    fn told(at: u64, size: u32) -> Option<Self> {
+        if size as usize == size_of::<Image>() {
+            let i: Image = unsafe { vm::read(at) };
+            let surface = Surface { width: 0, height: 0, pitch: 0, size: 0, format: 0 };
+            return (i.number > 0).then_some(Self { surface, image: i.number, who: 0 });
+        }
+        Some(Self { surface: Surface::told(at, size)?, image: 0, who: 0 })
+    }
+    /// Our handle, or 0.
+    fn keep(self) -> u64 {
+        let h = ex::zeroed(size_of::<Self>() as u64);
+        if h != 0 {
+            unsafe { vm::write(h, self) };
+        }
+        h
+    }
+    /// What `keep` has given is not needed any more.
+    fn drop(handle: u64) {
+        ex::free(handle);
+    }
+}
+
 /// DXGKARG_CREATEALLOCATION
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -542,25 +587,36 @@ const NORMAL: u32 = 0x7800_0000;
 extern "efiapi" fn create_allocation(_a: u64, p: u64) -> Status {
     let c: CreateAllocation = unsafe { vm::read(p) };
     let infos = (0..u64::from(c.count)).map(|i| c.allocations + i * size_of::<Allocation>() as u64);
-    let surface = |i: u64| {
+    let memory = |i: u64| {
         let a: Allocation = unsafe { vm::read(i) };
-        Some((a, Surface::told(a.private, a.private_size)?))
+        Some((a, Memory::told(a.private, a.private_size)?))
     };
-    if !infos.clone().all(|i| surface(i).is_some()) {
-        note!("an allocation that is no surface for two adapters");
+    if !infos.clone().all(|i| memory(i).is_some()) {
+        note!("an allocation that is neither a surface for two adapters nor a shared image");
         return INVALID_PARAMETER;
     }
     for (n, i) in infos.clone().enumerate() {
-        let Some((mut a, s)) = surface(i) else { return INVALID_PARAMETER };
-        a.handle = ex::zeroed(size_of::<Surface>() as u64);
-        if a.handle == 0 {
-            for i in infos.take(n) {
-                ex::free(unsafe { vm::read(i + offset_of!(Allocation, handle) as u64) });
+        let made = memory(i).ok_or(INVALID_PARAMETER).and_then(|(a, m)| {
+            let handle = m.keep();
+            if handle == 0 {
+                return Err(NO_MEMORY);
             }
-            return NO_MEMORY;
-        }
-        unsafe { vm::write(a.handle, s) };
-        a.size = u64::from(s.size).next_multiple_of(vm::PAGE);
+            if m.image != 0 && !share::attach(m.image) {
+                Memory::drop(handle);
+                return Err(INVALID_PARAMETER);
+            }
+            Ok((a, m, handle))
+        });
+        let (mut a, m, handle) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                infos.take(n).for_each(|i| destroyed(unsafe { vm::read(i + offset_of!(Allocation, handle) as u64) }));
+                return e;
+            }
+        };
+        a.handle = handle;
+        // An image has its memory elsewhere, but nothing is no size.
+        a.size = u64::from(m.surface.size.max(1)).next_multiple_of(vm::PAGE);
         (a.alignment, a.size_swizzled, a.bank, a.renaming, a.hint) = (0, 0, 0, 0, 0);
         (a.preferred, a.segments, a.priority) = (1, [1, 1, 0], NORMAL);
         a.flags |= VISIBLE_AND_CACHED;
@@ -571,18 +627,33 @@ extern "efiapi" fn create_allocation(_a: u64, p: u64) -> Status {
     }
     SUCCESS
 }
-/// DXGKARG_DESTROYALLOCATION: a number, and a list of handles.
-extern "efiapi" fn destroy_allocation(_a: u64, p: u64) -> Status {
-    let (count, list): (u32, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
-    for i in 0..u64::from(count) {
-        ex::free(unsafe { vm::read(list + 8 * i) });
+fn destroyed(handle: u64) {
+    let m: Memory = unsafe { vm::read(handle) };
+    if m.image != 0 {
+        share::free(m.image);
     }
+    Memory::drop(handle);
+}
+fn closed(handle: u64) {
+    let m: Memory = unsafe { vm::read(handle) };
+    if m.image != 0 {
+        share::close(m.image, m.who);
+    }
+    Memory::drop(handle);
+}
+/// DXGKARG_DESTROYALLOCATION: a number, and a list of handles.
+fn each_handle(p: u64, f: fn(u64)) -> Status {
+    let (count, list): (u32, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
+    (0..u64::from(count)).for_each(|i| f(unsafe { vm::read(list + 8 * i) }));
     SUCCESS
+}
+extern "efiapi" fn destroy_allocation(_a: u64, p: u64) -> Status {
+    each_handle(p, destroyed)
 }
 /// DXGKARG_DESCRIBEALLOCATION: our handle, then its size, format, samples and refresh rate.
 extern "efiapi" fn describe_allocation(_a: u64, p: u64) -> Status {
     unsafe {
-        let s: Surface = vm::read(vm::read(p));
+        let Memory { surface: s, .. } = vm::read(vm::read(p));
         vm::write(p + 8, [s.width, s.height, s.format, 1, 0, 0, 0, 0]);
     }
     SUCCESS
@@ -653,28 +724,47 @@ extern "efiapi" fn standard_allocation(_a: u64, p: u64) -> Status {
     }
     SUCCESS
 }
-/// DXGKARG_OPENALLOCATION: a number, and DXGK_OPENALLOCATIONINFO for each. Our handle is what the
-/// surface is like, for `present`.
+/// DXGKARG_OPENALLOCATION: a number, and DXGK_OPENALLOCATIONINFO for each. Who may open them is
+/// dxgkrnl's to decide, and has been by now.
 extern "efiapi" fn open_allocation(_d: u64, p: u64) -> Status {
+    const READ_ONLY: u32 = 2;
     let (count, list): (u32, u64) = unsafe { (vm::read(p), vm::read(p + 8)) };
+    let flags: u32 = unsafe { vm::read(p + 0x1C) };
     let infos = (0..u64::from(count)).map(|i| list + 0x20 * i);
+    let open = |i: u64| {
+        let mut m = Memory::told(unsafe { vm::read(i + 8) }, unsafe { vm::read(i + 0x10) }).ok_or(INVALID_PARAMETER)?;
+        if m.image != 0 {
+            // Vulkan takes memory for reading and writing alike, so that is more than was allowed.
+            if flags & READ_ONLY != 0 {
+                note!("a shared image is opened for reading only");
+                return Err(ACCESS_DENIED);
+            }
+            m.who = share::open(m.image).ok_or(INVALID_PARAMETER)?;
+        }
+        match m.keep() {
+            0 => {
+                if m.image != 0 {
+                    share::close(m.image, m.who);
+                }
+                Err(NO_MEMORY)
+            }
+            handle => Ok(handle),
+        }
+    };
     for (n, i) in infos.clone().enumerate() {
-        let s = Surface::told(unsafe { vm::read(i + 8) }, unsafe { vm::read(i + 0x10) });
-        let handle = if s.is_some() { ex::zeroed(size_of::<Surface>() as u64) } else { 0 };
-        let Some(s) = s.filter(|_| handle != 0) else {
-            infos.take(n).for_each(|i| ex::free(unsafe { vm::read(i + 0x18) }));
-            return if s.is_some() { NO_MEMORY } else { INVALID_PARAMETER };
-        };
-        unsafe {
-            vm::write(handle, s);
-            vm::write(i + 0x18, handle);
+        match open(i) {
+            Ok(handle) => unsafe { vm::write(i + 0x18, handle) },
+            Err(e) => {
+                infos.take(n).for_each(|i| closed(unsafe { vm::read(i + 0x18) }));
+                return e;
+            }
         }
     }
     SUCCESS
 }
 /// DXGKARG_CLOSEALLOCATION, like the one for destroying.
 extern "efiapi" fn close_allocation(_d: u64, p: u64) -> Status {
-    destroy_allocation(0, p)
+    each_handle(p, closed)
 }
 
 /// DXGKARG_PRESENT
@@ -739,8 +829,12 @@ extern "efiapi" fn present(_context: u64, p: u64) -> Status {
     if source[0] == 0 || target[0] == 0 {
         return INVALID_PARAMETER;
     }
+    if [source, target].iter().any(|a| unsafe { vm::read::<Memory>(a[0]) }.image != 0) {
+        note!("dxgkrnl wants to show a shared image");
+        return NOT_SUPPORTED;
+    }
     let bytes = |a: [u64; 4]| unsafe {
-        let s: Surface = vm::read(a[0]);
+        let Memory { surface: s, .. } = vm::read(a[0]);
         (s, std::slice::from_raw_parts_mut(a[1] as *mut u8, s.size as usize))
     };
     let ((from, source), (to, target)) = (bytes(source), bytes(target));

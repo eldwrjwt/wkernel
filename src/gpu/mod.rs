@@ -24,6 +24,7 @@ use std::{
 
 pub mod host;
 pub mod owned;
+pub mod share;
 mod table;
 use table::{CALLS_BACK, CHECK, EXTENSIONS, FUNCTIONS, TAKES_DESCRIPTOR};
 
@@ -53,6 +54,10 @@ enum Kind {
     Instance,
     Device,
     Allocate,
+    /// Gives memory away, as a number of `share`'s.
+    Export,
+    /// Takes a descriptor by itself, which a guest does not have.
+    Refused,
     /// Fills an array of extensions, whose count is an argument.
     Extensions(u8),
 }
@@ -323,7 +328,9 @@ pub fn dispatch(frame: &mut Frame, n: u32) {
                 r
             }
         },
-        Kind::Allocate if chain(unsafe { vm::read(c.args[1] + 8) }, TAKES_DESCRIPTOR) => VK_ERROR_FEATURE_NOT_PRESENT as u64,
+        Kind::Allocate if chain(unsafe { vm::read(c.args[1] + 8) }, TAKES_DESCRIPTOR) => share::import(c) as u64,
+        Kind::Export => share::export(c) as u64,
+        Kind::Refused => VK_ERROR_FEATURE_NOT_PRESENT as u64,
         Kind::Allocate => c.call(),
         Kind::Extensions(at) => extensions(c, at.into()) as u64,
     };
@@ -484,7 +491,7 @@ mod tests {
         assert!(EXTENSIONS.is_sorted());
         assert!(FUNCTIONS.iter().all(|f| f.args <= 15 && f.floats.count_ones() <= 3));
         assert!(FUNCTIONS.is_sorted_by_key(|f| f.name));
-        assert!(!allowed(b"VK_KHR_external_memory_fd\0") && allowed(b"VK_KHR_maintenance5\0"));
+        assert!(!allowed(b"VK_KHR_external_semaphore_fd\0") && allowed(b"VK_KHR_external_memory_fd\0") && allowed(b"VK_KHR_maintenance5\0"));
     }
 
     #[test]

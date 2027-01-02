@@ -4,6 +4,7 @@
 
 #include <initializer_list>
 #include <new>
+#include <utility>
 
 using namespace ddi;
 
@@ -11,6 +12,13 @@ using namespace ddi;
 struct Told {
   uint32_t width, height, pitch, size, format; // a D3DDDIFORMAT
 };
+// And of an image: our kernel reads the first three, and the rest is for who opens it.
+struct ToldImage {
+  int32_t number;
+  SharedImage image;
+  uint32_t unused[3];
+};
+static_assert(sizeof(ToldImage) == 48 && sizeof(Told) != sizeof(ToldImage));
 constexpr uint32_t A16B16G16R16F = 113;
 constexpr Result NO_MEMORY = Result(0x8007000E);
 
@@ -35,7 +43,7 @@ Result Sharing::start(ID3D11Device *device, const KernelCallbacks *kernel, void 
     *context = c.context;
   }
   if (r >= 0) {
-    SurfaceOwner owner = {s, [](void *arg, uint64_t turn) {
+    SurfaceOwner owner = {s, [](void *arg) { return static_cast<Sharing *>(arg)->next_turn(); }, [](void *arg, uint64_t turn) {
       auto *s = static_cast<Sharing *>(arg);
       // If it fails, the device is lost to the kernel, and nobody comes any more.
       s->wait(s->arrived, turn);
@@ -115,10 +123,39 @@ void Sharing::forget(const Shared &s) {
   kernel->deallocate(runtime, &d);
 }
 
+Result Sharing::create_image(ID3D11Device *d, const SharedImage &image, void *resource, Shared **out, ID3D11Resource **p) {
+  auto *s = new (std::nothrow) Shared{nullptr, resource, 0};
+  if (!s) return NO_MEMORY;
+  ToldImage t = {-1, image, {}};
+  *p = calls->make_shared(d, image, &t.number);
+  if (!*p) return delete s, NOT_IMPLEMENTED;
+  NewAllocation i = {};
+  i.data = &t, i.size = sizeof t;
+  Allocate a = {nullptr, 0, resource, 0, 1, &i};
+  if (Result r = kernel->allocate(runtime, &a); r < 0) return delete s, r;
+  s->allocation = i.allocation;
+  if (!std::exchange(ordered, true)) calls->order(surfaces);
+  return *out = s, OK;
+}
+bool Sharing::is_image(const OpenResource *o) { return o->count == 1 && o->allocations->size == sizeof(ToldImage); }
+Result Sharing::open_image(ID3D11Device *d, const OpenResource *o, void *resource, Shared **out, ID3D11Resource **p) {
+  ToldImage t;
+  memcpy(&t, o->allocations->data, sizeof t);
+  auto *s = new (std::nothrow) Shared{nullptr, resource, o->allocations->allocation};
+  if (!s) return NO_MEMORY;
+  // Whatever it says, Vulkan makes no image that is larger than the memory.
+  *p = calls->open_shared(d, t.image, t.number);
+  if (!*p) return forget(*s), delete s, INVALID;
+  if (!std::exchange(ordered, true)) calls->order(surfaces);
+  return *out = s, OK;
+}
+
 void Sharing::close(Shared *s) {
-  calls->close(surfaces, s->surface);
-  Unlock2 u = {s->allocation};
-  kernel->unlock2(runtime, &u);
+  if (s->surface) {
+    calls->close(surfaces, s->surface);
+    Unlock2 u = {s->allocation};
+    kernel->unlock2(runtime, &u);
+  }
   forget(*s);
   delete s;
 }
@@ -148,18 +185,25 @@ Result Sharing::show(Shared *s, const DxgiCallbacks *dxgi, void *arg) {
 
 Result Sharing::take(void *token) {
   SyncToken t = {token, 1, &in};
-  Result r = kernel->acquire_resource(runtime, &t);
-  if (r < 0) return r;
+  return kernel->acquire_resource(runtime, &t);
+}
+uint64_t Sharing::next_turn() {
   uint64_t next = turn + 1;
   ContextFences f = {in, 1, &arrived.handle, &next, {}};
-  if (r = kernel->signal_from_gpu(runtime, &f); r >= 0) turn = next;
-  return r;
+  // If it fails, the device is lost to the kernel, which others hear of.
+  if (kernel->signal_from_gpu(runtime, &f) < 0) return 0;
+  turn = next;
+  return *arrived.value < turn ? turn : 0;
 }
 
+// What the context does next, it does when the GPU has done the last frame.
+Result Sharing::after_gpu(void *context) {
+  ContextFences f = {context, 1, &done.handle, &frame, {}};
+  return kernel->wait_from_gpu(runtime, &f);
+}
 Result Sharing::give(void *token) {
   frame++;
-  ContextFences f = {out, 1, &done.handle, &frame, {}};
-  Result wait = kernel->wait_from_gpu(runtime, &f);
+  Result wait = after_gpu(out);
   SyncToken t = {token, 1, &out};
   Result r = kernel->release_resource(runtime, &t);
   return wait < 0 ? wait : r;

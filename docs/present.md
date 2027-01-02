@@ -14,7 +14,7 @@ Measured on Windows 11 in dwm's session, drawn by lavapipe, as the build machine
   window.
 - **Seen moving on the screen:** `window_test`, with both models, before and after a change of size, beside the same
   windows drawn by WARP **[M]**.
-- **Surfaces that a program itself shares** are not written yet.
+- **Images that programs share** between devices and processes work on our adapter, without a copy, see 7.
 - **`Present` does not wait for the GPU.** The kernel lets dwm read a picture when Vulkan is done with it. The one
   exception is the first frame after `ResizeBuffers` with the blt model, see 6.
 
@@ -97,6 +97,11 @@ The driver has two contexts of the kernel and two fences.
 "Hardware" without more is the adapter of the screen, so WARP. A program gets ours if it asks dxgi for high
 performance, or if the user has chosen that for it in Windows's graphics settings. **[M]**
 
+dwm does not load the driver at all, and LogonUI and Explorer ask for a device without threads of the driver's, which
+we refuse as DXVK has some, so they draw with WARP as before **[M]**. When LogonUI was given a device all the same, it
+shared its textures, probably with dwm on the other adapter **[A]**, had `Present1` refused for them, and made new
+devices for ever before a black screen **[M]**.
+
 ## 6. Blt
 
 All **[M]**.
@@ -124,7 +129,31 @@ All **[M]**.
 | WARP, interval 0 | 14,000 | 0.7 ms | 3.4 ms | 0 |
 
 An early experiment had one frame of 379 ms. It did not come again in these 18,200.
-## 7. Later, without a copy
+
+## 7. Images that programs share
+
+Chrome draws in one process and puts the page together with another device. Such a texture is one image in one piece
+of the GPU's memory, which every device of our adapter can have, in any process.
+
+- **The memory** is an opaque descriptor of Vulkan's (`VK_KHR_external_memory_fd`), which our kernel keeps. It belongs
+  to an allocation of dxgkrnl's. The guest has only a number for it.
+- **Who may have it:** dxgkrnl checks the handle that somebody opens. The kernel takes the number only from a process that has
+  the allocation open, so the number alone gives nothing. Vulkan cannot import memory for reading only, so a
+  handle that allows no more is refused, with `E_ACCESSDENIED`; WARP opens it **[M]**.
+- **How long it stays:** until the last allocation and the last device let go, also when a process is killed. 40 times
+  two processes were killed while they shared images: no image was left, and the others went on **[M]**.
+- **Keyed mutexes:** the runtime does not tell the driver that an image has one. When a program takes the mutex, the
+  runtime has the kernel let the contexts of the device wait; when it gives the mutex back, it calls the driver first
+  and then signals **[M]**. So the driver puts "done" of 3 before that signal, and from the first shared image on
+  each submission asks for "arrived". The processor does not wait: 60 rounds between two devices were handed over in 2 to
+  3 ms, and the GPU was done 70 to 120 ms later with every number right; without the order the numbers are wrong **[M]**.
+- **Without a mutex** there is no order but what the programs make themselves, as in Windows.
+- **Possible so far:** textures of two dimensions for drawing and reading, without data at the start, in all formats
+  that the host's Vulkan can share. Buffers and shared fences (`ID3D11Fence`) are not written.
+- **Another host:** only `export` and `import` in `src/gpu/share.rs` and `number_of` and `shared` in
+  `guest/d3d11/surface.cpp` know what kind of memory it is. A dma-buf or an `AHardwareBuffer` would go there.
+
+## 8. Later, without a copy
 
 Only two adapters make the copy necessary, and dxgi asks for it, not our code. All **[A]**:
 
@@ -135,9 +164,11 @@ Only two adapters make the copy necessary, and dxgi asks for it, not our code. A
 | Full screen on our adapter, Android | the back buffer is an `AHardwareBuffer`, to the surface | 0 |
 | VNC | read by the processor to be encoded | 1, of what has changed |
 
-## 8. Tests
+## 9. Tests
 
 - `present_test`, on Linux: pictures, parts of pictures, a picture that the kernel shows, order, refusals of the
   kernel, loss of the device, by import and by fallback. The kernel and dwm are played by the test.
+- `share_test.exe`, in Windows: images between two devices and two processes, with each kind of handle, their order and
+  rights. `share_test.exe kill 20` ends the other processes in the middle. `share_test.exe warp` is the same with WARP.
 - `window_test.exe`, in Windows: windows with the number of each frame, for three adapters and both models.
   `window_test.py` reads the numbers from pictures of the screen and says whether they go on.

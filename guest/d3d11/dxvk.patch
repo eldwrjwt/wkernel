@@ -2,19 +2,98 @@ Lets DXVK start where Vulkan has neither surfaces nor swapchains: it can draw th
 And lets Flush end a frame: only then, or after some 100,000 more, does DXVK use descriptor sets again,
 and only its own swapchain says so otherwise. Without one a program would run out of them.
 And lets Vulkan take memory of the system's, for pictures that another adapter shows.
+And lets images be shared by descriptor: DXVK knows only handles of Windows, which our Vulkan has not.
+And says so if there is no memory for an image, which a program hears of then. It would crash otherwise.
+And lets somebody hear of each submission before it is made, as it may have to wait for another device.
 
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index c6b3847..011dd09 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -163,6 +163,7 @@ namespace dxvk {
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = "Explicit Flush";
+ 
++    EndFrame(nullptr);
+     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+   }
+ 
+@@ -1125,6 +1126,9 @@ namespace dxvk {
+     // Unbind unused resources
+     ApplyDirtyNullBindings();
+ 
++    if (m_submissionCallback)
++      m_submissionCallback();
++
+     // Signal the submission fence and flush the command list
+     uint64_t submissionId = ++m_submissionId;
+ 
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 256b469..e598ef9 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -41,6 +41,11 @@ namespace dxvk {
+     void STDMETHODCALLTYPE End(
+             ID3D11Asynchronous*         pAsync);
+     
++    // Called before each submission, and can have it wait for something
++    void SetSubmissionCallback(std::function<void()>&& Callback) {
++      m_submissionCallback = std::move(Callback);
++    }
++
+     void STDMETHODCALLTYPE Flush();
+     
+     void STDMETHODCALLTYPE Flush1(
+@@ -197,6 +202,8 @@ namespace dxvk {
+ 
+     uint64_t GetPendingCsChunks();
+ 
++    std::function<void()>   m_submissionCallback;
++
+     void ApplyDirtyNullBindings();
+ 
+     void ConsiderFlush(
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+index f9dbae1..f31ad8f 100644
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -1058,6 +1058,7 @@ namespace dxvk {
+       &devExtensions.extDepthClipEnable,
+       &devExtensions.extDepthBiasControl,
+       &devExtensions.extExtendedDynamicState3,
++      &devExtensions.extExternalMemoryHost,
+       &devExtensions.extFragmentShaderInterlock,
+       &devExtensions.extFullScreenExclusive,
+       &devExtensions.extGraphicsPipelineLibrary,
+@@ -1075,6 +1076,7 @@ namespace dxvk {
+       &devExtensions.extSwapchainMaintenance1,
+       &devExtensions.extTransformFeedback,
+       &devExtensions.extVertexAttributeDivisor,
++      &devExtensions.khrExternalMemoryFd,
+       &devExtensions.khrExternalMemoryWin32,
+       &devExtensions.khrExternalSemaphoreWin32,
+       &devExtensions.khrLoadStoreOpNone,
 diff --git a/src/dxvk/dxvk_extensions.h b/src/dxvk/dxvk_extensions.h
-index 875e143..b8941cb 100644
+index 875e143..ae87a97 100644
 --- a/src/dxvk/dxvk_extensions.h
 +++ b/src/dxvk/dxvk_extensions.h
-@@ -304,5 +304,6 @@ namespace dxvk {
+@@ -302,6 +302,7 @@ namespace dxvk {
+     DxvkExt extDepthClipEnable                = { VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,                  DxvkExtMode::Optional };
+     DxvkExt extDepthBiasControl               = { VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME,                 DxvkExtMode::Optional };
      DxvkExt extExtendedDynamicState3          = { VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,           DxvkExtMode::Optional };
 +    DxvkExt extExternalMemoryHost             = { VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,               DxvkExtMode::Optional };
      DxvkExt extFullScreenExclusive            = { VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME,              DxvkExtMode::Optional };
      DxvkExt extFragmentShaderInterlock        = { VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,          DxvkExtMode::Optional };
      DxvkExt extGraphicsPipelineLibrary        = { VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,          DxvkExtMode::Optional };
-     DxvkExt extLineRasterization              = { VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME,                 DxvkExtMode::Optional };
-@@ -327,7 +328,7 @@ namespace dxvk {
+@@ -319,6 +320,7 @@ namespace dxvk {
+     DxvkExt extHdrMetadata                    = { VK_EXT_HDR_METADATA_EXTENSION_NAME,                       DxvkExtMode::Optional };
+     DxvkExt extTransformFeedback              = { VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,                 DxvkExtMode::Optional };
+     DxvkExt extVertexAttributeDivisor         = { VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,           DxvkExtMode::Optional };
++    DxvkExt khrExternalMemoryFd               = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,                 DxvkExtMode::Optional };
+     DxvkExt khrExternalMemoryWin32            = { VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,              DxvkExtMode::Optional };
+     DxvkExt khrExternalSemaphoreWin32         = { VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,           DxvkExtMode::Optional };
+     DxvkExt khrLoadStoreOpNone                = { VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME,                 DxvkExtMode::Optional };
+@@ -327,7 +329,7 @@ namespace dxvk {
      DxvkExt khrPipelineLibrary                = { VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,                   DxvkExtMode::Optional };
      DxvkExt khrPresentId                      = { VK_KHR_PRESENT_ID_EXTENSION_NAME,                         DxvkExtMode::Optional };
      DxvkExt khrPresentWait                    = { VK_KHR_PRESENT_WAIT_EXTENSION_NAME,                       DxvkExtMode::Optional };
@@ -23,7 +102,7 @@ index 875e143..b8941cb 100644
      DxvkExt khrSwapchainMutableFormat         = { VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,           DxvkExtMode::Optional };
      DxvkExt khrWin32KeyedMutex                = { VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME,                  DxvkExtMode::Optional };
      DxvkExt nvDescriptorPoolOverallocation    = { VK_NV_DESCRIPTOR_POOL_OVERALLOCATION_EXTENSION_NAME,      DxvkExtMode::Optional };
-@@ -347,7 +348,7 @@ namespace dxvk {
+@@ -347,7 +349,7 @@ namespace dxvk {
      DxvkExt extDebugUtils                   = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME,                      DxvkExtMode::Optional };
      DxvkExt extSurfaceMaintenance1          = { VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,            DxvkExtMode::Optional };
      DxvkExt khrGetSurfaceCapabilities2      = { VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,       DxvkExtMode::Optional };
@@ -32,13 +111,50 @@ index 875e143..b8941cb 100644
    };
    
  }
-diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
---- a/src/dxvk/dxvk_adapter.cpp
-+++ b/src/dxvk/dxvk_adapter.cpp
-@@ -1060,2 +1060,3 @@ namespace dxvk {
-       &devExtensions.extExtendedDynamicState3,
-+      &devExtensions.extExternalMemoryHost,
-       &devExtensions.extFragmentShaderInterlock,
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 2564beb..46987bf 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -39,7 +39,14 @@ namespace dxvk {
+     if (m_info.sharing.mode != DxvkSharedHandleMode::Import)
+       m_uninitializedSubresourceCount = m_info.numLayers * m_info.mipLevels;
+ 
+-    assignStorage(allocateStorage());
++    Rc<DxvkResourceAllocation> storage = allocateStorage();
++
++    if (!storage) {
++      m_allocator->unregisterResource(this);
++      throw DxvkError("DxvkImage: No memory");
++    }
++
++    assignStorage(std::move(storage));
+   }
+ 
+ 
+@@ -205,7 +212,13 @@ namespace dxvk {
+       sharedExport.handleTypes = m_info.sharing.type;
+     }
+ 
+-    if (m_shared && m_info.sharing.mode == DxvkSharedHandleMode::Import) {
++    VkImportMemoryFdInfoKHR sharedImportFd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
++
++    if (m_shared && m_info.sharing.mode == DxvkSharedHandleMode::Import && m_info.sharing.type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
++      sharedImportFd.pNext = std::exchange(sharedMemoryInfo, &sharedImportFd);
++      sharedImportFd.handleType = m_info.sharing.type;
++      sharedImportFd.fd = int(reinterpret_cast<intptr_t>(m_info.sharing.handle));
++    } else if (m_shared && m_info.sharing.mode == DxvkSharedHandleMode::Import) {
+       sharedImportWin32.pNext = std::exchange(sharedMemoryInfo, &sharedImportWin32);
+       sharedImportWin32.handleType = m_info.sharing.type;
+       sharedImportWin32.handle = m_info.sharing.handle;
+@@ -395,7 +408,7 @@ namespace dxvk {
+     if (sharingInfo.mode == DxvkSharedHandleMode::None)
+       return false;
+ 
+-    if (!device->features().khrExternalMemoryWin32) {
++    if (sharingInfo.type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT && !device->features().khrExternalMemoryWin32) {
+       Logger::err("Failed to create shared resource: VK_KHR_EXTERNAL_MEMORY_WIN32 not supported");
+       return false;
+     }
 diff --git a/src/wsi/win32/wsi_platform_win32.cpp b/src/wsi/win32/wsi_platform_win32.cpp
 index 03bf40a..a18595a 100644
 --- a/src/wsi/win32/wsi_platform_win32.cpp
@@ -52,13 +168,3 @@ index 03bf40a..a18595a 100644
    }
  
    static bool createWin32WsiDriver(WsiDriver **driver) {
-diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
---- a/src/d3d11/d3d11_context_imm.cpp
-+++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -163,5 +163,6 @@ namespace dxvk {
-     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
-       m_flushReason = "Explicit Flush";
- 
-+    EndFrame(nullptr);
-     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
-   }

@@ -3,11 +3,11 @@
 //! Made by guest/vulkan/generate.py from the registry of Vulkan. Not to be edited.
 use super::{Function, Kind::*};
 
-pub const CHECK: u32 = 0x5583833a;
+pub const CHECK: u32 = 0x466ac363;
 const fn f(name: &'static std::ffi::CStr, args: u8, floats: u16, null: u16, kind: super::Kind) -> Function {
     Function { name, args, floats, null, kind }
 }
-pub static FUNCTIONS: [Function; 580] = [
+pub static FUNCTIONS: [Function; 582] = [
     f(c"vkAcquireNextImage2KHR", 3, 0x0, 0x0, Plain),
     f(c"vkAcquirePerformanceConfigurationINTEL", 3, 0x0, 0x0, Plain),
     f(c"vkAcquireProfilingLockKHR", 2, 0x0, 0x0, Plain),
@@ -462,6 +462,8 @@ pub static FUNCTIONS: [Function; 580] = [
     f(c"vkGetImageViewHandleNVX", 2, 0x0, 0x0, Plain),
     f(c"vkGetImageViewOpaqueCaptureDescriptorDataEXT", 3, 0x0, 0x0, Plain),
     f(c"vkGetLatencyTimingsNV", 3, 0x0, 0x0, Plain),
+    f(c"vkGetMemoryFdKHR", 3, 0x0, 0x0, Export),
+    f(c"vkGetMemoryFdPropertiesKHR", 4, 0x0, 0x0, Refused),
     f(c"vkGetMemoryHostPointerPropertiesEXT", 4, 0x0, 0x0, Plain),
     f(c"vkGetMemoryRemoteAddressNV", 3, 0x0, 0x0, Plain),
     f(c"vkGetMicromapBuildSizesEXT", 4, 0x0, 0x0, Plain),
@@ -590,7 +592,7 @@ pub static FUNCTIONS: [Function; 580] = [
     f(c"vkWriteMicromapsPropertiesEXT", 7, 0x0, 0x0, Plain),
 ];
 /// In order.
-pub static EXTENSIONS: [&str; 314] = [
+pub static EXTENSIONS: [&str; 315] = [
     "VK_AMD_anti_lag",
     "VK_AMD_buffer_marker",
     "VK_AMD_device_coherent_memory",
@@ -764,6 +766,7 @@ pub static EXTENSIONS: [&str; 314] = [
     "VK_KHR_external_fence_capabilities",
     "VK_KHR_external_memory",
     "VK_KHR_external_memory_capabilities",
+    "VK_KHR_external_memory_fd",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_capabilities",
     "VK_KHR_format_feature_flags2",

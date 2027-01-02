@@ -4,6 +4,10 @@
 #include <mutex>
 #include <queue>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "d3d11/d3d11_context_imm.h"
 #include "d3d11/d3d11_device.h"
 #include "d3d11/d3d11_texture.h"
@@ -45,8 +49,9 @@ namespace {
 
 // The commands of DXVK's context run in its own thread. Adding one is for its classes only.
 struct Commands : D3D11ImmediateContext {
-  template <class F> static void add(D3D11ImmediateContext *c, F &&f) {
-    void (D3D11CommonContext<D3D11ImmediateContext>::*emit)(F &&) = &Commands::template EmitCs<true, F>;
+  // This one can be a part of a submission, which cannot make another.
+  template <bool SUBMITS = true, class F> static void add(D3D11ImmediateContext *c, F &&f) {
+    void (D3D11CommonContext<D3D11ImmediateContext>::*emit)(F &&) = &Commands::template EmitCs<SUBMITS, F>;
     (c->*emit)(std::move(f));
   }
 };
@@ -148,6 +153,7 @@ Surfaces *start(ID3D11Device *d, const SurfaceOwner &owner) try {
 
 void stop(Surfaces *s) {
   wait_idle(s);
+  s->context()->SetSubmissionCallback(nullptr);
   if (s->thread.joinable()) {
     { std::lock_guard lock(s->mutex); s->stopping = true; }
     s->more.notify_one();
@@ -197,14 +203,28 @@ void wait_for_turns(Surfaces *s) {
   }
 }
 
-void hold(Surfaces *s, uint64_t turn) {
+uint64_t turn(Surfaces *s) {
   if (!s->thread.joinable()) {
     if (s->turn == nullptr) s->turn = s->dxvk()->createFence(DxvkFenceCreateInfo());
     s->thread = dxvk::thread([s] { wait_for_turns(s); });
   }
+  uint64_t turn = s->owner.turn(s->owner.arg);
+  if (!turn) return 0;
   { std::lock_guard lock(s->mutex); s->turns.push(turn); }
   s->more.notify_one();
-  Commands::add(s->context(), [fence = s->turn, turn](DxvkContext *c) { c->waitFence(fence, turn); });
+  return turn;
+}
+
+void hold(Surfaces *s, uint64_t turn) {
+  Commands::add<false>(s->context(), [fence = s->turn, turn](DxvkContext *c) { c->waitFence(fence, turn); });
+}
+
+void order(Surfaces *s) {
+  // By the thread that draws, so this comes after all that it had the kernel wait for, and before what it
+  // has it wait for next. That may be for what is submitted here.
+  s->context()->SetSubmissionCallback([s] {
+    if (uint64_t n = turn(s)) hold(s, n);
+  });
 }
 
 bool copy(Surfaces *all, Surface *s, uint32_t x, uint32_t y, ID3D11Resource *from, uint32_t index, const SurfaceBox *box) {
@@ -266,6 +286,73 @@ bool rotate(Surfaces *all, ID3D11Resource *const *r, uint32_t count) {
   return true;
 }
 
+// Here alone is said how memory is shared between devices. The number is a descriptor; in Windows it is
+// one that our kernel made up, and what it stands for is the kernel's (src/gpu/share.rs).
+constexpr auto SHARED = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+int32_t number_of(DxvkDevice *d, VkDeviceMemory memory) {
+  auto vk = d->vkd();
+  auto get = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vk->sym("vkGetMemoryFdKHR"));
+  VkMemoryGetFdInfoKHR i = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, memory, SHARED};
+  int fd = -1;
+  return get && get(vk->device(), &i, &fd) == VK_SUCCESS ? fd : -1;
+}
+
+Com<D3D11Texture2D> shared(D3D11Device *device, const SharedImage &s, DxvkSharedHandleMode mode, int32_t number) {
+  D3D11_COMMON_TEXTURE_DESC t = {};
+  t.Width = s.width, t.Height = s.height, t.Depth = 1, t.MipLevels = s.mips, t.ArraySize = s.layers;
+  t.Format = DXGI_FORMAT(s.format), t.SampleDesc.Count = s.samples, t.BindFlags = s.bind, t.MiscFlags = s.misc;
+  t.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+  if (FAILED(D3D11CommonTexture::NormalizeTextureProperties(&t))) return nullptr;
+  // DXVK finds out what it needs of an image when it takes one from outside. That one does not exist:
+  // the real one is made by what it has found, and DXVK drops it when the GPU is done with it.
+  auto none = VkImage(uintptr_t(1));
+  Com<D3D11Texture2D> texture = new D3D11Texture2D(device, &t, 0, none);
+  Rc<DxvkImage> image = texture->GetCommonTexture()->GetImage();
+  DxvkImageCreateInfo i = image->info();
+  i.sharing.mode = mode, i.sharing.type = SHARED;
+  i.sharing.handle = reinterpret_cast<HANDLE>(intptr_t(number));
+
+  DxvkDevice *d = device->GetDXVKDevice().ptr();
+  DxvkFormatQuery q = {};
+  q.format = i.format, q.type = i.type, q.tiling = i.tiling, q.usage = i.usage, q.flags = i.flags, q.handleType = SHARED;
+  constexpr VkExternalMemoryFeatureFlags BOTH = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+  auto limits = d->getFormatLimits(q);
+  if (!d->vkd()->sym("vkGetMemoryFdKHR") || !limits || (limits->externalFeatures & BOTH) != BOTH) {
+    Logger::warn(str::format("the host's Vulkan cannot share images of format ", i.format));
+    return nullptr;
+  }
+  image->assignStorage(d->createImage(i, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)->storage());
+  return texture;
+}
+
+ID3D11Resource *make_shared(ID3D11Device *d, const SharedImage &s, int32_t *number) try {
+  auto *device = static_cast<D3D11Device *>(d);
+  Com<D3D11Texture2D> t = shared(device, s, DxvkSharedHandleMode::Export, -1);
+  if (t == nullptr) return nullptr;
+  Rc<DxvkImage> image = t->GetCommonTexture()->GetImage();
+  *number = number_of(device->GetDXVKDevice().ptr(), image->storage()->getMemoryInfo().memory);
+  if (*number < 0) return nullptr;
+  // Nobody knows of it yet, so nobody could wait until it has its form. That is done once, here.
+  Rc<sync::Signal> ready = new sync::Fence();
+  device->GetContext()->InjectCs(DxvkCsQueue::HighPriority, [image, ready](DxvkContext *c) {
+    c->initImage(image, VK_IMAGE_LAYOUT_UNDEFINED);
+    c->signal(ready, 1);
+    c->flushCommandList(nullptr, nullptr);
+  });
+  ready->wait(1);
+  return t.ref();
+} catch (const DxvkError &e) {
+  return Logger::err(e.message()), nullptr;
+}
+ID3D11Resource *open_shared(ID3D11Device *d, const SharedImage &s, int32_t number) try {
+#ifndef _WIN32
+  number = dup(number); // Vulkan takes it
+#endif
+  return shared(static_cast<D3D11Device *>(d), s, DxvkSharedHandleMode::Import, number).ref();
+} catch (const DxvkError &e) {
+  return Logger::err(e.message()), nullptr;
+}
+
 } // namespace
 
-const SurfaceCalls dxvk_surfaces = {start, stop, open, close, hold, copy, finish, rotate};
+const SurfaceCalls dxvk_surfaces = {start, stop, open, close, turn, hold, order, copy, finish, rotate, make_shared, open_shared};

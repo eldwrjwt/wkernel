@@ -10,6 +10,8 @@ import zlib
 
 # What needs another bridge than this one: descriptors, and windows of the host's.
 OURS = ("_fd", "_dma_buf", "_drm_", "_display", "_surface", "swapchain", "_present", "incremental_present")
+# Memory of the GPU's may be shared: src/gpu/share.rs has the descriptors, and gives guests numbers.
+SHARES = {"VK_KHR_external_memory_fd"}
 # Functions of the guest's library itself.
 OWN = {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}
 # Arguments that say how long to wait.
@@ -24,6 +26,7 @@ SPECIAL = {
     "vkCreateInstance": "Instance", "vkCreateDevice": "Device", "vkAllocateMemory": "Allocate",
     "vkEnumerateInstanceExtensionProperties": "Extensions(1)",
     "vkEnumerateDeviceExtensionProperties": "Extensions(2)", "vkGetQueryPoolResults": "Query",
+    "vkGetMemoryFdKHR": "Export", "vkGetMemoryFdPropertiesKHR": "Refused",
 }
 # Structures that give away a descriptor of the host's, where an extension is not needed for them.
 TAKES_DESCRIPTOR = {"VkImportMemoryFdInfoKHR"}
@@ -64,7 +67,8 @@ class Registry:
         refused = {self.extension_of(s) for s in self.calls_back}
         self.allowed = sorted(
             x.get("name") for x in self.extensions
-            if not x.get("platform") and not any(o in x.get("name") for o in OURS) and x.get("name") not in refused
+            if x.get("name") in SHARES
+            or not x.get("platform") and not any(o in x.get("name") for o in OURS) and x.get("name") not in refused
         )
 
     @staticmethod

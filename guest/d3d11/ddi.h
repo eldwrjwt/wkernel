@@ -237,11 +237,17 @@ struct PresentResource {
   uint32_t flags, interval;
 };
 constexpr uint32_t PRESENT_BLT = 1;
+struct ResolveResource {
+  Device *device;
+  Resource *resource;
+};
 struct DxgiTable {
   using Missing = Result(Device *const *);
   Missing *present, *get_gamma_caps, *set_display_mode, *set_resource_priority, *query_resource_residency;
   Result (*rotate_resource_identities)(RotateResources *);
-  Missing *blt, *resolve_shared_resource, *blt1;
+  Missing *blt;
+  Result (*resolve_shared_resource)(ResolveResource *);
+  Missing *blt1;
   Result (*offer_resources)(OfferResources *);
   Result (*reclaim_resources)(ReclaimResources *);
   Missing *get_multiplane_overlay_caps, *get_multiplane_overlay_group_caps, *reserved1, *present_multiplane_overlay,
@@ -297,7 +303,7 @@ enum Dimension : uint32_t { BUFFER = 1, TEXTURE1D, TEXTURE2D, TEXTURE3D, TEXTURE
 constexpr uint32_t BIND_PRESENT = 0x80, BIND_UNORDERED_ACCESS = 0x100, MAP_WRITE = 1, MAP_READ = 2;
 // Observed: what a resource is for besides, with the numbers of D3D11_RESOURCE_MISC_FLAG. A cube has
 // a dimension of its own instead. Of swap chains only: what was presented may be lost; rows of pixels
-// that two adapters can read.
+// that two adapters can read. Of what is shared it does not say whether it has a mutex or handles of NT.
 constexpr uint32_t MISC_GENERATE_MIPS = 1, MISC_SHARED = 2, MISC_DISCARD_ON_PRESENT = 8, MISC_INDIRECT = 0x10,
                    MISC_RAW = 0x20, MISC_STRUCTURED = 0x40, MISC_TWO_ADAPTERS = 0x2000;
 

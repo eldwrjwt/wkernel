@@ -86,6 +86,7 @@ pub struct Kernel {
     /// The memory of the screen, or -1 if there is none yet.
     pub screen: AtomicI32,
     pub gpu: crate::gpu::owned::State,
+    pub gpu_shares: crate::gpu::share::State,
 }
 
 static KERNEL: AtomicPtr<Kernel> = AtomicPtr::new(null_mut());
@@ -868,6 +869,7 @@ pub fn run(main: impl FnOnce() -> Result<Arc<Process>>) -> Result<std::convert::
         shared: OnceLock::new(),
         screen: AtomicI32::new(-1),
         gpu: Default::default(),
+        gpu_shares: Default::default(),
     };
     BEGAN.store(host_time(), Relaxed);
     KERNEL.store(Box::into_raw(Box::new(k)), Release);

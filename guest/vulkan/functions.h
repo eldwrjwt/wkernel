@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2015-2024 The Khronos Group Inc.
 // Made by guest/vulkan/generate.py from the registry of Vulkan. Not to be edited.
-#define CHECK 0x5583833au
+#define CHECK 0x466ac363u
 #define FUNCTIONS(F) \
   F(vkAcquireNextImage2KHR) \
   F(vkAcquirePerformanceConfigurationINTEL) \
@@ -457,6 +457,8 @@
   F(vkGetImageViewHandleNVX) \
   F(vkGetImageViewOpaqueCaptureDescriptorDataEXT) \
   F(vkGetLatencyTimingsNV) \
+  F(vkGetMemoryFdKHR) \
+  F(vkGetMemoryFdPropertiesKHR) \
   F(vkGetMemoryHostPointerPropertiesEXT) \
   F(vkGetMemoryRemoteAddressNV) \
   F(vkGetMicromapBuildSizesEXT) \

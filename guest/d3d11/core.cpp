@@ -13,10 +13,11 @@ using namespace ddi;
 
 // What is in the memory of the runtime's handles. One object of DXVK's each, so a call costs one load
 // more than calling DXVK.
-// Of a resource that others read or have made there is only a surface: it can be copied to.
+// Of a surface for another adapter there is no more than that: it can be copied to.
 struct ddi::Resource {
   ID3D11Resource *p;
-  Shared *shared;
+  Shared *shared; // a surface
+  Shared *image;  // what `p` is for the kernel, if other devices use it too
 };
 struct ddi::RenderTargetView { ID3D11RenderTargetView *p; };
 struct ddi::DepthStencilView { ID3D11DepthStencilView *p; };
@@ -356,6 +357,7 @@ template <class T> void destroy(Device *, T *t) {
 template <> void destroy(Device *d, Resource *r) {
   if (r->p) r->p->Release();
   if (r->shared) d->sharing->close(r->shared);
+  if (r->image) d->sharing->close(r->image);
 }
 
 HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource **out) {
@@ -399,8 +401,25 @@ HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource *
   }
 }
 
+Result make_image(Device *d, const CreateResource *c, Resource *r, void *runtime) {
+  constexpr uint32_t BIND = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | BIND_PRESENT;
+  if (c->dimension != TEXTURE2D || c->bind & ~BIND || c->misc & ~(MISC_SHARED | MISC_GENERATE_MIPS) || c->map || c->usage || c->data || c->primary) {
+    log("a shared resource of kind %u, format %u, bind %x, misc %x, map %x, usage %u%s%s is not possible yet", c->dimension, c->format,
+        c->bind, c->misc, c->map, c->usage, c->data ? ", with data" : "", c->primary ? ", for a screen" : "");
+    return NOT_IMPLEMENTED;
+  }
+  if (Result e = start_sharing(d); e < 0) return e;
+  SharedImage i = {c->mips->width, c->mips->height, c->format, c->mip_levels, c->array_size, c->samples, c->bind & ~BIND_PRESENT, c->misc & MISC_GENERATE_MIPS};
+  return d->sharing->create_image(d->device, i, runtime, &r->image, &r->p);
+}
+// The runtime destroys nothing that could not be made.
+Result whole(Resource *r, Result e) {
+  if (e < 0 && r->p) std::exchange(r->p, nullptr)->Release();
+  return e;
+}
 void create_resource(Device *d, const CreateResource *c, Resource *r, void *runtime) {
   *r = {};
+  if ((c->misc & (MISC_SHARED | MISC_TWO_ADAPTERS)) == MISC_SHARED) return check(d, "shared image", whole(r, guarded([&] { return make_image(d, c, r, runtime); })));
   if (c->misc & MISC_TWO_ADAPTERS) {
     Result e = start_sharing(d);
     return check(d, "surface", e < 0 ? e : d->sharing->create(c, runtime, &r->shared));
@@ -410,6 +429,9 @@ void create_resource(Device *d, const CreateResource *c, Resource *r, void *runt
 void open_resource(Device *d, const OpenResource *o, Resource *r, void *runtime) {
   *r = {};
   Result e = start_sharing(d);
+  if (e >= 0 && Sharing::is_image(o)) {
+    return check(d, "shared image", whole(r, guarded([&] { return d->sharing->open_image(d->device, o, runtime, &r->image, &r->p); })));
+  }
   check(d, "surface", e < 0 ? e : d->sharing->open(o, runtime, &r->shared));
 }
 
@@ -566,6 +588,12 @@ Result reclaim_resources(ReclaimResources *r) {
   if (r->discarded) memset(r->discarded, 0, r->count * sizeof *r->discarded);
   return OK;
 }
+// Observed: a program gives back the mutex of a shared image.
+Result resolve_shared_resource(ResolveResource *r) {
+  Device *d = r->device;
+  if (!r->resource->image) return end_frame(d), OK;
+  return say("give back", guarded([&] { return d->sharing->give_back([d] { end_frame(d); }); }));
+}
 // Observed: after ResizeBuffers dxgi has the kernel show one frame in this way, and then goes back to copying
 // into a surface for two adapters, which it makes anew.
 Result present1(PresentResource *p) {
@@ -597,6 +625,7 @@ template <unsigned... N> void fill(DxgiTable *t, std::integer_sequence<unsigned,
   t->reclaim_resources = reclaim_resources;
   t->rotate_resource_identities = rotate_resource_identities;
   t->present1 = present1;
+  t->resolve_shared_resource = resolve_shared_resource;
 }
 template <unsigned... N> void fill(DeviceTable *t, std::integer_sequence<unsigned, N...>) {
   static Missing *const all[] = {missing<N>...};

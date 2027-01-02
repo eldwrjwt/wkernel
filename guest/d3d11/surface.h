@@ -15,11 +15,18 @@ struct SurfaceLayout {
 struct SurfaceBox {
   uint32_t left, top, right, bottom;
 };
-// Both are called by threads of their own.
+// Called by other threads too.
 struct SurfaceOwner {
   void *arg;
+  // A turn that comes after all for which the kernel lets this device wait so far. 0: it has come.
+  uint64_t (*turn)(void *arg);
   void (*wait)(void *arg, uint64_t turn);  // returns when that turn has come
   void (*done)(void *arg, uint64_t frame); // the GPU has done all up to that, or is lost
+};
+
+// An image that several devices use, as Direct3D 11 describes it. All of them make it alike.
+struct SharedImage {
+  uint32_t width, height, format, mips, layers, samples, bind, misc;
 };
 
 struct Surface;
@@ -31,14 +38,21 @@ struct SurfaceCalls {
   void (*stop)(Surfaces *);                                 // waits for all that is to be done
   Surface *(*open)(Surfaces *, const SurfaceLayout &, void *memory); // null: no memory
   void (*close)(Surfaces *, Surface *); // after that nobody writes to the memory
-  // What is asked for from now on waits for the turn.
+  // Asks the owner for a turn. If there is one, what is asked for from now on can wait for it.
+  uint64_t (*turn)(Surfaces *);
   void (*hold)(Surfaces *, uint64_t turn);
+  // From now on each submission waits for the turn that there is when it is asked for.
+  void (*order)(Surfaces *);
   // False: that image does not fit.
   bool (*copy)(Surfaces *, Surface *, uint32_t x, uint32_t y, ID3D11Resource *from, uint32_t index, const SurfaceBox *);
   // Tells the owner when all that was asked for so far is done. The surface may be null.
   void (*finish)(Surfaces *, Surface *, uint64_t frame);
   // Each image has then what the next one had, and the last what the first had.
   bool (*rotate)(Surfaces *, ID3D11Resource *const *, uint32_t count);
+  // Makes an image in memory that others can have, and says its number; or the image that has the memory
+  // with that number. Null: not possible.
+  ID3D11Resource *(*make_shared)(ID3D11Device *, const SharedImage &, int32_t *number);
+  ID3D11Resource *(*open_shared)(ID3D11Device *, const SharedImage &, int32_t number);
 };
 extern const SurfaceCalls dxvk_surfaces;
 // For tests: as if the host's Vulkan could not take memory of the system's.

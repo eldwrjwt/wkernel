@@ -259,11 +259,16 @@ static void run(int threads) {
   check("rounds", passed != threads * rounds);
 }
 
+static int k_memory(const char *name) {
+  const char *m = "VK_KHR_external_memory_fd";
+  while (*m && *m == *name) m++, name++;
+  return *m == *name;
+}
 static void refuse(void) {
   check("device functions without an instance", vkGetInstanceProcAddr(0, "vkQueueSubmit") != 0);
   check("a function that is none", vkGetInstanceProcAddr(in, "vkNothing") != 0);
   check("an extension that is off", vkGetDeviceProcAddr(d, "vkCmdDrawMeshTasksEXT") != 0);
-  check("vkGetMemoryFdKHR", vkGetInstanceProcAddr(in, "vkGetMemoryFdKHR") != 0);
+  check("vkGetSemaphoreFdKHR", vkGetInstanceProcAddr(in, "vkGetSemaphoreFdKHR") != 0);
   check("vkCreateDebugUtilsMessengerEXT", vkGetInstanceProcAddr(in, "vkCreateDebugUtilsMessengerEXT") != 0);
   check("vkQueueSubmit", vkGetDeviceProcAddr(d, "vkQueueSubmit") != vkGetInstanceProcAddr(in, "vkQueueSubmit"));
   const char *names[] = {"VK_EXT_debug_utils"};
@@ -279,12 +284,15 @@ static void refuse(void) {
   check("few", vkEnumerateDeviceExtensionProperties(pd, 0, &few, e) != VK_INCOMPLETE || few != 3);
   DO(vkEnumerateDeviceExtensionProperties, pd, 0, &n, e);
   for (uint32_t k = 0; k < n; k++)
-    for (const char *c = e[k].extensionName; *c; c++) check(e[k].extensionName, c[0] == '_' && c[1] == 'f' && c[2] == 'd' && !c[3]);
+    for (const char *c = e[k].extensionName; *c; c++) check(e[k].extensionName, c[0] == '_' && c[1] == 'f' && c[2] == 'd' && !c[3] && !(k_memory(e[k].extensionName)));
   check("number of extensions", n < 100);
   VkImportMemoryFdInfoKHR fd = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
   VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fd, .allocationSize = 4096};
   VkDeviceMemory m;
-  check("memory of a descriptor", vkAllocateMemory(d, &ai, 0, &m) != VK_ERROR_FEATURE_NOT_PRESENT);
+  check("memory of no kind", vkAllocateMemory(d, &ai, 0, &m) != VK_ERROR_FEATURE_NOT_PRESENT);
+  fd.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+  for (fd.fd = -1; fd.fd < 300; fd.fd++)
+    check("a descriptor that is not ours", vkAllocateMemory(d, &ai, 0, &m) != VK_ERROR_INVALID_EXTERNAL_HANDLE);
   // Names that are not there are an error, and nothing worse.
   ici.ppEnabledExtensionNames = (void *)0x10;
   check("names that are not there", vkCreateInstance(&ici, 0, &i) >= 0);
