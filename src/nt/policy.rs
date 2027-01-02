@@ -119,25 +119,33 @@ fn children(now: Children, mut new: u32) -> Result<Children> {
     }
 }
 
+/// Changes a flag word by what it is at that moment, as others may change it meanwhile.
+fn change(word: &AtomicU32, to: impl Fn(u32) -> Result<u32>) -> Result<()> {
+    let mut now = word.load(Acquire);
+    while let Err(other) = word.compare_exchange_weak(now, to(now)?, AcqRel, Acquire) {
+        now = other;
+    }
+    Ok(())
+}
+
 /// Sets one, which a process does for itself. Only that about new code can be another's.
 pub fn set(p: &Process, policy: u32, flags: u32) -> Result<()> {
     match policy {
         // The translator makes code all the time.
         NO_NEW_CODE if hybrid::translates_in(p) => gap!("{TRANSLATED}"),
         NO_NEW_CODE => {
-            let now = p.policies.code.load(Acquire);
-            let freed = !p.is_me() && now & ON != 0 && may_free(p, now);
-            p.policies.code.store(code(if freed { 0 } else { now }, flags)?, Release);
+            let freed = |now| !p.is_me() && now & ON != 0 && may_free(p, now);
+            change(&p.policies.code, |now| code(if freed(now) { 0 } else { now }, flags))?;
         }
         NO_WINDOWS => {
-            let new = windows(p.policies.windows.load(Acquire), flags)?;
-            if new & (ON | AUDIT) != 0 && thread().graphical.load(Acquire) != 0 {
-                return Err(TOO_LATE);
-            }
-            if new & NO_REQUESTS != 0 {
+            change(&p.policies.windows, |now| {
+                let new = windows(now, flags)?;
+                let late = new & (ON | AUDIT) != 0 && thread().graphical.load(Acquire) != 0;
+                if late { Err(TOO_LATE) } else { Ok(now | new & !NO_REQUESTS) }
+            })?;
+            if flags & NO_REQUESTS != 0 {
                 gap!("the policy about requests to file systems does not hold in {}", p.path);
             }
-            p.policies.windows.fetch_or(new & !NO_REQUESTS, AcqRel);
         }
         NO_CHILDREN => {
             let token = p.token.lock().clone();

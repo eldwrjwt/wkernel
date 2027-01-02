@@ -63,8 +63,9 @@ leave them. Some of what a browser asks for besides does not hold yet, and is lo
 - limits of a job on memory and time. That on the number of processes holds, and so do those on windows.
 
 A process can forbid itself new code, calls to win32k, and children, or is made that way, and then it is refused
-them with the answers of Windows (`nt/policy.rs`). New code is executable memory that is in no image. In a program that
-is translated the first does not hold, as its translator makes code.
+them with the answers of Windows (`nt/policy.rs`). New code is executable memory that is in no image. A program that
+is translated can ask for the first and is told that it has it, as Windows would, but it does not hold there, since the
+translator makes code; a question for it answers that it is off.
 
 Our kernel lives in the address space of each guest process. A sandboxed process that runs its own
 machine code to call Linux, or to change the kernel's shared memory, is not stopped by this. So a sandbox
