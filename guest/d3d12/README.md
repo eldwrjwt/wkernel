@@ -1,20 +1,34 @@
 # Direct3D 12 on the host's GPU
 
-`wkgpu12.dll` will be a display driver for Microsoft's `d3d12.dll`. It turns the driver's interface into calls
-of [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), which makes Vulkan of them. What is here now is
-its core, which knows nothing of Windows, and tests of it that run on Linux. There is no DLL yet.
+`wkgpu12.dll` is a display driver for Microsoft's `d3d12.dll`. It turns the driver's interface into calls of
+[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), which makes Vulkan of them. All but `windows` knows
+nothing of Windows, and its tests run on Linux.
+
+It is at its beginning: a device comes to be, and a triangle is drawn. Compute, textures in shaders, indexed drawing, queries,
+tiled resources, ray tracing and showing a picture in a window are not written yet. A function that is not written
+says so once in the log, and fails where it can.
 
 | File | |
 | --- | --- |
 | `ddi.h` | our own declarations of the interface, from Microsoft's public documentation and from what the runtime was seen to pass. No header of Microsoft's was used. |
+| `adapter` | `OpenAdapter12`: what the GPU can do, versions, the tables of functions |
 | `core` | the functions that the runtime calls |
+| `missing` | the names of all of them, and what one that is not written yet answers |
+| `order` | the order between a queue and the kernel's fences |
 | `shader` | a container of a shader, made again from the code and the signatures that a driver gets |
 | `parts` | root signatures and pipelines, and the checks of what they are made of |
-| `create` | a device of vkd3d-proton's |
+| `create`, `settings` | a device of vkd3d-proton's, and its settings |
+| `windows` | the export and the log |
 | `core_test`, `draw_test` | tests without and with a GPU. `draw_test bench` measures, `draw_test damage` tries damaged parts. |
 
-`build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws. With `CHECK=1` the compiler
-checks memory too.
+`build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler
+checks memory in the tests too.
+
+vkd3d-proton would keep compiled shaders in a file in the program's directory, and write messages to the program's
+standard error. Here it does not, unless `VKD3D_SHADER_CACHE_PATH` says where, and `VKD3D_DEBUG` how much.
+
+The runtime makes no device for a driver that has less than 4000 samplers in a heap. vkd3d-proton has 2048, so the driver has to
+claim the 4000, and a heap with more than 2048 then fails when it is made.
 
 ## Licence
 

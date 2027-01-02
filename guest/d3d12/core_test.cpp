@@ -178,7 +178,41 @@ static void layouts() {
   EXPECT(fill_layout({e, 3}, l));
 }
 
+// No place in a table may be empty, and what is not written says so once and fails.
+static void tables() {
+  auto full = [](const auto &t) {
+    void *all[sizeof t / sizeof(void *)];
+    memcpy(all, &t, sizeof t);
+    for (void *p : all) if (!p) return false;
+    return true;
+  };
+  EXPECT(full(device_table) && full(command_list_table) && full(command_queue_table) && full(table_27));
+  static int lines, lost;
+  host.log = [](const char *) { lines++; };
+  ddi::Callbacks callbacks = {};
+  callbacks.set_error = [](void *, ddi::Result r) { lost += r == ddi::NOT_IMPLEMENTED; };
+  alignas(16) char memory[256] = {};
+  auto *d = reinterpret_cast<ddi::Device *>(memory);
+  ddi::CreateDevice c = {nullptr, 0, 0, nullptr, d, &callbacks, 0};
+  EXPECT(device_size() <= sizeof memory);
+  struct NoDevice : IUnknown {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **p) override { return *p = nullptr, 0; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+  } none;
+  EXPECT(create_device(reinterpret_cast<ID3D12Device *>(&none), c) == ddi::OK);
+  auto call = [&](void *f) { return reinterpret_cast<size_t (*)(ddi::Device *)>(f)(d); };
+  EXPECT(int32_t(call(device_table.create_query_heap)) == ddi::NOT_IMPLEMENTED && lines == 1 && !lost);
+  EXPECT(int32_t(call(device_table.create_query_heap)) == ddi::NOT_IMPLEMENTED && lines == 1 && !lost);
+  EXPECT(call(device_table.query_heap_size) == sizeof(void *) && !lost);
+  call(device_table.create_sampler);
+  EXPECT(lost == 1 && lines == 3);
+  EXPECT(call(device_table.program_identifier) == reinterpret_cast<size_t>(d)); // the place for a structure
+  host.log = nullptr;
+}
+
 int main() {
+  tables();
   shaders();
   damaged_shaders();
   root_signatures();

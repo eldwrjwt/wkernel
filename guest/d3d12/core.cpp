@@ -1,9 +1,10 @@
 #include "core.h"
 
-#include <stdio.h>
-
 #include <new>
 
+#include "log.h"
+#include "missing.h"
+#include "order.h"
 #include "parts.h"
 
 using namespace ddi;
@@ -12,8 +13,10 @@ using namespace ddi;
 // load more than calling vkd3d-proton.
 struct ddi::Device {
   ID3D12Device10 *p;
-  const Callbacks *callbacks;
-  void *runtime;
+  CreateDevice with;
+  void *list_table; // the runtime's
+
+  void fail(Result r) { with.callbacks->set_error(with.runtime, r); }
 };
 struct ddi::PipelineState {
   ID3D12PipelineState *p;
@@ -31,7 +34,9 @@ struct ddi::DescriptorHeap {
 };
 struct ddi::CommandQueue {
   ID3D12CommandQueue *p;
+  Order *order; // null: nobody else is there
 };
+struct ddi::Fence {}; // the kernel has it, and the runtime asks that
 struct ddi::CommandPool {
   ID3D12CommandAllocator *p; // null until a recorder uses it: only that says for which queues
 };
@@ -49,19 +54,6 @@ struct ddi::CommandList {
 ID3D12CommandQueue *queue_of(CommandQueue *q) { return q->p; }
 
 namespace {
-
-template <class... A> void log(const char *format, A... a) {
-  if (!host.log) return;
-  char line[256];
-  snprintf(line, sizeof line, format, a...);
-  host.log(line);
-}
-
-Result say(const char *what, Result r) {
-  if (r < 0) log("%s: error %08x", what, unsigned(r));
-  return r;
-}
-Result refuse(const char *what, const char *why, Result r) { return log("%s: %s: error %08x", what, why, unsigned(r)), r; }
 
 // C++ has exceptions for too little memory, the runtime has not.
 template <class F> Result guarded(F f) {
@@ -128,6 +120,23 @@ bool barrier_layout(uint32_t layout, D3D12_BARRIER_LAYOUT &out) {
   return layout <= D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON || layout == uint32_t(D3D12_BARRIER_LAYOUT_UNDEFINED);
 }
 
+D3D12_RESOURCE_DESC1 resource_desc(const CreateResource &c) {
+  D3D12_RESOURCE_DESC1 desc = {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION(c.type);
+  desc.Width = c.width;
+  desc.Height = c.height;
+  desc.DepthOrArraySize = c.depth_or_slices;
+  desc.MipLevels = c.mips;
+  desc.Format = DXGI_FORMAT(c.format);
+  desc.SampleDesc = {c.samples, c.sample_quality};
+  desc.Layout = c.type == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  desc.Flags = D3D12_RESOURCE_FLAGS((c.flags & RENDER_TARGET ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : 0) |
+                                    (c.flags & DEPTH_STENCIL ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : 0) |
+                                    (c.flags & UNORDERED ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : 0) |
+                                    ((c.flags & (DEPTH_STENCIL | READ_BY_SHADERS)) == DEPTH_STENCIL ? D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE : 0));
+  return desc;
+}
+
 Result create_heap_and_resource(Device *d, const CreateHeap *h, Heap *heap, void *, const CreateResource *c, const ClearValue *clear,
                                 void *session, Resource *r) {
   if (h) heap->whole = nullptr;
@@ -142,19 +151,7 @@ Result create_heap_and_resource(Device *d, const CreateHeap *h, Heap *heap, void
   D3D12_HEAP_PROPERTIES memory = {D3D12_HEAP_TYPE_CUSTOM, PAGES[h->cpu_page], h->pool == POOL_0 ? D3D12_MEMORY_POOL_L0 : D3D12_MEMORY_POOL_L1,
                                   h->creation_node, h->visible_nodes};
   bool buffer = c->type == D3D12_RESOURCE_DIMENSION_BUFFER;
-  D3D12_RESOURCE_DESC1 desc = {};
-  desc.Dimension = D3D12_RESOURCE_DIMENSION(c->type);
-  desc.Width = c->width;
-  desc.Height = c->height;
-  desc.DepthOrArraySize = c->depth_or_slices;
-  desc.MipLevels = c->mips;
-  desc.Format = DXGI_FORMAT(c->format);
-  desc.SampleDesc = {c->samples, c->sample_quality};
-  desc.Layout = buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
-  desc.Flags = D3D12_RESOURCE_FLAGS((c->flags & RENDER_TARGET ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : 0) |
-                                    (c->flags & DEPTH_STENCIL ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : 0) |
-                                    (c->flags & UNORDERED ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : 0) |
-                                    ((c->flags & (DEPTH_STENCIL | READ_BY_SHADERS)) == DEPTH_STENCIL ? D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE : 0));
+  D3D12_RESOURCE_DESC1 desc = resource_desc(*c);
   // A buffer has no layout, but the interface gives it one from the state that the program named.
   D3D12_BARRIER_LAYOUT layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
   if (!buffer && !barrier_layout(c->barrier_layout, layout)) return refuse("resource", "a layout that we do not know", INVALID);
@@ -176,6 +173,86 @@ void unmap_heap(Device *, Heap *h) {
   if (h->whole) h->whole->Unmap(0, nullptr);
 }
 uint64_t resource_address(Device *, Resource *r) { return r->p->GetGPUVirtualAddress(); }
+
+// The runtime makes a heap as large as this says.
+void fill_allocation(Device *d, const D3D12_RESOURCE_DESC1 &desc, uint32_t alignment, AllocationInfo *i) {
+  D3D12_RESOURCE_ALLOCATION_INFO a;
+  d->p->GetResourceAllocationInfo2(&a, 0, 1, &desc, nullptr);
+  *i = {};
+  i->size = a.SizeInBytes; // of what cannot be: all bits
+  i->alignment = a.SizeInBytes == UINT64_MAX ? 1 : uint32_t(a.Alignment);
+  if (alignment && i->alignment > alignment) i->size = UINT64_MAX;
+  // There is no more data, and the layout is nobody's business.
+  i->header_alignment = i->more_alignment = 1;
+  i->layout = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+  memset(i->mips_change_swizzle, 0xff, sizeof i->mips_change_swizzle);
+  memset(i->planes_change_swizzle, 0xff, sizeof i->planes_change_swizzle);
+}
+void resource_allocation_info(Device *d, const CreateResource *c, uint32_t, uint32_t alignment, uint32_t, AllocationInfo *i) {
+  fill_allocation(d, resource_desc(*c), alignment, i);
+}
+void existing_resource_allocation_info(Device *d, Resource *r, AllocationInfo *i) {
+  ID3D12Resource2 *more;
+  *i = {};
+  if (say("size of a resource", r->p->QueryInterface(IID_ID3D12Resource2, address(&more))) < 0) return;
+  D3D12_RESOURCE_DESC1 desc;
+  more->GetDesc1(&desc), more->Release();
+  fill_allocation(d, desc, 0, i);
+}
+// For what the processor sees. Images are not laid out so that it could do anything with them.
+void subresource_info(Device *, Resource *r, uint32_t, SubresourceInfo *i) {
+  *i = {};
+  if (r->dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return;
+  D3D12_RESOURCE_DESC desc;
+  i->row_pitch = i->depth_pitch = r->p->GetDesc(&desc)->Width;
+}
+// The memory is Vulkan's: it is there as long as its resource is.
+Result make_resident(Device *, MakeObjectsResident *m) { return m->wait_mask = 0, OK; }
+Result evict(Device *, const void *) { return OK; }
+// There is one GPU only.
+uint32_t implicit_adapter_mask(Device *) { return 1; }
+void query_node_map(Device *, uint32_t count, uint32_t *map) {
+  for (uint32_t i = 0; i < count; i++) map[i] = i;
+}
+HeapAndResourceSizes opened_heap_and_resource_sizes(Device *, const void *, void *) { return {sizeof(Heap), sizeof(Resource)}; }
+
+Result create_fence(Device *, Fence *, const void *) { return OK; }
+
+void check_format_support(Device *d, uint32_t format, uint32_t *out) {
+  // Observed: for each format and each of these, WARP's driver has the one where the API has the other.
+  static constexpr struct { uint32_t api, ddi; } BITS[] = {
+      {D3D12_FORMAT_SUPPORT1_SHADER_LOAD, 1},
+      {D3D12_FORMAT_SUPPORT1_RENDER_TARGET, 2},
+      {D3D12_FORMAT_SUPPORT1_BLENDABLE, 4},
+      {D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET, 8},
+      {D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD, 0x10},
+      {D3D12_FORMAT_SUPPORT1_TEXTURE2D, 0xc0},
+      {D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER, 0x100},
+      {D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, 0x200},
+      {D3D12_FORMAT_SUPPORT1_BUFFER, 0x400},
+      {D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE, 0x4000},
+      {D3D12_FORMAT_SUPPORT1_SHADER_GATHER, 0x4000},
+  };
+  constexpr uint32_t TYPED_LOAD = 0x20000, NOT_SUPPORTED = 0x80000000;
+  D3D12_FEATURE_DATA_FORMAT_SUPPORT f = {DXGI_FORMAT(format), {}, {}};
+  *out = 0;
+  if (d->p->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &f, sizeof f) < 0) return void(*out = NOT_SUPPORTED);
+  for (auto b : BITS)
+    if (f.Support1 & b.api) *out |= b.ddi;
+  if (f.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) *out |= TYPED_LOAD;
+}
+void check_multisample_quality_levels(Device *d, uint32_t format, uint32_t samples, uint32_t flags, uint32_t *levels) {
+  D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS m = {DXGI_FORMAT(format), samples, {}, 0};
+  *levels = 0;
+  // Some formats only read what was drawn with the one for depth, and are no targets. Observed: if there are
+  // levels for one of these, the runtime takes the driver for broken, as if there are none for a format
+  // without a type whose family has them.
+  D3D12_FEATURE_DATA_FORMAT_SUPPORT f = {DXGI_FORMAT(format), {}, {}};
+  constexpr uint32_t LOAD = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD, TARGET = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
+  if (d->p->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &f, sizeof f) < 0 || (f.Support1 & (LOAD | TARGET)) == LOAD) return;
+  // flags: for tiled resources
+  if (!flags && d->p->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &m, sizeof m) >= 0) *levels = m.NumQualityLevels;
+}
 
 // --- Descriptors. Their places are vkd3d-proton's own, so the runtime counts in them as a program does.
 
@@ -214,26 +291,35 @@ D3D12_COMMAND_LIST_TYPE list_type(uint32_t queue_flags) {
   return queue_flags & QUEUE_3D ? D3D12_COMMAND_LIST_TYPE_DIRECT : queue_flags & QUEUE_COMPUTE ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_COPY;
 }
 
-Result create_command_queue(Device *d, const CreateCommandQueue *c, CommandQueue *q, void *) {
-  q->p = nullptr;
+void destroy_command_queue(Device *, CommandQueue *q) {
+  if (q->order) stop_order(q->order);
+  if (q->p) q->p->Release();
+  *q = {nullptr, nullptr}; // also if the runtime comes for one that could not be made
+}
+Result create_command_queue(Device *d, const CreateCommandQueue *c, CommandQueue *q, void *runtime) {
+  *q = {nullptr, nullptr};
   D3D12_COMMAND_QUEUE_DESC desc = {};
   desc.Type = list_type(c->queue_flags);
-  return say("queue", d->p->CreateCommandQueue(&desc, IID_ID3D12CommandQueue, address(&q->p)));
+  Result r = say("queue", d->p->CreateCommandQueue(&desc, IID_ID3D12CommandQueue, address(&q->p)));
+  if (r >= 0) r = say("order of a queue", guarded([&] { return start_order(d->with, runtime, d->p, q->p, &q->order); }));
+  return r < 0 ? destroy_command_queue(d, q), r : r;
 }
 void execute(CommandQueue *q, uint32_t count, CommandList *const *lists) {
   constexpr uint32_t AT_ONCE = 32;
   ID3D12CommandList *all[AT_ONCE];
+  if (q->order) before_work(q->order);
   for (uint32_t done = 0; done < count;) {
     uint32_t n = 0;
     while (n < AT_ONCE && done < count) all[n++] = lists[done++]->p;
     q->p->ExecuteCommandLists(n, all);
   }
+  if (q->order) after_work(q->order);
 }
 
 Result create_command_pool(Device *, const CreateCommandPool *, CommandPool *p) { return p->p = nullptr, OK; }
 void reset_command_pool(Device *d, CommandPool *p) {
   Result r = p->p ? say("command pool", p->p->Reset()) : OK;
-  if (r < 0) d->callbacks->set_error(d->runtime, r);
+  if (r < 0) d->fail(r);
 }
 Result create_command_recorder(Device *, const CreateCommandRecorder *c, CommandRecorder *r) {
   *r = {list_type(c->queue_flags), nullptr};
@@ -243,19 +329,21 @@ void set_command_pool(Device *d, CommandRecorder *r, CommandPool *p) {
   r->pool = p;
   if (!p || p->p) return;
   Result result = say("command pool", d->p->CreateCommandAllocator(r->type, IID_ID3D12CommandAllocator, address(&p->p)));
-  if (result < 0) d->callbacks->set_error(d->runtime, result);
+  if (result < 0) d->fail(result);
 }
 
 Result create_command_list(Device *d, const CreateCommandList *c, CommandList *l, void *runtime) {
   *l = {nullptr, d, runtime, OK};
-  return say("command list", d->p->CreateCommandList1(0, list_type(c->queue_flags), D3D12_COMMAND_LIST_FLAG_NONE, IID_ID3D12GraphicsCommandList7, address(&l->p)));
+  Result r = say("command list", d->p->CreateCommandList1(0, list_type(c->queue_flags), D3D12_COMMAND_LIST_FLAG_NONE, IID_ID3D12GraphicsCommandList7, address(&l->p)));
+  if (r >= 0) d->with.callbacks->set_command_list_table(runtime, d->list_table);
+  return r;
 }
 // A list goes on after a mistake, and the runtime hears of the first.
 void fail(CommandList *l, const char *what, const char *why, Result r) {
-  refuse(what, why, r);
   if (l->failed < 0) return;
+  refuse(what, why, r);
   l->failed = r;
-  l->device->callbacks->set_command_list_error(l->runtime, r);
+  l->device->with.callbacks->set_command_list_error(l->runtime, r);
 }
 void reset(CommandList *l, const ResetCommandList *c) {
   l->failed = OK;
@@ -324,6 +412,42 @@ void set_render_targets(CommandList *l, uint32_t count, const size_t *descriptor
                            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE *>(depth_stencil));
 }
 
+void set_index_buffer(CommandList *l, const IndexBufferView *v) {
+  static_assert(sizeof(IndexBufferView) == sizeof(D3D12_INDEX_BUFFER_VIEW));
+  l->p->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW *>(v));
+}
+void set_stream_targets(CommandList *l, uint32_t first, uint32_t count, const StreamBufferView *v) {
+  static_assert(sizeof(StreamBufferView) == sizeof(D3D12_STREAM_OUTPUT_BUFFER_VIEW));
+  l->p->SOSetTargets(first, count, reinterpret_cast<const D3D12_STREAM_OUTPUT_BUFFER_VIEW *>(v));
+}
+void set_descriptor_heaps(CommandList *l, uint32_t count, DescriptorHeap *const *heaps) {
+  ID3D12DescriptorHeap *all[2]; // one for views and one for samplers
+  if (count > 2) return fail(l, "descriptor heaps", "too many", INVALID);
+  for (uint32_t i = 0; i < count; i++) all[i] = heaps[i]->p;
+  l->p->SetDescriptorHeaps(count, all);
+}
+void set_blend_factor(CommandList *l, const float *factor) { l->p->OMSetBlendFactor(factor); }
+void set_stencil_ref(CommandList *l, uint32_t value) { l->p->OMSetStencilRef(value); }
+void set_two_stencil_refs(CommandList *l, uint32_t front, uint32_t back) {
+  if (front == back) return l->p->OMSetStencilRef(front);
+  ID3D12GraphicsCommandList8 *more;
+  Result r = l->p->QueryInterface(IID_ID3D12GraphicsCommandList8, address(&more));
+  if (r < 0) return fail(l, "stencil", "two references", r);
+  more->OMSetFrontAndBackStencilRef(front, back), more->Release();
+}
+void set_depth_bounds(CommandList *l, float min, float max) { l->p->OMSetDepthBounds(min, max); }
+// The runtime starts each list with these. The adapter says that it has neither.
+void set_shading_rate(CommandList *l, uint32_t rate, const uint32_t *) {
+  if (rate) fail(l, "shading rate", "is not written yet", NOT_IMPLEMENTED);
+}
+void set_predication(CommandList *l, Resource *r, uint64_t offset, uint32_t operation) {
+  l->p->SetPredication(r ? r->p : nullptr, offset, D3D12_PREDICATION_OP(operation));
+}
+// Of the list before. A list starts without.
+void clear_root_arguments(CommandList *) {}
+// For who looks at a recording.
+void set_marker(CommandList *) {}
+
 void barrier(CommandList *l, uint32_t count, const Barrier *b) {
   constexpr uint32_t AT_ONCE = 16;
   D3D12_TEXTURE_BARRIER textures[AT_ONCE];
@@ -355,6 +479,55 @@ void barrier(CommandList *l, uint32_t count, const Barrier *b) {
   flush();
 }
 
+// --- What is not written yet. Each of these says so once.
+
+void was_called(std::atomic_flag &said, const char *name) {
+  if (!said.test_and_set()) log("%s is not written yet", name);
+}
+template <size_t I> void missing_list_call(CommandList *l) {
+  static std::atomic_flag said;
+  was_called(said, LIST_NAMES[I]);
+  fail(l, LIST_NAMES[I], "is not written yet", NOT_IMPLEMENTED);
+}
+// Works for every kind of result but a structure, as the caller knows what it asked for.
+template <size_t I> size_t missing_device_call(Device *d) {
+  constexpr Missing KIND = missing_kind(DEVICE_NAMES[I]);
+  static std::atomic_flag said;
+  was_called(said, DEVICE_NAMES[I]);
+  if (KIND == Missing::WITHOUT_RESULT) d->fail(NOT_IMPLEMENTED);
+  return KIND == Missing::SIZE ? sizeof(void *) : KIND == Missing::NUMBER ? 0 : size_t(NOT_IMPLEMENTED);
+}
+// A structure comes back in memory of the caller's, whose address is the first argument and the result.
+template <size_t I> void *missing_structure(void *result) {
+  static std::atomic_flag said;
+  was_called(said, DEVICE_NAMES[I]);
+  return result;
+}
+template <size_t I> void missing_queue_call(CommandQueue *) {
+  static std::atomic_flag said;
+  was_called(said, QUEUE_NAMES[I]);
+}
+template <size_t I> Result missing_call_27() {
+  static std::atomic_flag said;
+  was_called(said, NAMES_27[I]);
+  return NOT_IMPLEMENTED;
+}
+template <size_t I> void *missing(DeviceTable *) {
+  if constexpr (missing_kind(DEVICE_NAMES[I]) == Missing::STRUCTURE) return reinterpret_cast<void *>(missing_structure<I>);
+  else return reinterpret_cast<void *>(missing_device_call<I>);
+}
+template <size_t I> void *missing(CommandListTable *) { return reinterpret_cast<void *>(missing_list_call<I>); }
+template <size_t I> void *missing(CommandQueueTable *) { return reinterpret_cast<void *>(missing_queue_call<I>); }
+template <size_t I> void *missing(TableOf27 *) { return reinterpret_cast<void *>(missing_call_27<I>); }
+
+template <class T> T fill_missing(T t) {
+  void *all[sizeof t / sizeof(void *)];
+  memcpy(all, &t, sizeof t);
+  [&]<size_t... I>(std::index_sequence<I...>) { ((all[I] = all[I] ? all[I] : missing<I>(&t)), ...); }(std::make_index_sequence<sizeof t / sizeof(void *)>());
+  memcpy(&t, all, sizeof t);
+  return t;
+}
+
 DeviceTable make_device_table() {
   DeviceTable t = {};
   t.element_layout_size = size_of<ElementLayout>;
@@ -382,7 +555,7 @@ DeviceTable make_device_table() {
   t.destroy_shader = destroy_shader;
   t.command_queue_size = size_of<CommandQueue>;
   t.create_command_queue = create_command_queue;
-  t.destroy_command_queue = release;
+  t.destroy_command_queue = destroy_command_queue;
   t.command_pool_size = size_of<CommandPool>;
   t.create_command_pool = create_command_pool;
   t.destroy_command_pool = release;
@@ -413,7 +586,20 @@ DeviceTable make_device_table() {
   t.create_command_recorder = create_command_recorder;
   t.destroy_command_recorder = nothing_to_destroy;
   t.set_command_pool = set_command_pool;
-  return t;
+  t.check_format_support = check_format_support;
+  t.check_multisample_quality_levels = check_multisample_quality_levels;
+  t.fence_size = [](Device *, const void *) { return sizeof(void *); };
+  t.create_fence = create_fence;
+  t.destroy_fence = nothing_to_destroy;
+  t.make_resident = make_resident;
+  t.evict = evict;
+  t.opened_heap_and_resource_sizes = opened_heap_and_resource_sizes;
+  t.resource_allocation_info = resource_allocation_info;
+  t.subresource_info = subresource_info;
+  t.existing_resource_allocation_info = existing_resource_allocation_info;
+  t.implicit_adapter_mask = implicit_adapter_mask;
+  t.query_node_map = query_node_map;
+  return fill_missing(t);
 }
 
 CommandListTable make_command_list_table() {
@@ -432,26 +618,33 @@ CommandListTable make_command_list_table() {
   t.set_vertex_buffers = set_vertex_buffers;
   t.set_render_targets = set_render_targets;
   t.barrier = barrier;
-  return t;
+  t.set_index_buffer = set_index_buffer;
+  t.set_stream_targets = set_stream_targets;
+  t.set_descriptor_heaps = set_descriptor_heaps;
+  t.set_blend_factor = set_blend_factor;
+  t.set_stencil_ref = set_stencil_ref;
+  t.set_two_stencil_refs = set_two_stencil_refs;
+  t.set_depth_bounds = set_depth_bounds;
+  t.set_shading_rate = set_shading_rate;
+  t.set_predication = set_predication;
+  t.clear_root_arguments = clear_root_arguments;
+  t.set_marker = reinterpret_cast<void *>(set_marker);
+  return fill_missing(t);
 }
 
 } // namespace
 
 const DeviceTable device_table = make_device_table();
 const CommandListTable command_list_table = make_command_list_table();
-const CommandQueueTable command_queue_table = {execute, {}};
+const CommandQueueTable command_queue_table = fill_missing(CommandQueueTable{execute, {}});
+const TableOf27 table_27 = fill_missing(TableOf27{[]() -> Result { return OK; }, {}});
 
 size_t device_size() { return sizeof(Device); }
-Result create_device(Device *d, const Callbacks *callbacks, void *runtime_device) {
-  *d = {nullptr, callbacks, runtime_device};
-  ID3D12Device *plain = nullptr;
-  Result r = host.create(&plain);
-  if (r >= 0) {
-    r = plain->QueryInterface(IID_ID3D12Device10, address(&d->p));
-    plain->Release();
-  }
-  return say("device", r);
+Result create_device(ID3D12Device *api, const CreateDevice &c) {
+  *c.device = {nullptr, c, nullptr};
+  return say("device", api->QueryInterface(IID_ID3D12Device10, address(&c.device->p)));
 }
+void set_list_table(Device *d, void *runtime_table) { d->list_table = runtime_table; }
 void destroy_device(Device *d) {
   if (d->p) d->p->Release();
 }

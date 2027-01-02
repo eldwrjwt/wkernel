@@ -8,7 +8,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
+#include <mutex>
+#include <thread>
 
 #include "container_reader.h"
 #include "core.h"
@@ -156,23 +160,43 @@ static Picture with_api(const Scene &s, auto more) {
 // --- Through the tables of the driver
 
 struct Driver {
-  const ddi::DeviceTable &t = device_table;
-  const ddi::CommandListTable &c = command_list_table;
+  ddi::AdapterTable a;
+  ddi::Adapter *adapter;
+  ddi::DeviceTable t;
+  ddi::CommandListTable c;
+  ddi::CommandListTable second;
+  ddi::CommandQueueTable u;
+  static inline void *table_of_list; // what the driver said of the last one
   ddi::Device *d;
   std::vector<std::function<void()>> all;
 
-  Driver() {
+  Driver(const ddi::KernelCallbacks *kernel = nullptr, decltype(ddi::Callbacks::create_context_virtual) context = nullptr) {
     host.create = [](ID3D12Device **out) -> ddi::Result { return device_here(out); };
     host.log = [](const char *line) { puts(line); };
-    static const ddi::Callbacks callbacks = {[](void *, ddi::Result r) { printf("FAILED: the driver reports %08x\n", unsigned(r)), exit(1); },
+    static ddi::Callbacks callbacks = {[](void *, ddi::Result r) { printf("FAILED: the driver reports %08x\n", unsigned(r)), exit(1); },
                                              [](void *, ddi::Result r) { printf("FAILED: the list reports %08x\n", unsigned(r)), exit(1); },
-                                             {}};
-    d = memory<ddi::Device>(device_size());
-    DO(create_device(d, &callbacks, nullptr));
+                                             [](void *, void *table) { table_of_list = table; }, nullptr, nullptr, {}};
+    callbacks.create_context_virtual = context;
+    ddi::OpenAdapter o = {nullptr, nullptr, nullptr, &a};
+    DO(open_adapter(&o));
+    adapter = o.adapter;
+    uint32_t count = 0;
+    uint64_t version = 0;
+    DO(a.supported_versions(adapter, &count, nullptr));
+    DO(a.supported_versions(adapter, &count, &version));
+    ddi::DeviceSize size = {uint32_t(version >> 32), uint32_t(version)};
+    d = memory<ddi::Device>(a.device_size(adapter, &size));
+    ddi::CreateDevice c12 = {nullptr, size.interface_, size.version, kernel, d, &callbacks, 0};
+    DO(a.create_device(adapter, &c12));
+    DO(a.fill_table(adapter, ddi::DEVICE_TABLE, &t, sizeof t, 0, nullptr));
+    DO(a.fill_table(adapter, ddi::COMMAND_LIST_TABLE, &c, sizeof c, 0, &c));
+    DO(a.fill_table(adapter, ddi::COMMAND_LIST_TABLE, &second, sizeof second, 1, &second));
+    DO(a.fill_table(adapter, ddi::COMMAND_QUEUE_TABLE, &u, sizeof u, 0, nullptr));
   }
   ~Driver() {
     while (!all.empty()) all.back()(), all.pop_back();
-    destroy_device(d), free(d);
+    a.destroy_device(d), free(d);
+    a.close(adapter);
   }
   // Not zero, as the runtime's is not either.
   template <class T> static T *memory(size_t size) { return static_cast<T *>(memset(malloc(size), 0xcc, size)); }
@@ -194,6 +218,9 @@ struct Driver {
     ddi::Resource *resource;
   };
   Memory resource(const ddi::CreateResource &r, uint32_t cpu_page) {
+    ddi::AllocationInfo i;
+    t.resource_allocation_info(d, &r, 1, 65536, 1, &i);
+    if (!i.size || i.size > 65536 || i.alignment > 65536) printf("FAILED: a resource of %llu bytes\n", static_cast<unsigned long long>(i.size)), exit(1);
     ddi::CreateHeap h = {65536, 65536, ddi::POOL_0, cpu_page, 0x26, 1, 1};
     auto size = t.heap_and_resource_sizes(d, &h, &r, nullptr);
     Memory m = {memory<ddi::Heap>(size.heap), memory<ddi::Resource>(size.resource)};
@@ -269,9 +296,11 @@ struct Driver {
     auto *pool = make(ddi::CreateCommandPool{0}, t.command_pool_size, t.create_command_pool, t.destroy_command_pool);
     auto *recorder = make(ddi::CreateCommandRecorder{ALL, 0}, t.command_recorder_size, t.create_command_recorder, t.destroy_command_recorder);
     auto *l = make(ddi::CreateCommandList{0, ALL, 0, 0, 1}, t.command_list_size, t.create_command_list, t.destroy_command_list);
+    if (table_of_list != &c) printf("FAILED: a list has the table %p\n", table_of_list), exit(1);
     t.set_command_pool(d, recorder, pool);
     ddi::ResetCommandList with = {recorder};
     c.reset(l, &with);
+    defaults(l);
     ddi::Viewport viewport = {0, 0, SIZE, SIZE, 0, 1};
     ddi::Rect all_of_it = {0, 0, SIZE, SIZE};
     ddi::VertexBufferView vb = {t.resource_address(d, vertices.resource), sizeof VERTICES, sizeof(Vertex)};
@@ -296,7 +325,7 @@ struct Driver {
     ddi::Arrangement to_as = {ddi::ROWS, &footprint}, from_as = {0x40, nullptr};
     c.copy_texture_region(l, &to, &to_as, 0, 0, 0, &from, &from_as, nullptr);
     c.close(l);
-    command_queue_table.execute(q, 1, &l);
+    u.execute(q, 1, &l);
     ID3D12Device *api;
     DO(queue_of(q)->GetDevice(IID_ID3D12Device, reinterpret_cast<void **>(&api)));
     wait(api, queue_of(q)), api->Release();
@@ -304,6 +333,29 @@ struct Driver {
     Picture picture = rows(data);
     t.unmap_heap(d, back.heap);
     return picture;
+  }
+
+  // As the runtime starts a list that the program has not said anything about.
+  void defaults(ddi::CommandList *l) {
+    const ddi::VertexBufferView vertices[32] = {};
+    const ddi::StreamBufferView streams[4] = {};
+    const float ones[] = {1, 1, 1, 1};
+    const uint32_t combiners[2] = {};
+    c.set_pipeline_state(l, nullptr);
+    c.set_topology(l, 0);
+    c.set_descriptor_heaps(l, 0, nullptr);
+    c.set_vertex_buffers(l, 0, 32, vertices);
+    c.set_index_buffer(l, nullptr);
+    c.set_stream_targets(l, 0, 4, streams);
+    c.set_render_targets(l, 0, nullptr, 1, nullptr);
+    c.set_viewports(l, 0, nullptr);
+    c.set_scissors(l, 0, nullptr);
+    c.set_blend_factor(l, ones);
+    c.set_two_stencil_refs(l, 0, 0);
+    c.set_depth_bounds(l, 0, 1);
+    c.set_shading_rate(l, 0, combiners);
+    c.set_predication(l, nullptr, 0, 0);
+    c.clear_root_arguments(l);
   }
 
   // Makes a pipeline that may fail, and gives what came of it.
@@ -314,6 +366,168 @@ struct Driver {
     return r;
   }
 };
+
+// A kernel for two contexts and some fences: each context does its work in order, when it can.
+struct Kernel {
+  struct Work {
+    uint32_t fence;
+    uint64_t value;
+    bool signal;
+  };
+  std::mutex lock;
+  std::condition_variable moved;
+  uint64_t fences[16] = {};
+  uint32_t used = 1; // 1 is the program's
+  std::deque<Work> contexts[2];
+  uint32_t context_count = 0;
+
+  static Kernel &the() { return *current; }
+  static inline Kernel *current;
+  void move() { // with the lock
+    for (bool again = true; again;) {
+      again = false;
+      for (auto &c : contexts)
+        while (!c.empty() && (c.front().signal || fences[c.front().fence] >= c.front().value)) {
+          if (c.front().signal) __atomic_store_n(&fences[c.front().fence], c.front().value, __ATOMIC_SEQ_CST);
+          c.pop_front(), again = true;
+        }
+    }
+    moved.notify_all();
+  }
+  ddi::Result add(const ddi::ContextFences *f, bool signal) {
+    std::lock_guard l(lock);
+    contexts[reinterpret_cast<size_t>(f->context) - 1].push_back({*f->fences, *f->values, signal});
+    return move(), ddi::OK;
+  }
+  // What the program signals or waits for comes when all contexts are there, or to all.
+  void wait_in_all(uint64_t value) {
+    std::lock_guard l(lock);
+    for (auto &c : contexts) c.push_back({1, value, false});
+    move();
+  }
+  void signal(uint32_t fence, uint64_t value) {
+    std::lock_guard l(lock);
+    __atomic_store_n(&fences[fence], value, __ATOMIC_SEQ_CST);
+    move();
+  }
+
+  Kernel() { current = this; }
+  static ddi::KernelCallbacks table() {
+    ddi::KernelCallbacks k = {};
+    k.create_fence = [](void *, ddi::CreateFence *c) {
+      std::lock_guard l(the().lock);
+      c->fence = ++the().used, c->value = &the().fences[c->fence];
+      return ddi::OK;
+    };
+    k.destroy_fence = [](void *, ddi::DestroyFence *) { return ddi::OK; };
+    k.signal_from_cpu = [](void *, ddi::SignalFromCpu *s) { return the().signal(*s->fences, *s->values), ddi::OK; };
+    k.wait_from_cpu = [](void *, ddi::WaitFromCpu *w) {
+      std::unique_lock l(the().lock);
+      the().moved.wait(l, [&] { return the().fences[*w->fences] >= *w->values; });
+      return ddi::OK;
+    };
+    k.signal_from_gpu = [](void *, ddi::ContextFences *f) { return the().add(f, true); };
+    k.wait_from_gpu = [](void *, ddi::ContextFences *f) { return the().add(f, false); };
+    return k;
+  }
+  static ddi::Result context(void *, ddi::CreateContextVirtual *c) {
+    c->context = reinterpret_cast<void *>(size_t(++the().context_count));
+    return ddi::OK;
+  }
+};
+
+// What a program lets a queue wait for holds the work that comes after, and only for as long.
+static int order() {
+  using namespace std::chrono_literals;
+  Kernel kernel;
+  auto table = kernel.table();
+  Driver x(&table, kernel.context);
+  constexpr uint32_t ALL = 7;
+  const auto &t = x.t;
+  auto *q = x.memory<ddi::CommandQueue>(64);
+  ddi::CreateCommandQueue c = {ALL, 1, 0, nullptr};
+  DO(t.create_command_queue(x.d, &c, q, nullptr));
+  ID3D12Device *api;
+  ID3D12Fence *f;
+  DO(queue_of(q)->GetDevice(IID_ID3D12Device, reinterpret_cast<void **>(&api)));
+  DO(api->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_ID3D12Fence, reinterpret_cast<void **>(&f)));
+  auto idle = [&] { return kernel.contexts[0].empty() && kernel.contexts[1].empty(); };
+  auto soon = [&](auto what) {
+    std::unique_lock l(kernel.lock);
+    return kernel.moved.wait_for(l, 1s, what);
+  };
+  int failed = 0;
+  auto expect = [&](const char *what, bool so) { if (!so) failed++, printf("order: %s: FAILED\n", what); };
+  x.u.execute(q, 0, nullptr);
+  expect("work without anything before it ends", soon(idle));
+  kernel.wait_in_all(1);
+  x.u.execute(q, 0, nullptr), x.u.execute(q, 0, nullptr);
+  DO(queue_of(q)->Signal(f, 1));
+  std::this_thread::sleep_for(100ms);
+  expect("work waits for what the program awaits", f->GetCompletedValue() == 0 && !soon(idle));
+  kernel.signal(1, 1);
+  expect("then it goes on", soon(idle));
+  DO(f->SetEventOnCompletion(1, nullptr));
+  kernel.wait_in_all(2); // which never comes
+  x.u.execute(q, 0, nullptr);
+  auto start = std::chrono::steady_clock::now();
+  t.destroy_command_queue(x.d, q), free(q);
+  auto took = std::chrono::steady_clock::now() - start;
+  expect("a queue ends without what never comes", took > 1s && took < 4s);
+  f->Release(), api->Release();
+  printf("order: %s\n", failed ? "FAILED" : "ok");
+  return failed;
+}
+
+static int questions() {
+  int failed = 0;
+  Driver x;
+  auto expect = [&](const char *what, bool so) { if (!so) failed++, printf("questions: %s: FAILED\n", what); };
+  auto ask = [&](uint32_t kind, auto &answer) {
+    ddi::GetCaps c = {kind, nullptr, &answer, sizeof answer};
+    return x.a.get_caps(x.adapter, &c);
+  };
+  uint32_t level = 0, wrong[3], count = 0;
+  ddi::Options o;
+  ddi::ShaderCaps s;
+  ddi::MemoryCaps m;
+  expect("level", ask(ddi::PIPELINE, level) == ddi::OK && (level == 10 || level == 11));
+  expect("options", ask(ddi::OPTIONS, o) == ddi::OK && o.binding_tier && o.heap_tier && o.barriers == 1 && !o.tiled_tier && !o.ray_tracing_tier && !o.mesh_tier);
+  expect("shaders", ask(ddi::SHADER, s) == ddi::OK && s.fewest_lanes <= s.most_lanes);
+  expect("memory", ask(ddi::MEMORY, m) == ddi::OK);
+  expect("a wrong size", ask(ddi::PIPELINE, wrong) == ddi::INVALID);
+  expect("an unknown question", ask(9999, level) == ddi::UNKNOWN);
+  ddi::ShaderModels models = {&count, nullptr};
+  expect("number of shader models", ask(ddi::SHADER_MODELS, models) == ddi::OK && count > 1);
+  std::vector<uint32_t> all(count);
+  models.models = all.data();
+  expect("shader models", ask(ddi::SHADER_MODELS, models) == ddi::OK && count == all.size() && all.back() == 0x50015 && all[count - 2] == 0x60005 && all[0] >= all[1]);
+  // Without these answers the runtime makes no device.
+  bool old = count < 2 || all[0] < 0x60065;
+  expect("64 bit atomics", !old || !(s.atomic64_typed || s.atomic64_shared || s.atomic64_heap));
+  ddi::LargeHeaps heaps = {};
+  expect("large heaps", ask(ddi::LARGE_HEAPS, heaps) == ddi::OK && heaps.sample_counts_without_targets == 0x1f && heaps.samplers >= 4000 && heaps.samplers_with_static >= 2048 && heaps.views >= 1000000);
+  for (uint32_t layout : {1, 2, 3}) {
+    uint32_t info[] = {layout, 0, 1};
+    ddi::RowLayouts rows = {};
+    ddi::GetCaps c = {ddi::ROW_LAYOUTS, info, &rows, sizeof rows};
+    ddi::Result r = x.a.get_caps(x.adapter, &c);
+    expect("row layouts", layout == ddi::ROWS ? r == ddi::OK && rows.first.offset == 512 && rows.first.row_pitch == 256 : r == ddi::UNKNOWN);
+  }
+  uint32_t support = 0, quality = 0;
+  x.t.check_format_support(x.d, FORMAT, &support);
+  expect("a format to draw in", (support & 0x40c7) == 0x40c7 && !(support & 0x80000000));
+  x.t.check_format_support(x.d, 9999, &support);
+  expect("no format", support == 0x80000000);
+  x.t.check_multisample_quality_levels(x.d, FORMAT, 4, 0, &quality);
+  expect("4 samples", quality > 0);
+  x.t.check_multisample_quality_levels(x.d, FORMAT, 3, 0, &quality);
+  expect("3 samples", !quality);
+  x.t.check_multisample_quality_levels(x.d, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 4, 0, &quality);
+  expect("samples of what only reads depth", !quality);
+  printf("questions: %s\n", failed ? "FAILED" : "ok");
+  return failed;
+}
 
 static int pictures() {
   int failed = 0;
@@ -495,7 +709,7 @@ static int damage(uint32_t count, uint32_t seed, bool code) {
 int main(int n, char **v) {
   if (n > 1 && !strcmp(v[1], "damage")) return damage(n > 2 ? atoi(v[2]) : 200, n > 3 ? atoi(v[3]) : 1, n > 4);
   if (n > 1 && !strcmp(v[1], "bench")) return bench(), 0;
-  int failed = pictures() + refusals();
+  int failed = pictures() + refusals() + questions() + order();
   puts(failed ? "draw_test: FAILED" : "draw_test: ok");
   return failed != 0;
 }

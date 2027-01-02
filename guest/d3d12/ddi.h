@@ -7,13 +7,12 @@
 // Everything that is not an array in here has the layout that the same thing has in the API, unless it
 // says otherwise. Observed for blend, samplers, root parameters, views of vertex buffers, rectangles.
 #pragma once
-#include <stddef.h>
-#include <stdint.h>
+#include "../kernel.h"
 
 namespace ddi {
 
-using Result = int32_t; // HRESULT
-constexpr Result OK = 0, NOT_IMPLEMENTED = int32_t(0x80004001), INVALID = int32_t(0x80070057), OUT_OF_MEMORY = int32_t(0x8007000E);
+constexpr Result OK = 0, NOT_IMPLEMENTED = int32_t(0x80004001), INVALID = int32_t(0x80070057), OUT_OF_MEMORY = int32_t(0x8007000E),
+                 UNKNOWN = int32_t(0x8000FFFF);
 
 // A handle is a pointer to memory of the runtime's, as large as the driver said. What is in it is ours.
 struct Device;
@@ -31,6 +30,7 @@ struct CommandQueue;
 struct CommandPool;
 struct CommandRecorder;
 struct CommandList;
+struct Fence;
 
 // --- Shaders
 
@@ -188,9 +188,7 @@ struct CreateHeap { // D3D12DDIARG_CREATEHEAP_0001
   uint64_t size, alignment;
   uint32_t pool, cpu_page, flags, creation_node, visible_nodes;
 };
-// D3D12DDI_MEMORY_POOL and D3D12DDI_CPU_PAGE_PROPERTY. Observed: the two zeros, and WRITE_BACK for what
-// a program writes or reads back. WARP says that its memory is the processor's; POOL_1 and
-// WRITE_COMBINED are taken to follow the order of the names.
+// D3D12DDI_MEMORY_POOL and D3D12DDI_CPU_PAGE_PROPERTY.
 constexpr uint32_t POOL_0 = 0, POOL_1 = 1, NOT_AVAILABLE = 0, WRITE_COMBINED = 1, WRITE_BACK = 2;
 
 // The place of a resource in another: a heap has one that is as large as itself. Observed.
@@ -224,6 +222,26 @@ struct HeapAndResourceSizes {
   size_t heap, resource;
 };
 
+struct AllocationInfo { // D3D12DDI_RESOURCE_ALLOCATION_INFO_0022
+  uint64_t size, header_size, more_size;
+  uint32_t alignment, header_alignment, more_alignment;
+  uint32_t layout;
+  uint8_t mips_change_swizzle[5], planes_change_swizzle[2];
+};
+static_assert(sizeof(AllocationInfo) == 48);
+struct SubresourceInfo { // D3D12DDI_SUBRESOURCE_INFO. Observed
+  uint64_t offset, row_pitch, depth_pitch;
+};
+struct MakeObjectsResident { // D3D12DDIARG_MAKERESIDENT_0001
+  uint32_t adapter_count;
+  void *const *paging_queues;
+  uint32_t count;
+  const void *objects; // each with a handle and a kind
+  uint32_t flags;
+  uint64_t *fence_values;
+  uint32_t wait_mask; // out: for which queues there is something to wait for
+};
+
 struct CreateDescriptorHeap { // Observed
   uint32_t type, count, flags, node_mask;
 };
@@ -236,7 +254,7 @@ struct CreateRenderTargetView { // Observed for images of two dimensions
 
 // --- Commands
 
-// D3D12DDI_COMMAND_QUEUE_FLAGS. Observed: 7 for a queue that can do all. The names are in this order.
+// D3D12DDI_COMMAND_QUEUE_FLAGS
 constexpr uint32_t QUEUE_3D = 1, QUEUE_COMPUTE = 2, QUEUE_COPY = 4;
 struct CreateCommandQueue { // D3D12DDIARG_CREATECOMMANDQUEUE_0050
   uint32_t queue_flags, node_mask, creation_flags;
@@ -290,6 +308,13 @@ struct VertexBufferView {
   uint64_t address;
   uint32_t size, stride;
 };
+struct IndexBufferView {
+  uint64_t address;
+  uint32_t size, format;
+};
+struct StreamBufferView {
+  uint64_t address, size, filled_size_address;
+};
 struct Viewport {
   float x, y, width, height, min_depth, max_depth;
 };
@@ -301,12 +326,21 @@ struct Rect {
 struct Callbacks {
   void (*set_error)(void *runtime_device, Result);
   void (*set_command_list_error)(void *runtime_list, Result);
-  void *others[26];
+  // The runtime calls a list through a table of its own, and the driver says which. Observed: a list without
+  // one records nothing, and ending it is a call of 0.
+  void (*set_command_list_table)(void *runtime_list, void *runtime_table);
+  void *create_context;
+  // Of the kernel, for the work of a queue: what a program lets the queue wait for and signal goes there.
+  Result (*create_context_virtual)(void *runtime_queue, CreateContextVirtual *);
+  void *others5[23];
 };
+static_assert(sizeof(Callbacks) == 28 * sizeof(void *));
 
 // D3D12DDI_DEVICE_FUNCS_CORE_0109. What has no type is not written yet.
 struct DeviceTable {
-  void *check_format_support, *check_multisample_quality_levels, *get_mip_packing;
+  void (*check_format_support)(Device *, uint32_t format, uint32_t *);
+  void (*check_multisample_quality_levels)(Device *, uint32_t format, uint32_t samples, uint32_t flags, uint32_t *levels);
+  void *get_mip_packing;
   size_t (*element_layout_size)(Device *, const CreateElementLayout *);
   void (*create_element_layout)(Device *, const CreateElementLayout *, ElementLayout *);
   void (*destroy_element_layout)(Device *, ElementLayout *);
@@ -343,7 +377,9 @@ struct DeviceTable {
   size_t (*command_list_size)(Device *, const CreateCommandList *);
   Result (*create_command_list)(Device *, const CreateCommandList *, CommandList *, void *runtime);
   void (*destroy_command_list)(Device *, CommandList *);
-  void *fence_size, *create_fence, *destroy_fence;
+  size_t (*fence_size)(Device *, const void *);
+  Result (*create_fence)(Device *, Fence *, const void *);
+  void (*destroy_fence)(Device *, Fence *);
   size_t (*descriptor_heap_size)(Device *, const CreateDescriptorHeap *);
   Result (*create_descriptor_heap)(Device *, const CreateDescriptorHeap *, DescriptorHeap *);
   void (*destroy_descriptor_heap)(Device *, DescriptorHeap *);
@@ -362,12 +398,21 @@ struct DeviceTable {
   Result (*create_heap_and_resource)(Device *, const CreateHeap *, Heap *, void *runtime, const CreateResource *, const ClearValue *,
                                      void *session, Resource *);
   void (*destroy_heap_and_resource)(Device *, Heap *, Resource *);
-  void *make_resident, *evict, *opened_heap_and_resource_sizes, *open_heap_and_resource, *copy_descriptors, *copy_descriptors_simple;
+  Result (*make_resident)(Device *, MakeObjectsResident *);
+  Result (*evict)(Device *, const void *);
+  HeapAndResourceSizes (*opened_heap_and_resource_sizes)(Device *, const void *, void *session);
+  void *open_heap_and_resource, *copy_descriptors, *copy_descriptors_simple;
   void *query_heap_size, *create_query_heap, *destroy_query_heap, *command_signature_size, *create_command_signature,
       *destroy_command_signature;
   uint64_t (*resource_address)(Device *, Resource *);
-  void *resource_allocation_info, *subresource_info, *existing_resource_allocation_info, *offer_resources, *reclaim_resources,
-      *implicit_adapter_mask, *present_data_size, *query_node_map, *shader_comment, *resource_allocation_handle;
+  void (*resource_allocation_info)(Device *, const CreateResource *, uint32_t optimization, uint32_t alignment, uint32_t nodes, AllocationInfo *);
+  void (*subresource_info)(Device *, Resource *, uint32_t index, SubresourceInfo *);
+  void (*existing_resource_allocation_info)(Device *, Resource *, AllocationInfo *);
+  void *offer_resources, *reclaim_resources;
+  uint32_t (*implicit_adapter_mask)(Device *);
+  void *present_data_size;
+  void (*query_node_map)(Device *, uint32_t count, uint32_t *map);
+  void *shader_comment, *resource_allocation_handle;
   void *pipeline_library_size, *create_pipeline_library, *destroy_pipeline_library, *add_pipeline_to_library, *serialized_library_size,
       *serialize_library, *debug_allocation_info;
   size_t (*command_recorder_size)(Device *, const CreateCommandRecorder *);
@@ -392,31 +437,149 @@ struct CommandListTable {
   void (*copy_texture_region)(CommandList *, const Placement *to, const Arrangement *, uint32_t x, uint32_t y, uint32_t z,
                               const Placement *from, const Arrangement *, const Box *);
   void *copy_resource, *copy_tiles, *copy_buffer_region, *resolve, *execute_bundle, *execute_indirect, *old_barrier, *blt, *present,
-      *begin_query, *end_query, *resolve_query_data, *set_predication;
+      *begin_query, *end_query, *resolve_query_data;
+  void (*set_predication)(CommandList *, Resource *, uint64_t offset, uint32_t operation);
   void (*set_topology)(CommandList *, uint32_t);
   void (*set_viewports)(CommandList *, uint32_t count, const Viewport *);
   void (*set_scissors)(CommandList *, uint32_t count, const Rect *);
-  void *set_blend_factor, *set_stencil_ref;
+  void (*set_blend_factor)(CommandList *, const float *);
+  void (*set_stencil_ref)(CommandList *, uint32_t);
   void (*set_pipeline_state)(CommandList *, PipelineState *);
-  void *set_descriptor_heaps, *set_compute_root_signature;
+  void (*set_descriptor_heaps)(CommandList *, uint32_t count, DescriptorHeap *const *);
+  void *set_compute_root_signature;
   void (*set_graphics_root_signature)(CommandList *, RootSignature *);
   void *set_compute_table, *set_graphics_table, *set_compute_constant, *set_graphics_constant, *set_compute_constants;
   void (*set_graphics_constants)(CommandList *, uint32_t parameter, uint32_t count, const void *, uint32_t offset);
-  void *set_root_views[6], *set_index_buffer;
+  void *set_root_views[6];
+  void (*set_index_buffer)(CommandList *, const IndexBufferView *);
   void (*set_vertex_buffers)(CommandList *, uint32_t first, uint32_t count, const VertexBufferView *);
-  void *set_stream_targets;
+  void (*set_stream_targets)(CommandList *, uint32_t first, uint32_t count, const StreamBufferView *);
   void (*set_render_targets)(CommandList *, uint32_t count, const size_t *descriptors, uint32_t in_a_row, const size_t *depth_stencil);
-  void *set_marker, *clear_root_arguments, *atomic_copy, *set_depth_bounds, *set_sample_positions, *resolve_region, *set_protected_session,
+  void *set_marker;
+  void (*clear_root_arguments)(CommandList *);
+  void *atomic_copy;
+  void (*set_depth_bounds)(CommandList *, float min, float max);
+  void *set_sample_positions, *resolve_region, *set_protected_session,
       *write_immediate, *set_view_instances, *initialize_meta_command, *execute_meta_command, *build_acceleration, *emit_acceleration,
-      *copy_acceleration, *set_state_object, *dispatch_rays, *set_shading_rate, *set_shading_rate_image, *dispatch_mesh;
+      *copy_acceleration, *set_state_object, *dispatch_rays;
+  void (*set_shading_rate)(CommandList *, uint32_t rate, const uint32_t *combiners);
+  void *set_shading_rate_image, *dispatch_mesh;
   void (*barrier)(CommandList *, uint32_t count, const Barrier *);
-  void *set_alpha_blend_factor, *set_two_stencil_refs, *set_depth_bias, *set_strip_cut, *set_program, *dispatch_graph;
+  void *set_alpha_blend_factor;
+  void (*set_two_stencil_refs)(CommandList *, uint32_t front, uint32_t back);
+  void *set_depth_bias, *set_strip_cut, *set_program, *dispatch_graph;
 };
 static_assert(sizeof(CommandListTable) == 75 * sizeof(void *));
 
 struct CommandQueueTable { // Observed: of its 7 only this one is used
   void (*execute)(CommandQueue *, uint32_t count, CommandList *const *);
   void *others[6];
+};
+
+// Observed: no device comes to be without this table. We do not know its name or what its functions are for.
+// The first is called once with each new device. WARP gives 0 and changes nothing that could be seen, and with
+// an error the device is lost.
+struct TableOf27 {
+  Result (*device_is_made)(); // whatever it passes is not looked at
+  void *others[3];
+};
+
+// --- The adapter
+
+// Interface and version in one number, as GetSupportedVersions has them. Observed: the tables above are
+// those that go with this one.
+constexpr uint64_t INTERFACE_12 = 0x000C0050'006E0000;
+
+struct Adapter;
+struct CreateDevice { // D3D12DDIARG_CREATEDEVICE_0003
+  void *runtime;
+  uint32_t interface_, version;
+  const KernelCallbacks *kernel;
+  Device *device;
+  const Callbacks *callbacks;
+  uint32_t flags;
+};
+struct DeviceSize { // Observed
+  uint32_t interface_, version;
+};
+struct GetCaps { // Observed
+  uint32_t type;
+  const void *info; // what exactly is asked, where a kind needs that
+  void *data;
+  uint32_t size; // of the data
+};
+// D3D12DDICAPS_TYPE. Observed, with the sizes of their structures. What these leave out we do not know,
+// as WARP does not either of some: then the runtime takes it for a no.
+enum Caps : uint32_t {
+  MEMORY = 1002,
+  ROW_LAYOUTS = 1003, // for one layout
+  SHADER = 1004,
+  ARCHITECTURE = 1005, // BOOL: draws in tiles
+  OPTIONS = 1006,
+  PIPELINE = 1007,     // 4: the highest D3D12DDI_3DPIPELINELEVEL
+  ADDRESS_BITS = 1009, // 4: of one resource
+  SHADER_MODELS = 1012,
+  WORK_GRAPHS = 1013,     // 4: how far
+  PAGE_TABLES = 1059,     // 4: where the processor may see pages that it must not
+  TEXTURE_LAYOUTS = 1060, // five numbers of layouts that programs could name
+  QUEUE_PRIORITY = 1062,  // BOOL: the driver has priorities of its own
+  HARDWARE_SCHEDULING = 1067, // 4
+  BATCHED_MARKERS = 1071,     // BOOL
+  RELAXED_CASTING = 1077,     // BOOL
+  LOOSE_ALIGNMENT = 1078,     // four BOOLs: pitches, elements of vertices, viewports upside down in y and z
+  TEXTURE_OPERATIONS = 1079,  // two BOOLs: the advanced ones, multisampled targets that shaders write to
+  LARGE_HEAPS = 1082,
+  OPTIONS_0109 = 1087,     // 4
+  EXECUTE_INDIRECT = 1088, // 4: a D3D12_EXECUTE_INDIRECT_TIER
+  MODEL_6_8 = 1091,        // two BOOLs: comparing with gradient or bias, the first vertex and instance
+};
+struct MemoryCaps { // D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041
+  uint32_t shared, io_coherent, cache_coherent, heap_serialization, resource_serialization;
+};
+struct ShaderCaps { // D3D12DDI_SHADER_CAPS_0084
+  uint32_t min_precision, doubles, stencil_from_pixels, load_more_formats, ordered_views;
+  uint32_t waves, fewest_lanes, most_lanes, all_lanes, int64, native_16_bit, atomic64_typed, atomic64_shared;
+  uint32_t derivatives_in_mesh, wave_matrices, atomic64_heap;
+};
+struct Options { // D3D12DDI_D3D12_OPTIONS_DATA_0089
+  uint32_t binding_tier, conservative_tier, tiled_tier, cross_node_tier, layer_anywhere, logic_operations, heap_tier, depth_bounds;
+  uint32_t sample_positions_tier, copy_queue_timestamps, write_immediate_queues, view_instancing_tier, barycentrics;
+  uint32_t reserved_buffer_placement, deterministic_swizzle, tiled_tier3_for_reading, render_pass_tier, ray_tracing_tier;
+  uint32_t shading_rate_tier, shading_rate_per_primitive, more_shading_rates, shading_rate_tile, background_processing, mesh_tier;
+  uint32_t feedback_tier, own_shader_cache, mesh_all_layers, shading_rate_sum, mesh_shading_rate, culled_primitives, barriers;
+};
+struct ShaderModels { // Observed: without room only the count is asked
+  uint32_t *count;
+  uint32_t *models; // D3D12DDI_SHADER_MODEL
+};
+struct LargeHeaps { // Observed
+  uint32_t sample_counts_without_targets, samplers, samplers_with_static, views;
+};
+struct RowLayouts { // What these are for is taken from their values. Observed: the last of the four may be 256 at most
+  struct Alignment {
+    uint16_t largest_element, offset, row_pitch, depth_pitch;
+  } first, second; // for larger elements, if there are any
+  uint32_t flags;
+};
+static_assert(sizeof(RowLayouts) == 20 && sizeof(MemoryCaps) == 20 && sizeof(ShaderCaps) == 64 && sizeof(Options) == 124);
+
+enum Table : uint32_t { DEVICE_TABLE = 0, COMMAND_LIST_TABLE = 1, COMMAND_QUEUE_TABLE = 2, TABLE_27 = 27 }; // D3D12DDI_TABLE_TYPE
+
+struct AdapterTable { // D3D12DDI_ADAPTERFUNCS. The order is observed
+  size_t (*device_size)(Adapter *, const DeviceSize *);
+  Result (*create_device)(Adapter *, const CreateDevice *);
+  Result (*close)(Adapter *);
+  Result (*supported_versions)(Adapter *, uint32_t *count, uint64_t *versions); // without room only the count is asked
+  Result (*get_caps)(Adapter *, const GetCaps *);
+  Result (*optional_tables)(Adapter *, uint32_t *count, void *);
+  Result (*fill_table)(Adapter *, uint32_t type, void *table, size_t size, uint32_t number, void *runtime_table);
+  void (*destroy_device)(Device *);
+};
+struct OpenAdapter { // D3D12DDIARG_OPENADAPTER
+  void *runtime;
+  Adapter *adapter; // out
+  const void *callbacks;
+  AdapterTable *table;
 };
 
 } // namespace ddi
