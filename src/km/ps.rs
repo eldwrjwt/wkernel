@@ -267,9 +267,11 @@ pub fn thread_leaves() {
         tell(THREAD, current_thread(), 1);
     }
 }
-/// Tells win32k that the process ends, of which only the calling thread is left.
+/// Tells win32k that the process ends, of which only the calling thread is left. It knows a process
+/// also by what a console host says of its client, without a graphics call of that one, and lets
+/// those that it started have the foreground.
 pub fn process_leaves() {
-    if super::loaded() && me().graphical.swap(0, AcqRel) != 0 {
+    if super::loaded() && get(own_process(), field::WIN32) != 0 {
         tell(PROCESS, own_process(), 0);
     }
 }
