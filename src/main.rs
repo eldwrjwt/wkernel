@@ -42,8 +42,9 @@ use std::path::PathBuf;
 
 const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] [--trace-in PROGRAM] [--clock] [--clock-long MS] [--callers SYSCALL] [--follow SYSCALL] [--strict] [--slow] [--host-lrcpc] [--pku] [--run COMMAND]
                [--input PATH] [--shut-down SECONDS] [--screen FILE] [--screen-size WxH] [--vnc PLACE] [--net] [--vulkan LIBRARY] [--changes DIR] [--files TABLE] [--refuse LIST] [--bare]
-               PROGRAM [ARGS...]
-  --root DIR  host directory that is drive C:
+               [PROGRAM [ARGS...]]
+  --root DIR, --system-dir DIR
+              host directory that is drive C:
   --changes DIR
               leave the directory of --root as it is and keep what changes in this one, which may be new.
               It has to be on a file system with symbolic links and extended attributes
@@ -111,7 +112,8 @@ const USAGE: &str = "usage: wkernel --root DIR [--trace] [--trace-from SECONDS] 
               move by -5 0 | button left down (right, middle, x1, x2) | wheel -120 | hwheel 120 |
               sleep 500 (ms) | wait keyboard, wait mouse (until the system reads from it)
   --bare      start at the program's entry point, without ntdll
-  PROGRAM     a Windows path (C:\\...) or a host path
+  PROGRAM     a Windows path (C:\\...) or a host path; the whole system, which is
+              C:\\Windows\\System32\\smss.exe, if there is none
 The exit code is 0 when Windows was shut down, 75 when it wants to be started again, and otherwise
 that of PROGRAM";
 
@@ -171,7 +173,7 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--refuse" => nt::security::set_held(&it.next().unwrap_or_default()),
-            "--root" => o.root = it.next().unwrap_or_default().into(),
+            "--root" | "--system-dir" => o.root = it.next().unwrap_or_default().into(),
             "--changes" => o.changes = it.next().map(Into::into),
             "--files" => o.files = it.next().map(Into::into),
             "--trace" => log::set_trace(),
@@ -222,6 +224,10 @@ fn main() {
             }
             "--kill" => o.kill = it.next(),
             "--net" => o.net = true,
+            "--port-forward" => {
+                eprintln!("wkernel: --port-forward is not there yet: no port of the host's leads to guests");
+                std::process::exit(1);
+            }
             "--vulkan" => gpu::want(it.next().unwrap_or_default()),
             gpu::host::OPTION => return gpu::host::tell(&it.next().unwrap_or_default()),
             gpu::time::OPTION => return gpu::time::tell(&it.next().unwrap_or_default()),
@@ -237,8 +243,11 @@ fn main() {
         }
     }
     if o.program.is_empty() {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
+        if std::env::args().len() < 2 {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+        o.program = r"C:\Windows\System32\smss.exe".into();
     }
     match boot::start(&o) {
         Ok(never) => match never {},
