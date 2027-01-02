@@ -271,8 +271,9 @@ impl Frame {
             f[DATA + 8..DATA + 16].copy_from_slice(&(at + APC_CONTEXT as u64).to_le_bytes());
             b = at + DATA as u64;
         }
-        // Then whether to test for more APCs.
-        for (to, v) in f.as_chunks_mut::<8>().0.iter_mut().zip([routine, a, b, c, (!apc.special).into()]) {
+        // Then whether to test for more APCs, and that there is an APC_CALLBACK_DATA: a translated
+        // program gets another CONTEXT in it.
+        for (to, v) in f.as_chunks_mut::<8>().0.iter_mut().zip([routine, a, b, c, u64::from(!apc.special) | u64::from(apc.data) << 2]) {
             *to = v.to_le_bytes();
         }
         unsafe { vm::write(at, f) };
