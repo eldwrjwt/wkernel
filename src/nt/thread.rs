@@ -495,7 +495,9 @@ fn deliver(f: &mut arch::Frame, apc: &Apc) -> bool {
 
 /// To be called before guest code runs again.
 pub fn check(f: &mut arch::Frame) {
-    if thread().flagged() && (thread().dying() || !hybrid::is_busy()) {
+    if !thread().flagged() {
+        hybrid::is_wanted_no_more();
+    } else if thread().dying() || !hybrid::is_busy() {
         pause(f);
         // Those for a thread that cannot run them yet wait for a later call of its.
         while hybrid::is_ready()

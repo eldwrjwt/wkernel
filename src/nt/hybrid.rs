@@ -155,10 +155,30 @@ pub fn is_busy() -> bool {
         if doorbell != 0 {
             let old: u32 = vm::read(doorbell);
             vm::write(doorbell, old & !1 | u32::from(busy));
+            ASKED.set(busy);
         }
         busy && doorbell != 0
     };
     crate::guard::guarded(look).unwrap_or(false)
+}
+
+thread_local! {
+    /// The thread has been asked to come back.
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+/// Nobody wants the calling thread to come back any more: it would do so again and again.
+pub fn is_wanted_no_more() {
+    if ASKED.replace(false) {
+        let t = kernel::thread();
+        let calm = || unsafe {
+            let doorbell: u64 = vm::read(vm::read::<u64>(t.teb + STATE) + DOORBELL);
+            if doorbell != 0 {
+                let old: u32 = vm::read(doorbell);
+                vm::write(doorbell, old & !1);
+            }
+        };
+        let _ = crate::guard::guarded(calm);
+    }
 }
 
 /// Whether the calling thread can run its program's code: at its very start the translator does
