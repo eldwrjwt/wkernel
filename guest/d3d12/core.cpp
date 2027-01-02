@@ -565,8 +565,8 @@ void resolve_query_data(CommandList *l, QueryHeap *h, uint32_t type, uint32_t fi
   l->p->ResolveQueryData(h->p, D3D12_QUERY_TYPE(type), first, count, to->p, offset);
 }
 void set_predication(CommandList *l, Resource *r, uint64_t offset, uint32_t operation) {
-  // Observed with vkd3d-proton 3.2 on llvmpipe: after a draw that was left out, the next condition has no effect unless
-  // there was none for a moment.
+  // vkd3d-proton 3.2 may work out a condition in a dispatch under the one before, which leaves it out if that is false.
+  // So there is none for a moment.
   if (r) l->p->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
   l->p->SetPredication(r ? r->p : nullptr, offset, D3D12_PREDICATION_OP(operation));
 }
