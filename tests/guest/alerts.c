@@ -87,6 +87,9 @@ static U32 run(void *p) {
   U32 i = (U32)(U64)p, k = 0; id[i] = GetCurrentThreadId(); __atomic_fetch_add(&in, 1, 5);
   for (; k < PHASES * 2; k++) {
     while (phase != k) Sleep(1);
+    // The locks of ntdll.dll do not stand an alert that is left from another use: who is woken by it may queue
+    // again in the same place while the one that lets it in is not done with that place.
+    I64 no = 0; NtWaitForAlertByThreadId(0, &no);
     while (!over) { work[k / 2](i); steps[i]++; }
     __atomic_fetch_add(&done, 1, 5);
   }
