@@ -166,6 +166,8 @@ struct Driver {
   ddi::CommandListTable c;
   ddi::CommandListTable second;
   ddi::CommandQueueTable u;
+  ddi::DeviceSize size;
+  ddi::CreateDevice with;
   static inline void *table_of_list; // what the driver said of the last one
   ddi::Device *d;
   std::vector<std::function<void()>> all;
@@ -184,10 +186,10 @@ struct Driver {
     uint64_t version = 0;
     DO(a.supported_versions(adapter, &count, nullptr));
     DO(a.supported_versions(adapter, &count, &version));
-    ddi::DeviceSize size = {uint32_t(version >> 32), uint32_t(version)};
+    size = {uint32_t(version >> 32), uint32_t(version)};
     d = memory<ddi::Device>(a.device_size(adapter, &size));
-    ddi::CreateDevice c12 = {nullptr, size.interface_, size.version, kernel, d, &callbacks, 0};
-    DO(a.create_device(adapter, &c12));
+    with = {nullptr, size.interface_, size.version, kernel, d, &callbacks, 0};
+    DO(a.create_device(adapter, &with));
     DO(a.fill_table(adapter, ddi::DEVICE_TABLE, &t, sizeof t, 0, nullptr));
     DO(a.fill_table(adapter, ddi::COMMAND_LIST_TABLE, &c, sizeof c, 0, &c));
     DO(a.fill_table(adapter, ddi::COMMAND_LIST_TABLE, &second, sizeof second, 1, &second));
@@ -378,7 +380,8 @@ struct Kernel {
   std::condition_variable moved;
   uint64_t fences[16] = {};
   uint32_t used = 1; // 1 is the program's
-  std::deque<Work> contexts[2];
+  std::deque<Work> contexts[4]; // two for each queue
+  bool idle() { return std::all_of(std::begin(contexts), std::end(contexts), [](auto &c) { return c.empty(); }); }
   uint32_t context_count = 0;
 
   static Kernel &the() { return *current; }
@@ -451,7 +454,7 @@ static int order() {
   ID3D12Fence *f;
   DO(queue_of(q)->GetDevice(IID_ID3D12Device, reinterpret_cast<void **>(&api)));
   DO(api->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_ID3D12Fence, reinterpret_cast<void **>(&f)));
-  auto idle = [&] { return kernel.contexts[0].empty() && kernel.contexts[1].empty(); };
+  auto idle = [&] { return kernel.idle(); };
   auto soon = [&](auto what) {
     std::unique_lock l(kernel.lock);
     return kernel.moved.wait_for(l, 1s, what);
@@ -606,19 +609,32 @@ static int refusals() {
   ddi::CreateShaderWithStreams streams = {};
   auto *with_streams = x.make(streams, x.t.shader_with_streams_size, x.t.create_shader_with_streams, x.t.destroy_shader);
   expect("good", ddi::OK, [](auto &) {});
-  expect("a shader that is cut off", ddi::INVALID, [&](auto &p) { p.vertex = bad_length; });
-  expect("a shader with a wrong size", ddi::INVALID, [&](auto &p) { p.vertex = bad_size; });
-  expect("shaders in the wrong places", ddi::INVALID, [&](auto &p) { std::swap(p.vertex, p.pixel); });
-  expect("no vertex shader", ddi::INVALID, [&](auto &p) { p.vertex = nullptr; });
-  expect("no root signature", ddi::INVALID, [&](auto &p) { p.root = nullptr; });
-  expect("no blend state", ddi::INVALID, [&](auto &p) { p.blend = nullptr; });
-  expect("a layout with a wrong register", ddi::INVALID, [&](auto &p) { p.layout = bad_layout; });
-  expect("no layout for its vertices", ddi::INVALID, [&](auto &p) { p.layout = nullptr; });
-  expect("nine targets", ddi::INVALID, [&](auto &p) { p.target_count = 9; });
-  expect("64 samples", ddi::INVALID, [&](auto &p) { p.samples = 64; });
-  expect("3 samples", ddi::INVALID, [&](auto &p) { p.samples = 3; });
+  expect("a shader that is cut off", ddi::OUT_OF_MEMORY, [&](auto &p) { p.vertex = bad_length; });
+  expect("a shader with a wrong size", ddi::OUT_OF_MEMORY, [&](auto &p) { p.vertex = bad_size; });
+  expect("shaders in the wrong places", ddi::OUT_OF_MEMORY, [&](auto &p) { std::swap(p.vertex, p.pixel); });
+  expect("no vertex shader", ddi::OUT_OF_MEMORY, [&](auto &p) { p.vertex = nullptr; });
+  expect("no root signature", ddi::OUT_OF_MEMORY, [&](auto &p) { p.root = nullptr; });
+  expect("no blend state", ddi::OUT_OF_MEMORY, [&](auto &p) { p.blend = nullptr; });
+  expect("a layout with a wrong register", ddi::OUT_OF_MEMORY, [&](auto &p) { p.layout = bad_layout; });
+  expect("no layout for its vertices", ddi::OUT_OF_MEMORY, [&](auto &p) { p.layout = nullptr; });
+  expect("nine targets", ddi::OUT_OF_MEMORY, [&](auto &p) { p.target_count = 9; });
+  expect("64 samples", ddi::OUT_OF_MEMORY, [&](auto &p) { p.samples = 64; });
+  expect("3 samples", ddi::OUT_OF_MEMORY, [&](auto &p) { p.samples = 3; });
   expect("4 samples", ddi::OK, [&](auto &p) { p.samples = 4; });
-  expect("stream output", ddi::NOT_IMPLEMENTED, [&](auto &p) { p.geometry = with_streams; });
+  ddi::Rasterizer forced = {3, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, {}};
+  forced.forced_samples = 4;
+  auto *more = x.make(forced, x.t.rasterizer_state_size, x.t.create_rasterizer_state, x.t.destroy_rasterizer_state);
+  expect("4 samples without targets", ddi::OUT_OF_MEMORY, [&](auto &p) { p.samples = 4, p.target_count = 0; });
+  expect("4 forced samples", ddi::OUT_OF_MEMORY, [&](auto &p) { p.rasterizer = more, p.target_count = 0; });
+  for (uint32_t count : {2048, 4000}) {
+    ddi::CreateDescriptorHeap c = {};
+    c.type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, c.count = count, c.flags = ddi::SHADER_VISIBLE;
+    auto *h = x.memory<ddi::DescriptorHeap>(x.t.descriptor_heap_size(x.d, &c));
+    bool made = x.t.create_descriptor_heap(x.d, &c, h) >= 0;
+    if (made != (count == 2048)) failed++, printf("a heap of %u samplers: %d: FAILED\n", count, made);
+    x.t.destroy_descriptor_heap(x.d, h), free(h);
+  }
+  expect("stream output", ddi::OUT_OF_MEMORY, [&](auto &p) { p.geometry = with_streams; });
   expect("good again", ddi::OK, [](auto &) {});
   // One for compute has two parts only. It reads constants and writes to a descriptor of a table.
   ddi::Range range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0, 0};
@@ -630,7 +646,7 @@ static int refusals() {
   compute.root = x.make(ddi::CreateRootSignature{ddi::ROOT_SIGNATURE_1_2, &desc, 1}, x.t.root_signature_size, x.t.create_root_signature, x.t.destroy_root_signature);
   compute.compute = x.shader(compute_shader, compute.root, x.t.create_compute_shader);
   expect("compute", ddi::OK, [&](auto &p) { p = compute; });
-  expect("a pixel shader to compute", ddi::INVALID, [&](auto &p) { compute.compute = p.pixel, p = compute; });
+  expect("a pixel shader to compute", ddi::OUT_OF_MEMORY, [&](auto &p) { compute.compute = p.pixel, p = compute; });
   printf("refusals: %s\n", failed ? "FAILED" : "ok");
   return failed;
 }

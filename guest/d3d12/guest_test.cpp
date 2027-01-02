@@ -81,7 +81,39 @@ static ID3DBlob *compiled(const char *entry, const char *target) {
   return code;
 }
 
-static std::vector<UINT> triangle(IDXGIAdapter *adapter) {
+// More than the driver can do has to fail where it is asked for, and hurt nothing else.
+static void too_much(Device &x, ID3D12Resource *target, D3D12_GRAPHICS_PIPELINE_STATE_DESC p) {
+  for (UINT count : {2048u, 2049u, 4000u}) {
+    D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    ID3D12DescriptorHeap *heap = nullptr;
+    HRESULT r = x.d->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
+    printf("%u samplers in a heap: %08lx\n", count, static_cast<unsigned long>(r));
+    EXPECT((r >= 0) == (count == 2048));
+    if (r >= 0) heap->Release();
+  }
+  p.NumRenderTargets = 0, p.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+  for (UINT forced : {0u, 4u}) {
+    p.RasterizerState.ForcedSampleCount = forced, p.SampleDesc.Count = forced ? 1 : 4;
+    ID3D12PipelineState *pipeline = nullptr;
+    HRESULT r = x.d->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pipeline));
+    printf("4 samples without targets%s: %08lx\n", forced ? ", forced" : "", static_cast<unsigned long>(r));
+    EXPECT(r < 0);
+  }
+  // What is not written yet ends the list, and no more than that.
+  ID3D12CommandAllocator *pool;
+  ID3D12GraphicsCommandList *list;
+  DO(x.d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&pool)));
+  DO(x.d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, pool, nullptr, IID_PPV_ARGS(&list)));
+  D3D12_DISCARD_REGION all_of_it = {0, nullptr, 0, 1};
+  list->DiscardResource(target, &all_of_it);
+  HRESULT r = list->Close();
+  printf("a list with something that is not written: %08lx\n", static_cast<unsigned long>(r));
+  EXPECT(r < 0);
+  list->Release(), pool->Release();
+  DO(x.d->GetDeviceRemovedReason());
+}
+
+static std::vector<UINT> triangle(IDXGIAdapter *adapter, void (*also)(Device &, ID3D12Resource *target, D3D12_GRAPHICS_PIPELINE_STATE_DESC) = nullptr) {
   Device x(adapter);
   D3D12_HEAP_PROPERTIES memory = {D3D12_HEAP_TYPE_DEFAULT, {}, {}, 0, 0};
   D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, SIDE, SIDE, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, {}, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -121,6 +153,7 @@ static std::vector<UINT> triangle(IDXGIAdapter *adapter) {
   p.SampleDesc.Count = 1;
   ID3D12PipelineState *pipeline;
   DO(x.d->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pipeline)));
+  if (also) also(x, target, p);
 
   const float blue[] = {0, 0, 1, 1}, tint[] = {1, 0.75f, 0.5f, 0.75f};
   D3D12_VIEWPORT viewport = {0, 0, SIDE, SIDE, 0, 1};
@@ -210,7 +243,7 @@ int main() {
   DO(f->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
   first->GetDesc(&desc);
   printf("the first adapter is %ls\n", desc.Description);
-  auto own = triangle(first), theirs = triangle(warp);
+  auto own = triangle(first, too_much), theirs = triangle(warp);
   constexpr UINT CLEAR = 0xffff0000;
   size_t covered = 0, elsewhere = 0, rounded = 0;
   int most = 0;

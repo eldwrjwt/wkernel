@@ -174,6 +174,12 @@ const char *use(const Shader *s, Stage stage, D3D12_SHADER_BYTECODE &out, HRESUL
 
 // Vulkan's drivers take the number as it is, so one that they do not have must not reach them.
 bool has_samples(ID3D12Device *device, const CreatePipelineState &c) {
+  // Without targets there are others, and vkd3d-proton would ignore what it does not have and draw something else.
+  D3D12_FEATURE_DATA_D3D12_OPTIONS19 o = {};
+  device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o, sizeof o);
+  auto without_targets = [&](uint32_t count) { return count <= 1 || (count & o.SupportedSampleCountsWithNoOutputs) == count; };
+  if (!without_targets(c.rasterizer->desc.ForcedSampleCount)) return false;
+  if (!c.target_count && !c.depth_format) return without_targets(c.samples);
   if (c.samples <= 1) return true;
   if (c.samples > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT || c.samples & (c.samples - 1)) return false;
   auto has = [&](uint32_t format) {

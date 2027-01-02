@@ -20,7 +20,7 @@ says so once in the log, and fails where it can.
 | `create`, `settings` | a device of vkd3d-proton's, and its settings |
 | `windows` | the export and the log |
 | `core_test`, `draw_test` | tests without and with a GPU. `draw_test bench` measures, `draw_test damage` tries damaged parts. |
-| `guest_test` | `guest_test12.exe`, for the guest: a triangle on the first adapter and on WARP, and the order of queues |
+| `guest_test` | `guest_test12.exe`, for the guest: a triangle on the first adapter and on WARP, the order of queues, what is too much |
 
 `build.sh DIR` fetches vkd3d-proton and builds; `test.sh DIR LIBVULKAN` draws on Linux. With `CHECK=1` the compiler
 checks memory in the tests too.
@@ -34,8 +34,12 @@ driver. If it ends in `\` it is a directory, with one file for each process.
 vkd3d-proton would keep compiled shaders in a file in the program's directory, and write messages to the program's
 standard error. Here it does not, unless `VKD3D_SHADER_CACHE_PATH` says where, and `VKD3D_DEBUG` how much.
 
-The runtime makes no device for a driver that has less than 4000 samplers in a heap. vkd3d-proton has 2048, so the driver has to
-claim the 4000, and a heap with more than 2048 then fails when it is made.
+The runtime makes no device for a driver that has less than 4000 samplers in a heap, or not all numbers of samples for drawing
+without targets. vkd3d-proton has 2048, and 1 sample, so the driver has to claim more. What is too much then fails when it is
+made, and the device stays good.
+
+Whatever goes wrong, the program hears that memory is short: with any other error of a driver the runtime gives up the device. The log has
+the real reason.
 
 ## Licence
 

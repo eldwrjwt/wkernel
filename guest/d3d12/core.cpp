@@ -66,6 +66,14 @@ template <class F> Result guarded(F f) {
 
 template <class T> void **address(T **p) { return reinterpret_cast<void **>(p); }
 template <class T> size_t size_of(Device *, const auto *) { return sizeof(T); }
+// Observed: a driver may only be out of memory. With any other error the runtime calls the driver broken, and the
+// program's device is lost. The log has the real one.
+Result answer(Result r) { return r < 0 ? OUT_OF_MEMORY : OK; }
+template <auto F> struct Answered;
+template <class... A, Result (*F)(A...)> struct Answered<F> {
+  static Result call(A... a) { return answer(F(a...)); }
+};
+
 template <class T> void release(Device *, T *t) {
   if (t->p) t->p->Release();
 }
@@ -343,7 +351,7 @@ void fail(CommandList *l, const char *what, const char *why, Result r) {
   if (l->failed < 0) return;
   refuse(what, why, r);
   l->failed = r;
-  l->device->with.callbacks->set_command_list_error(l->runtime, r);
+  l->device->with.callbacks->set_command_list_error(l->runtime, answer(r));
 }
 void reset(CommandList *l, const ResetCommandList *c) {
   l->failed = OK;
@@ -495,7 +503,7 @@ template <size_t I> size_t missing_device_call(Device *d) {
   static std::atomic_flag said;
   was_called(said, DEVICE_NAMES[I]);
   if (KIND == Missing::WITHOUT_RESULT) d->fail(NOT_IMPLEMENTED);
-  return KIND == Missing::SIZE ? sizeof(void *) : KIND == Missing::NUMBER ? 0 : size_t(NOT_IMPLEMENTED);
+  return KIND == Missing::SIZE ? sizeof(void *) : KIND == Missing::NUMBER ? 0 : size_t(answer(NOT_IMPLEMENTED));
 }
 // A structure comes back in memory of the caller's, whose address is the first argument and the result.
 template <size_t I> void *missing_structure(void *result) {
@@ -510,7 +518,7 @@ template <size_t I> void missing_queue_call(CommandQueue *) {
 template <size_t I> Result missing_call_27() {
   static std::atomic_flag said;
   was_called(said, NAMES_27[I]);
-  return NOT_IMPLEMENTED;
+  return answer(NOT_IMPLEMENTED);
 }
 template <size_t I> void *missing(DeviceTable *) {
   if constexpr (missing_kind(DEVICE_NAMES[I]) == Missing::STRUCTURE) return reinterpret_cast<void *>(missing_structure<I>);
@@ -554,32 +562,32 @@ DeviceTable make_device_table() {
   t.create_domain_shader = create_shader<Stage::DOMAIN_>;
   t.destroy_shader = destroy_shader;
   t.command_queue_size = size_of<CommandQueue>;
-  t.create_command_queue = create_command_queue;
+  t.create_command_queue = Answered<create_command_queue>::call;
   t.destroy_command_queue = destroy_command_queue;
   t.command_pool_size = size_of<CommandPool>;
   t.create_command_pool = create_command_pool;
   t.destroy_command_pool = release;
   t.reset_command_pool = reset_command_pool;
   t.pipeline_state_size = size_of<PipelineState>;
-  t.create_pipeline_state = create_pipeline_state;
+  t.create_pipeline_state = Answered<create_pipeline_state>::call;
   t.destroy_pipeline_state = release;
   t.command_list_size = size_of<CommandList>;
-  t.create_command_list = create_command_list;
+  t.create_command_list = Answered<create_command_list>::call;
   t.destroy_command_list = release;
   t.descriptor_heap_size = size_of<DescriptorHeap>;
-  t.create_descriptor_heap = create_descriptor_heap;
+  t.create_descriptor_heap = Answered<create_descriptor_heap>::call;
   t.destroy_descriptor_heap = release;
   t.descriptor_size = descriptor_size;
   t.cpu_descriptor_start = cpu_descriptor_start;
   t.gpu_descriptor_start = gpu_descriptor_start;
   t.create_render_target_view = create_render_target_view;
   t.root_signature_size = size_of<RootSignature>;
-  t.create_root_signature = create_root_signature;
+  t.create_root_signature = Answered<create_root_signature>::call;
   t.destroy_root_signature = release;
-  t.map_heap = map_heap;
+  t.map_heap = Answered<map_heap>::call;
   t.unmap_heap = unmap_heap;
   t.heap_and_resource_sizes = heap_and_resource_sizes;
-  t.create_heap_and_resource = create_heap_and_resource;
+  t.create_heap_and_resource = Answered<create_heap_and_resource>::call;
   t.destroy_heap_and_resource = destroy_heap_and_resource;
   t.resource_address = resource_address;
   t.command_recorder_size = size_of<CommandRecorder>;
