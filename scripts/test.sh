@@ -1,13 +1,13 @@
 #!/bin/bash
-# Builds everything and runs the tests: $1 is a directory with Nano Server (x64) as drive C:, $2 a new
+# Builds everything and runs the tests: $1 is a directory with Nano Server for this processor as drive C:, $2 a new
 # directory for what is built, and $3, if given, one with Server Core, for devices, sessions, states and
 # 32-bit programs.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); nano=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); core=${3:+$(realpath "$3")}
-cd "$here"; exe=target/debug/wkernel
+cd "$here"; exe=target/debug/wkernel; arch=x64; [ "$(uname -m)" != aarch64 ] || arch=arm64
 cargo build; cargo test --workspace
-scripts/guests.sh "$out/guests" x64 "$nano/Windows/System32/ntdll.dll"
-scripts/terminal.sh "$out/terminal" x64 "$nano/Windows/System32"
+scripts/guests.sh "$out/guests" $arch "$nano/Windows/System32/ntdll.dll"
+scripts/terminal.sh "$out/terminal" $arch "$nano/Windows/System32"
 scripts/pipes.sh $exe "$out/guests" "$nano"
 for t in tokens unwind access; do scripts/pipes.sh $exe "$out/guests" "$nano" $t; done
 scripts/pipes.sh $exe "$out/guests" "$nano" names --refuse processes,rights,tokens,objects,keys
@@ -16,7 +16,8 @@ all() {
   for t in jobs devmake transact writes conopen counters ports disconnect stubs places deletes mapped attributes descriptors handles locks sockets; do echo "$t $nano"; done
   [ -z "$core" ] || for t in devices sessions states; do echo "$t $core"; done
   # Nano Server has no 32-bit part, and Server Core may be without.
-  if [ -e "$core/Windows/SysWOW64/ntdll.dll" ]; then echo "narrow $core"
+  if [ $arch = arm64 ]; then echo "narrow: skipped, programs for x86 do not start on ARM64 yet" >&2
+  elif [ -e "$core/Windows/SysWOW64/ntdll.dll" ]; then echo "narrow $core"
   else echo "narrow: skipped, no Server Core with SysWOW64 was given" >&2; fi
 }
 all | while read -r t root; do

@@ -19,16 +19,17 @@ The build needs what `docs/running.md` names, Rust's target `aarch64-unknown-lin
 for it: `aarch64-linux-gnu-gcc`, or what `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` and
 `..._RUSTFLAGS` say.
 
-The tests are `unit`, `hello`, `system`, `faults`, `entry`, `pipes`, `tokens`, `unwind`, `access` and
-`driver`, which need wkernel only; `jobs`, `devmake`, `transact`, `writes`, `conopen`, `counters`, `ports`, `disconnect` and
-`sockets`, for which Windows starts each time; and `last`, which looks for what a program writes right
+The tests are `unit`, `hello`, `system`, `faults`, `entry`, `pipes`, `tokens`, `unwind`, `access`,
+`names` and `driver`, which need wkernel only; `jobs`, `devmake`, `transact`, `writes`, `conopen`, `counters`,
+`ports`, `disconnect`, `stubs`, `places`, `deletes`, `mapped`, `attributes`, `descriptors`, `handles`, `locks`
+and `sockets`, for which Windows starts each time; and `last`, which looks for what a program writes right
 before it ends. Without names all are run. The machine's console is in `OUT/machine.txt`.
 
 More in the environment: `OPTS` for options of wkernel such as `--slow`, `SECONDS_MAX` for all tests
 together, and `QEMU`, `CPU`, `SMP`, `MEM` and `APPEND` (for the kernel's command line), see `vm.sh`.
 
 On an ARM64 host the same command runs the tests without a machine, in a root directory of its own, and
-needs neither `KERNEL` nor `LINUX`, but user namespaces.
+needs neither `KERNEL` nor `LINUX`, but user namespaces. `scripts/test.sh` works there as well.
 
 ## A machine with disks
 
@@ -57,4 +58,11 @@ Setup ends by itself when it wants to start again: call `disk.sh` once more then
 
 ## What this cannot show
 
-Times, as the processor is emulated, and mistakes in the order of memory accesses, which real ARM64 processors make visible and an emulator on x86-64 mostly hides.
+Emulated, times, and mistakes in the order of memory accesses, which real ARM64 processors make visible
+and an emulator on x86-64 mostly hides. On an ARM64 host both can be seen.
+
+One case nothing has shown so far: before ARMv8.4 a write of 8 bytes that is not aligned to 8 may be seen
+in parts, and the time of day in the shared page is at such an address. Later processors write it at
+once, and so does the emulator on x86-64, even as a Cortex-A72: the unit test `nobody_finds_half_a_time`
+passes there with a plain write too. That wkernel's own way to write it is right on such a processor
+follows from the architecture, not from a test.

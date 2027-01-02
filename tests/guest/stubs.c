@@ -77,7 +77,12 @@ void start(void) {
   U32 plain = end(m); IS(plain == 0 || plain == 0x40000024, 1);
   // One of them replaced: the others go on as ever, and the page is as it was left.
   for (int writable = 0; writable < 2; writable++) {
-    m = child(L"patched"); B code[] = {0xB8, 0x67, 0x45, 0x23, 0x01, 0xC3};
+#ifdef __aarch64__
+    B code[] = {0xE0, 0xAC, 0x88, 0x52, 0x60, 0x24, 0xA0, 0x72, 0xC0, 0x03, 0x5F, 0xD6};
+#else
+    B code[] = {0xB8, 0x67, 0x45, 0x23, 0x01, 0xC3};
+#endif
+    m = child(L"patched");
     IS(VirtualProtectEx(m.process, yield, sizeof code, 0x40, &old), 1); IS(old, 0x20);
     IS(WriteProcessMemory(m.process, yield, code, sizeof code, &n), 1);
     if (!writable) IS(VirtualProtectEx(m.process, yield, sizeof code, old, &old), 1);

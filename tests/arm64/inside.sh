@@ -29,6 +29,7 @@ for t in $(cat /files/tests); do
     # Not among those that run if none is named: it measures, for some minutes.
     contend) run 'C:\contend.exe'; wrote 'all of these'; verdict $t $?; grep -a ' ns with others' text | sed 's/^/  | /';;
     pipes|tokens|unwind|access) run "C:\\$t.exe"; wrote 'all passed'; verdict $t $?;;
+    names) run --refuse processes,rights,tokens,objects,keys 'C:\names.exe'; wrote 'all passed'; verdict $t $?;;
     driver) LIMIT=100 sh /files/driver.sh /wkernel /files /win > log 2>&1; verdict driver $?;;
     # What a program writes right before it ends has to be seen.
     last) system 'C:\Windows\System32\cmd.exe /c echo last words'; wrote 'last words'; verdict $t $?;;

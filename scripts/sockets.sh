@@ -1,15 +1,16 @@
 #!/bin/bash
 # Builds and runs the socket test: $1 is the wkernel binary, $2 a new directory for what is
-# built, $3 the root directory with Windows (x64), $4 terminal.exe. Needs user namespaces, as
+# built, $3 the root directory with Windows for this processor, $4 terminal.exe. Needs user namespaces, as
 # sockets do.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); exe=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); win=$(realpath "$3")/Windows; terminal=$(realpath "$4")
+case $(uname -m) in aarch64) t=aarch64 m=arm64;; *) t=x86_64 m=i386:x86-64;; esac
 cd "$out"
 for l in ws2_32 KernelBase ntdll; do
   { echo "LIBRARY $l.dll"; echo EXPORTS; llvm-readobj --coff-exports "$win/System32/$l.dll" | sed -n 's/^ *Name: \([A-Za-z_].*\)/\1/p'; } > $l.def
-  llvm-lib /def:$l.def /machine:x64 /out:$l.lib > /dev/null
+  llvm-dlltool -m $m -d $l.def -l $l.lib
 done
-clang --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe -c "$here/tests/guest/sockets.c" -o sockets.obj
+clang --target=$t-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe -c "$here/tests/guest/sockets.c" -o sockets.obj
 lld-link /nologo /nodefaultlib /entry:start /subsystem:console /out:sockets.exe sockets.obj ws2_32.lib KernelBase.lib ntdll.lib
 chmod -R u+rwX up work 2> /dev/null || :; rm -rf up work root; mkdir -p up work root
 # The system libraries need a session, so the system starts and runs it on its terminal.
