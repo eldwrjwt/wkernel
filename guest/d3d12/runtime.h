@@ -52,6 +52,26 @@ template <class X> struct DriverWay {
       ddi::CreateRenderTargetView c = {resource_of(r), uint32_t(v->Format), ddi::IMAGE_2D, {v->Texture2D.MipSlice, {0, 1}, v->Texture2D.PlaneSlice}};
       x.t.create_render_target_view(x.d, &c, at.ptr);
     }
+    void CreateUnorderedAccessView(ID3D12Resource *r, ID3D12Resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *v, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+      ddi::CreateUnorderedAccessView c = {};
+      c.resource = resource_of(r), c.format = v->Format;
+      switch (v->ViewDimension) {
+      case D3D12_UAV_DIMENSION_BUFFER: {
+        auto &b = v->Buffer;
+        c.type = ddi::BUFFER, c.buffer = {resource_of(counter), b.FirstElement, b.NumElements, b.StructureByteStride, b.CounterOffsetInBytes, b.Flags};
+        break;
+      }
+      case D3D12_UAV_DIMENSION_TEXTURE2D: c.type = ddi::IMAGE_2D, c.image = {v->Texture2D.MipSlice, {0, 1}, v->Texture2D.PlaneSlice}; break;
+      case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: {
+        auto &a = v->Texture2DArray;
+        c.type = ddi::IMAGE_2D, c.image = {a.MipSlice, {a.FirstArraySlice, a.ArraySize}, a.PlaneSlice};
+        break;
+      }
+      case D3D12_UAV_DIMENSION_TEXTURE3D: c.type = ddi::IMAGE_3D, c.image = {v->Texture3D.MipSlice, {v->Texture3D.FirstWSlice, v->Texture3D.WSize}, 0}; break;
+      default: printf("FAILED: a view that no scene had before\n"), exit(1);
+      }
+      x.t.create_unordered_access_view(x.d, &c, at.ptr);
+    }
     void CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *v, D3D12_CPU_DESCRIPTOR_HANDLE at) {
       ddi::ConstantBufferView c = {v->BufferLocation, v->SizeInBytes};
       x.t.create_constant_buffer_view(x.d, &c, at.ptr);
@@ -103,6 +123,7 @@ template <class X> struct DriverWay {
                                       {D3D12_RESOURCE_STATE_COPY_SOURCE, 0x200, 0x800, ddi::FROM_COPY_SOURCE},
                                       {D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0x10, 0x80, ddi::FROM_PIXEL_RESOURCE},
                                       {D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0x188, 0x80, ddi::FROM_OTHER_RESOURCE},
+                                      {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0x9000, 0x10, 3},
                                       {D3D12_RESOURCE_STATE_RENDER_TARGET, 0x40, 8, 2}};
       for (auto &a : ALL)
         if (a.state == uint32_t(s)) return a;
@@ -110,10 +131,27 @@ template <class X> struct DriverWay {
     }
     void ResourceBarrier(UINT count, const D3D12_RESOURCE_BARRIER *b) {
       std::vector<ddi::Barrier> all(count);
+      // Observed: buffers are said to be written to by ray tracing too.
+      constexpr uint32_t BUFFER_SYNC = 0x180D000, BUFFER_ACCESS = 0xC010;
       for (UINT i = 0; i < count; i++) {
-        State from = state(b[i].Transition.StateBefore), to = state(b[i].Transition.StateAfter);
+        bool change = b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        ID3D12Resource *r = change ? b[i].Transition.pResource : b[i].UAV.pResource;
+        if (!r || of(r)->buffer) {
+          ddi::BufferBarrier &o = all[i].buffer;
+          o = {BUFFER_SYNC, BUFFER_SYNC, BUFFER_ACCESS, BUFFER_ACCESS, resource_of(r)};
+          if (change) {
+            State from = state(b[i].Transition.StateBefore), to = state(b[i].Transition.StateAfter);
+            if (from.access != 0x10) o.sync_before = from.sync;
+            if (to.access != 0x10) o.sync_after = to.sync;
+            o.access_before = from.access, o.access_after = to.access;
+          }
+          all[i].type = r ? ddi::Barrier::BUFFER : ddi::Barrier::GLOBAL;
+          continue;
+        }
+        State from = state(change ? b[i].Transition.StateBefore : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        State to = change ? state(b[i].Transition.StateAfter) : from;
         all[i].type = ddi::Barrier::TEXTURE;
-        all[i].texture = {from.sync, to.sync, from.access, to.access, from.layout, to.layout, resource_of(b[i].Transition.pResource), b[i].Transition.Subresource, 0, 0, 0, 0, 0, 0};
+        all[i].texture = {from.sync, to.sync, from.access, to.access, from.layout, to.layout, resource_of(r), change ? b[i].Transition.Subresource : ~0u, 0, 0, 0, 0, 0, 0};
       }
       x.c.barrier(l, count, all.data());
     }
@@ -131,6 +169,20 @@ template <class X> struct DriverWay {
     void SetGraphicsRootConstantBufferView(UINT p, uint64_t a) { x.c.set_graphics_constant_buffer(l, p, a); }
     void SetGraphicsRootShaderResourceView(UINT p, uint64_t a) { x.c.set_graphics_shader_resource(l, p, a); }
     void SetGraphicsRoot32BitConstant(UINT p, UINT value, UINT at) { x.c.set_graphics_constant(l, p, value, at); }
+    void SetComputeRootSignature(ID3D12RootSignature *r) { x.c.set_compute_root_signature(l, reinterpret_cast<ddi::RootSignature *>(r)); }
+    void SetComputeRootDescriptorTable(UINT p, D3D12_GPU_DESCRIPTOR_HANDLE g) { x.c.set_compute_table(l, p, g.ptr); }
+    void SetComputeRootConstantBufferView(UINT p, uint64_t a) { x.c.set_compute_constant_buffer(l, p, a); }
+    void SetComputeRootShaderResourceView(UINT p, uint64_t a) { x.c.set_compute_shader_resource(l, p, a); }
+    void SetComputeRootUnorderedAccessView(UINT p, uint64_t a) { x.c.set_compute_unordered_access(l, p, a); }
+    void SetComputeRoot32BitConstant(UINT p, UINT value, UINT at) { x.c.set_compute_constant(l, p, value, at); }
+    void SetComputeRoot32BitConstants(UINT p, UINT count, const void *values, UINT at) { x.c.set_compute_constants(l, p, count, values, at); }
+    void Dispatch(UINT a, UINT b, UINT c) { x.c.dispatch(l, a, b, c); }
+    void ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource *r, const UINT *values, UINT count, const D3D12_RECT *rects) {
+      x.c.clear_unordered_uint(l, g.ptr, c.ptr, resource_of(r), values, count, reinterpret_cast<const ddi::Rect *>(rects));
+    }
+    void ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource *r, const float *values, UINT count, const D3D12_RECT *rects) {
+      x.c.clear_unordered_float(l, g.ptr, c.ptr, resource_of(r), values, count, reinterpret_cast<const ddi::Rect *>(rects));
+    }
     void DrawInstanced(UINT vertices, UINT instances, UINT first, UINT first_instance) { x.c.draw(l, vertices, instances, first, first_instance); }
   };
 
@@ -153,14 +205,14 @@ template <class X> struct DriverWay {
     x.c.reset(list.l, &with);
     x.defaults(list.l);
   }
-  ID3D12Resource *resource(D3D12_HEAP_TYPE where, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE * = nullptr) {
+  ID3D12Resource *resource(D3D12_HEAP_TYPE where, const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE * = nullptr) {
     ddi::CreateResource c = {};
     bool buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     c.type = desc.Dimension, c.width = desc.Width, c.height = desc.Height, c.depth_or_slices = desc.DepthOrArraySize, c.mips = desc.MipLevels;
     c.format = desc.Format, c.samples = desc.SampleDesc.Count, c.layout = 1;
     bool target = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     c.flags = ddi::READ_BY_SHADERS | (target ? ddi::RENDER_TARGET : 0) | (buffer || desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ? ddi::UNORDERED : 0);
-    c.barrier_layout = target ? uint32_t(D3D12_BARRIER_LAYOUT_RENDER_TARGET) : where == D3D12_HEAP_TYPE_UPLOAD ? 31 : ddi::FROM_COPY_DEST;
+    c.barrier_layout = where == D3D12_HEAP_TYPE_UPLOAD ? 31 : List::state(state).layout;
     auto m = x.resource(c, where == D3D12_HEAP_TYPE_DEFAULT ? ddi::NOT_AVAILABLE : ddi::WRITE_BACK);
     auto *made = new Made{m.heap, m.resource, buffer};
     x.all.push_back([=] { delete made; });
@@ -198,7 +250,13 @@ template <class X> struct DriverWay {
         all[i].descriptor = {p.Descriptor.ShaderRegister, p.Descriptor.RegisterSpace, 2};
       }
     }
-    ddi::RootSignatureDesc made = {desc.NumParameters, all.data(), 0, nullptr, uint32_t(desc.Flags)};
+    std::vector<ddi::StaticSampler> samplers;
+    for (UINT i = 0; i < desc.NumStaticSamplers; i++) {
+      samplers.push_back({});
+      static_assert(offsetof(ddi::StaticSampler, flags) == sizeof(D3D12_STATIC_SAMPLER_DESC));
+      memcpy(&samplers.back(), desc.pStaticSamplers + i, sizeof(D3D12_STATIC_SAMPLER_DESC));
+    }
+    ddi::RootSignatureDesc made = {desc.NumParameters, all.data(), desc.NumStaticSamplers, samplers.data(), uint32_t(desc.Flags)};
     return reinterpret_cast<ID3D12RootSignature *>(
         x.make(ddi::CreateRootSignature{ddi::ROOT_SIGNATURE_1_2, &made, 1}, x.t.root_signature_size, x.t.create_root_signature, x.t.destroy_root_signature));
   }
@@ -213,6 +271,13 @@ template <class X> struct DriverWay {
     p.layout = x.make(ddi::CreateElementLayout{nullptr, 0}, t.element_layout_size, t.create_element_layout, t.destroy_element_layout);
     p.vertex = x.shader(static_cast<const unsigned char *>(desc.VS.pShaderBytecode), root, t.create_vertex_shader);
     p.pixel = x.shader(static_cast<const unsigned char *>(desc.PS.pShaderBytecode), root, t.create_pixel_shader);
+    return reinterpret_cast<ID3D12PipelineState *>(x.make(p, t.pipeline_state_size, t.create_pipeline_state, t.destroy_pipeline_state));
+  }
+  ID3D12PipelineState *pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc) {
+    auto &t = x.t;
+    ddi::CreatePipelineState p = {};
+    p.root = reinterpret_cast<ddi::RootSignature *>(desc.pRootSignature);
+    p.compute = x.shader(static_cast<const unsigned char *>(desc.CS.pShaderBytecode), p.root, t.create_compute_shader);
     return reinterpret_cast<ID3D12PipelineState *>(x.make(p, t.pipeline_state_size, t.create_pipeline_state, t.destroy_pipeline_state));
   }
   void run() {

@@ -614,6 +614,8 @@ static int pictures() {
     failed += !good;
   };
   compare("views", [](auto &w) { return scenes::views(w); });
+  compare("cubes", [](auto &w) { return scenes::cubes(w); });
+  compare("compute", [](auto &w) { return scenes::compute(w); });
   d->Release();
   return failed;
 }

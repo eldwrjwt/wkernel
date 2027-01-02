@@ -25,9 +25,9 @@ struct ddi::PipelineState {
 struct ddi::Resource {
   ID3D12Resource *p;
   uint32_t dimension;
-  bool multisampled, array;
+  Viewed viewed_as;
 
-  static Viewed viewed(const Resource *r) { return r ? Viewed{true, r->multisampled, r->array} : Viewed{}; }
+  static Viewed viewed(const Resource *r) { return r ? r->viewed_as : Viewed{}; }
   static ID3D12Resource *of(const Resource *r) { return r ? r->p : nullptr; }
 };
 struct ddi::Heap {
@@ -173,8 +173,8 @@ Result create_heap_and_resource(Device *d, const CreateHeap *h, Heap *heap, void
                                                  nullptr, c->cast_count, reinterpret_cast<const DXGI_FORMAT *>(c->cast_formats), IID_ID3D12Resource, address(&r->p));
   if (result < 0) return say("resource", result);
   r->dimension = c->type;
-  r->multisampled = c->samples > 1;
-  r->array = c->type != D3D12_RESOURCE_DIMENSION_TEXTURE3D && c->depth_or_slices > 1;
+  uint32_t slices = c->type == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : c->depth_or_slices;
+  r->viewed_as = {c->samples > 1, slices > 1, slices > 6};
   heap->whole = r->p;
   return OK;
 }
@@ -396,6 +396,11 @@ void close(CommandList *l) {
 void draw(CommandList *l, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance) {
   l->p->DrawInstanced(vertices, instances, first_vertex, first_instance);
 }
+void dispatch(CommandList *l, uint32_t x, uint32_t y, uint32_t z) { l->p->Dispatch(x, y, z); }
+template <auto F, class T>
+void clear_unordered(CommandList *l, uint64_t seen, size_t descriptor, Resource *r, const T *values, uint32_t count, const Rect *rects) {
+  (l->p->*F)({seen}, {descriptor}, r->p, values, count, reinterpret_cast<const D3D12_RECT *>(rects));
+}
 void clear_render_target(CommandList *l, size_t descriptor, const float *color, uint32_t count, const Rect *rects) {
   l->p->ClearRenderTargetView({descriptor}, color, count, reinterpret_cast<const D3D12_RECT *>(rects));
 }
@@ -490,35 +495,50 @@ void clear_root_arguments(CommandList *) {}
 // For who looks at a recording.
 void set_marker(CommandList *) {}
 
+// The adapter says that it has no ray tracing, and Vulkan does not know of it then.
+D3D12_BARRIER_SYNC sync(uint32_t s) { return D3D12_BARRIER_SYNC(s & ~SYNC_RAY_TRACING); }
+D3D12_BARRIER_ACCESS access(uint32_t a) {
+  return D3D12_BARRIER_ACCESS(a == uint32_t(D3D12_BARRIER_ACCESS_NO_ACCESS) ? a : a & ~ACCESS_RAY_TRACING);
+}
 void barrier(CommandList *l, uint32_t count, const Barrier *b) {
   constexpr uint32_t AT_ONCE = 16;
   D3D12_TEXTURE_BARRIER textures[AT_ONCE];
-  uint32_t n = 0;
-  auto flush = [&] {
-    if (!n) return;
-    D3D12_BARRIER_GROUP group = {};
-    group.Type = D3D12_BARRIER_TYPE_TEXTURE;
-    group.NumBarriers = n;
-    group.pTextureBarriers = textures;
-    l->p->Barrier(1, &group);
-    n = 0;
-  };
-  for (uint32_t i = 0; i < count; i++) {
-    if (b[i].type != Barrier::TEXTURE) return fail(l, "barrier", "only those of images are written", NOT_IMPLEMENTED);
-    const TextureBarrier &t = b[i].texture;
-    D3D12_TEXTURE_BARRIER &o = textures[n];
-    if (!barrier_layout(t.layout_before, o.LayoutBefore) || !barrier_layout(t.layout_after, o.LayoutAfter))
-      return fail(l, "barrier", "a layout that we do not know", INVALID);
-    o.SyncBefore = D3D12_BARRIER_SYNC(t.sync_before);
-    o.SyncAfter = D3D12_BARRIER_SYNC(t.sync_after);
-    o.AccessBefore = D3D12_BARRIER_ACCESS(t.access_before);
-    o.AccessAfter = D3D12_BARRIER_ACCESS(t.access_after);
-    o.pResource = t.resource->p;
-    o.Subresources = {t.mip_or_index, t.mips, t.first_slice, t.slices, t.first_plane, t.planes};
-    o.Flags = D3D12_TEXTURE_BARRIER_FLAGS(t.flags);
-    if (++n == AT_ONCE) flush();
+  D3D12_BUFFER_BARRIER buffers[AT_ONCE];
+  D3D12_GLOBAL_BARRIER globals[AT_ONCE];
+  while (count) {
+    // Those of one call come at the same time, so they may be sorted.
+    D3D12_BARRIER_GROUP groups[3] = {};
+    groups[0].Type = D3D12_BARRIER_TYPE_TEXTURE, groups[0].pTextureBarriers = textures;
+    groups[1].Type = D3D12_BARRIER_TYPE_BUFFER, groups[1].pBufferBarriers = buffers;
+    groups[2].Type = D3D12_BARRIER_TYPE_GLOBAL, groups[2].pGlobalBarriers = globals;
+    uint32_t now = count < AT_ONCE ? count : AT_ONCE;
+    for (const Barrier *end = b + now; b < end; b++) {
+      switch (b->type) {
+      case Barrier::TEXTURE: {
+        const TextureBarrier &t = b->texture;
+        D3D12_TEXTURE_BARRIER &o = textures[groups[0].NumBarriers++];
+        o = {sync(t.sync_before), sync(t.sync_after), access(t.access_before), access(t.access_after), {}, {}, t.resource->p,
+             {t.mip_or_index, t.mips, t.first_slice, t.slices, t.first_plane, t.planes}, D3D12_TEXTURE_BARRIER_FLAGS(t.flags)};
+        if (!barrier_layout(t.layout_before, o.LayoutBefore) || !barrier_layout(t.layout_after, o.LayoutAfter))
+          return fail(l, "barrier", "a layout that we do not know", INVALID);
+        break;
+      }
+      case Barrier::BUFFER: {
+        const BufferBarrier &t = b->buffer;
+        buffers[groups[1].NumBarriers++] = {sync(t.sync_before), sync(t.sync_after), access(t.access_before), access(t.access_after), t.resource->p, 0, UINT64_MAX};
+        break;
+      }
+      case Barrier::GLOBAL: {
+        const BufferBarrier &t = b->buffer;
+        globals[groups[2].NumBarriers++] = {sync(t.sync_before), sync(t.sync_after), access(t.access_before), access(t.access_after)};
+        break;
+      }
+      default: return fail(l, "barrier", "of a kind that is not written yet", NOT_IMPLEMENTED);
+      }
+    }
+    count -= now;
+    l->p->Barrier(3, groups);
   }
-  flush();
 }
 
 // --- What is not written yet. Each of these says so once.
@@ -655,6 +675,9 @@ CommandListTable make_command_list_table() {
   t.close = close;
   t.reset = reset;
   t.draw = draw;
+  t.dispatch = dispatch;
+  t.clear_unordered_uint = clear_unordered<&ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint, uint32_t>;
+  t.clear_unordered_float = clear_unordered<&ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat, float>;
   t.clear_render_target = clear_render_target;
   t.copy_texture_region = copy_texture_region;
   t.set_topology = set_topology;

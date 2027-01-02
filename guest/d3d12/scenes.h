@@ -83,6 +83,9 @@ struct ApiWay {
   ID3D12PipelineState *pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) {
     return made<ID3D12PipelineState>("pipeline", IID_ID3D12PipelineState, [&](auto... o) { return d->CreateGraphicsPipelineState(&desc, o...); });
   }
+  ID3D12PipelineState *pipeline(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc) {
+    return made<ID3D12PipelineState>("pipeline to compute", IID_ID3D12PipelineState, [&](auto... o) { return d->CreateComputePipelineState(&desc, o...); });
+  }
   // Does what the list has, and waits until it is done. The list is closed then.
   void run() {
     must("close", l->Close());
@@ -98,6 +101,13 @@ inline D3D12_RESOURCE_DESC buffer_desc(uint64_t size, D3D12_RESOURCE_FLAGS flags
 inline D3D12_RESOURCE_BARRIER change(ID3D12Resource *r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
   D3D12_RESOURCE_BARRIER b = {};
   b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+  return b;
+}
+
+// The work before is done with what it writes to, and null is all of it.
+inline D3D12_RESOURCE_BARRIER written(ID3D12Resource *r) {
+  D3D12_RESOURCE_BARRIER b = {};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, b.UAV.pResource = r;
   return b;
 }
 
@@ -164,10 +174,11 @@ template <class W> struct Stage {
     w.l->RSSetScissorRects(1, &all_of_it);
     w.l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   }
-  Picture finish() {
-    barrier({change(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)});
+  Picture finish() { return finish(target, D3D12_RESOURCE_STATE_RENDER_TARGET); }
+  Picture finish(ID3D12Resource *picture, D3D12_RESOURCE_STATES state) {
+    barrier({change(picture, state, D3D12_RESOURCE_STATE_COPY_SOURCE)});
     D3D12_TEXTURE_COPY_LOCATION from = {}, to = {};
-    from.pResource = target;
+    from.pResource = picture;
     to.pResource = back, to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     to.PlacedFootprint.Footprint = {FORMAT, SIDE, SIDE, 1, PITCH};
     w.l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
@@ -276,6 +287,135 @@ template <class W> Picture views(W &w) {
   w.l->SetGraphicsRoot32BitConstant(4, 3, 1);
   w.l->DrawInstanced(6, 16, 0, 0);
   return s.finish();
+}
+
+// One cube of an image with 6 and with 12 slices, each named as a cube and as an array of one, and read as both.
+template <class W> Picture cubes(W &w) {
+  Stage s(w);
+  constexpr auto VIEWS = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  auto *seen = w.heap(VIEWS, 4, true);
+  for (uint32_t i = 0; i < 2; i++) {
+    uint32_t slices = i ? 12 : 6;
+    auto *r = w.resource(D3D12_HEAP_TYPE_DEFAULT, {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 16, 16, UINT16(slices), 1, FORMAT, {1, 0}, {}, {}}, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (uint32_t slice = 0; slice < slices; slice++)
+      s.fill(r, slice, 16, 16, 1, [&](uint32_t x, uint32_t y, uint32_t) { return 0xff000000 | (x * 16 + i * 8) | y * 16 << 8 | slice * 20 << 16; });
+    s.barrier({change(r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)});
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
+    v.Format = FORMAT, v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE, v.TextureCube = {0, 1, 0};
+    w.d->CreateShaderResourceView(r, &v, w.cpu(seen, VIEWS, i * 2));
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, v.TextureCubeArray = {0, 1, 0, 1, 0};
+    w.d->CreateShaderResourceView(r, &v, w.cpu(seen, VIEWS, i * 2 + 1));
+  }
+  D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 2, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 3, 0}};
+  D3D12_ROOT_PARAMETER p[1] = {};
+  p[0].DescriptorTable = {2, ranges};
+  D3D12_STATIC_SAMPLER_DESC sampler = {};
+  sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+  sampler.MaxLOD = 100;
+  auto *root = w.root({1, p, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  auto *pipeline = w.pipeline(s.pipeline(root, BYTES(squares_shader), BYTES(cubes_shader)));
+  w.l->SetDescriptorHeaps(1, &seen);
+  s.begin_drawing();
+  w.l->SetGraphicsRootSignature(root);
+  w.l->SetPipelineState(pipeline);
+  w.l->SetGraphicsRootDescriptorTable(0, w.gpu(seen, VIEWS, 0));
+  w.l->DrawInstanced(6, 16, 0, 0);
+  return s.finish();
+}
+
+// Writes to images and buffers in every way, clears parts of them, and makes a picture of it all.
+template <class W> Picture compute(W &w) {
+  Stage s(w);
+  constexpr auto VIEWS = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  constexpr auto WRITTEN = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  constexpr auto FLAG = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  auto image = [&](D3D12_RESOURCE_DIMENSION kind, uint32_t side, uint32_t depth, DXGI_FORMAT format) {
+    return w.resource(D3D12_HEAP_TYPE_DEFAULT, {kind, 0, side, side, UINT16(depth), 1, format, {1, 0}, {}, FLAG}, WRITTEN);
+  };
+  auto buffer = [&](uint32_t size) { return w.resource(D3D12_HEAP_TYPE_DEFAULT, buffer_desc(size, FLAG), WRITTEN); };
+  auto *slices = image(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 16, 4, FORMAT), *volume = image(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16, 4, DXGI_FORMAT_R32_UINT);
+  auto *picture = image(D3D12_RESOURCE_DIMENSION_TEXTURE2D, SIDE, 1, FORMAT);
+  auto *typed = buffer(4096), *structured = buffer(8192), *counter = buffer(8192), *from_root = buffer(1024), *raw = buffer(2048);
+
+  enum { SLICES, VOLUME, TYPED, STRUCTURED, PICTURE, RAW, READ_SLICES, READ_TYPED, READ_COUNTER, CONSTANTS, CLEAR_COUNTER, CLEAR_ROOT, CLEAR_SLICE, COUNT };
+  // To clear takes a view in both: the one that shaders see, and one that the processor can read.
+  auto *seen = w.heap(VIEWS, COUNT, true), *made = w.heap(VIEWS, COUNT, false);
+  auto write = [&](uint32_t i, ID3D12Resource *r, ID3D12Resource *count, DXGI_FORMAT format, D3D12_UAV_DIMENSION kind, auto fill) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC v = {};
+    v.Format = format, v.ViewDimension = kind;
+    fill(v);
+    for (auto *h : {seen, made}) w.d->CreateUnorderedAccessView(r, count, &v, w.cpu(h, VIEWS, i));
+  };
+  auto read = [&](uint32_t i, ID3D12Resource *r, DXGI_FORMAT format, D3D12_SRV_DIMENSION kind, auto fill) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
+    v.Format = format, v.ViewDimension = kind, v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    fill(v);
+    w.d->CreateShaderResourceView(r, &v, w.cpu(seen, VIEWS, i));
+  };
+  constexpr auto BYTES_ = DXGI_FORMAT_R32_TYPELESS;
+  constexpr auto OF_BYTES = D3D12_BUFFER_UAV_FLAG_RAW;
+  constexpr auto BUFFER = D3D12_UAV_DIMENSION_BUFFER;
+  write(SLICES, slices, nullptr, FORMAT, D3D12_UAV_DIMENSION_TEXTURE2DARRAY, [](auto &v) { v.Texture2DArray = {0, 1, 2, 0}; });
+  write(VOLUME, volume, nullptr, DXGI_FORMAT_R32_UINT, D3D12_UAV_DIMENSION_TEXTURE3D, [](auto &v) { v.Texture3D = {0, 0, 4}; });
+  write(TYPED, typed, nullptr, FORMAT, BUFFER, [](auto &v) { v.Buffer = {64, 256, 0, 0, {}}; });
+  write(STRUCTURED, structured, counter, DXGI_FORMAT_UNKNOWN, BUFFER, [](auto &v) { v.Buffer = {16, 256, 16, 4096, {}}; });
+  write(PICTURE, picture, nullptr, FORMAT, D3D12_UAV_DIMENSION_TEXTURE2D, [](auto &) {});
+  write(RAW, raw, nullptr, BYTES_, BUFFER, [](auto &v) { v.Buffer = {64, 256, 0, 0, OF_BYTES}; });
+  write(CLEAR_COUNTER, counter, nullptr, BYTES_, BUFFER, [](auto &v) { v.Buffer = {1024, 4, 0, 0, OF_BYTES}; });
+  write(CLEAR_ROOT, from_root, nullptr, BYTES_, BUFFER, [](auto &v) { v.Buffer = {0, 256, 0, 0, OF_BYTES}; });
+  write(CLEAR_SLICE, slices, nullptr, FORMAT, D3D12_UAV_DIMENSION_TEXTURE2DARRAY, [](auto &v) { v.Texture2DArray = {0, 3, 1, 0}; });
+  read(READ_SLICES, slices, FORMAT, D3D12_SRV_DIMENSION_TEXTURE2DARRAY, [](auto &v) { v.Texture2DArray = {0, 1, 0, 4, 0, 0}; });
+  read(READ_TYPED, typed, FORMAT, D3D12_SRV_DIMENSION_BUFFER, [](auto &v) { v.Buffer = {64, 256, 0, {}}; });
+  read(READ_COUNTER, counter, BYTES_, D3D12_SRV_DIMENSION_BUFFER, [](auto &v) { v.Buffer = {1024, 4, 0, D3D12_BUFFER_SRV_FLAG_RAW}; });
+  float tint[4] = {1, 0.75f, 0.5f, 1}, more[4] = {0.125f, 0.625f, 0.25f, 1}, numbers[16];
+  for (int i = 0; i < 16; i++) numbers[i] = float(i * 5 % 16) / 16;
+  D3D12_CONSTANT_BUFFER_VIEW_DESC constants = {w.address(s.up) + s.put(tint, sizeof tint), 256};
+  w.d->CreateConstantBufferView(&constants, w.cpu(seen, VIEWS, CONSTANTS));
+
+  D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 6, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+                                     {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 4, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+                                     {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
+  D3D12_ROOT_PARAMETER p[5] = {};
+  p[0].DescriptorTable = {3, ranges};
+  p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, p[1].Descriptor = {2, 0};
+  p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, p[2].Descriptor = {20, 0};
+  p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, p[3].Descriptor = {0, 0};
+  p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, p[4].Constants = {3, 0, 2};
+  auto *root = w.root({5, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  auto *writes = w.pipeline(D3D12_COMPUTE_PIPELINE_STATE_DESC{root, BYTES(writes_shader), 0, {}, {}});
+  auto *gathers = w.pipeline(D3D12_COMPUTE_PIPELINE_STATE_DESC{root, BYTES(gathers_shader), 0, {}, {}});
+
+  w.l->SetDescriptorHeaps(1, &seen);
+  auto clear = [&](uint32_t i, ID3D12Resource *r, UINT value) {
+    UINT values[4] = {value, 1, 2, 3};
+    w.l->ClearUnorderedAccessViewUint(w.gpu(seen, VIEWS, i), w.cpu(made, VIEWS, i), r, values, 0, nullptr);
+  };
+  clear(CLEAR_COUNTER, counter, 5), clear(CLEAR_ROOT, from_root, 0xff204080), clear(RAW, raw, 0xffa05010);
+  float background[4] = {0.5f, 0.25f, 0, 1}, color[4] = {0.25f, 1, 0.75f, 1};
+  D3D12_RECT parts[] = {{2, 3, 7, 12}, {9, 1, 15, 6}};
+  auto clear_slice = [&](const float *values, UINT count, const D3D12_RECT *r) {
+    w.l->ClearUnorderedAccessViewFloat(w.gpu(seen, VIEWS, CLEAR_SLICE), w.cpu(made, VIEWS, CLEAR_SLICE), slices, values, count, r);
+  };
+  clear_slice(background, 0, nullptr);
+  s.barrier({written(slices), written(nullptr)});
+  clear_slice(color, 2, parts);
+  s.barrier({written(counter), written(from_root), written(slices)});
+
+  w.l->SetComputeRootSignature(root);
+  w.l->SetComputeRootDescriptorTable(0, w.gpu(seen, VIEWS, 0));
+  w.l->SetComputeRootConstantBufferView(1, w.address(s.up) + s.put(more, sizeof more));
+  w.l->SetComputeRootShaderResourceView(2, w.address(s.up) + s.put(numbers, sizeof numbers));
+  w.l->SetComputeRootUnorderedAccessView(3, w.address(from_root));
+  UINT four_three[] = {4, 2};
+  w.l->SetComputeRoot32BitConstants(4, 2, four_three, 0);
+  w.l->SetComputeRoot32BitConstant(4, 3, 1);
+  w.l->SetPipelineState(writes);
+  w.l->Dispatch(4, 4, 1);
+  s.barrier({change(slices, WRITTEN, READ), written(volume), change(typed, WRITTEN, READ), change(counter, WRITTEN, READ), written(structured), written(from_root)});
+  w.l->SetPipelineState(gathers);
+  w.l->Dispatch(8, 8, 1);
+  return s.finish(picture, WRITTEN);
 }
 
 // As a file that common programs show, for who wants to see it.

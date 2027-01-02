@@ -114,3 +114,78 @@ float4 views(Square s) : SV_Target {
   }
   return c * square_tint + more;
 }
+
+// A program may name one cube of an image as a cube or as an array of one, and read it as the other.
+TextureCube<float4> single_6 : register(t0, space2); // the image has 6 slices
+TextureCube<float4> single_6_array : register(t1, space2);
+TextureCube<float4> single_12 : register(t2, space2);
+TextureCube<float4> single_12_array : register(t3, space2);
+TextureCubeArray<float4> arrayed_6 : register(t0, space3);
+TextureCubeArray<float4> arrayed_6_array : register(t1, space3);
+TextureCubeArray<float4> arrayed_12 : register(t2, space3);
+TextureCubeArray<float4> arrayed_12_array : register(t3, space3);
+float4 cubes(Square s) : SV_Target {
+  float3 d = float3(s.at * 1.5 - 0.75, 1);
+  if (s.which & 8) d = -d.zxy;
+  float4 c = float4(1, 0, 1, 1);
+  switch (s.which & 7) {
+  case 0: c = single_6.SampleLevel(repeats, d, 0); break;
+  case 1: c = single_6_array.SampleLevel(repeats, d, 0); break;
+  case 2: c = single_12.SampleLevel(repeats, d, 0); break;
+  case 3: c = single_12_array.SampleLevel(repeats, d, 0); break;
+  case 4: c = arrayed_6.SampleLevel(repeats, float4(d, 0), 0); break;
+  case 5: c = arrayed_6_array.SampleLevel(repeats, float4(d, 0), 0); break;
+  case 6: c = arrayed_12.SampleLevel(repeats, float4(d, 0), 0); break;
+  case 7: c = arrayed_12_array.SampleLevel(repeats, float4(d, 0), 0); break;
+  }
+  return c;
+}
+
+// One shader writes to everything that can be written to, and another makes a picture of it.
+RWTexture2DArray<float4> to_slices : register(u0, space1);
+RWTexture3D<uint> to_volume : register(u1, space1);
+RWBuffer<float4> to_typed : register(u2, space1);
+RWStructuredBuffer<float4> to_structured : register(u3, space1); // has a counter
+RWTexture2D<float4> to_picture : register(u4, space1);
+RWByteAddressBuffer to_raw : register(u5, space1);
+Texture2DArray<float4> written_slices : register(t0, space4);
+Buffer<float4> written_typed : register(t1, space4);
+ByteAddressBuffer counter : register(t2, space4);
+
+[numthreads(4, 4, 4)]
+void writes(uint3 i : SV_DispatchThreadID) { // 16 by 16 by 4
+  uint n = i.y * 16 + i.x;
+  to_volume[i] = i.x * 16 | i.y << 12 | i.z << 22;
+  if (i.z < 2) to_slices[i] = float4(i.xy / 16.0, i.z, 1) * square_tint;
+  if (i.z == 2) to_typed[n] = float4(i.yx / 16.0, 0.5, 1);
+  if (i.z == 3) to_structured[n] = float4(i.x / 16.0, more.y, i.y / 16.0, 1);
+  if (i.z == 3 && i.x < four) to_structured.IncrementCounter();
+  if (i.z == 0 && i.x >= three) written.Store(n * 4, 0xff000000 | n * 0x10101);
+}
+
+float4 color(uint c) { return float4(c & 255, c >> 8 & 255, c >> 16 & 255, c >> 24) / 255; }
+[numthreads(8, 8, 1)]
+void gathers(uint3 i : SV_DispatchThreadID) { // 64 by 64
+  uint2 at = i.xy % 16;
+  uint n = at.y * 16 + at.x;
+  float4 c = float4(1, 0, 1, 1);
+  switch (i.y / 16 * 4 + i.x / 16) {
+  case 0: c = written_slices[uint3(at, 1)]; break;
+  case 1: c = written_slices[uint3(at, 2)]; break;
+  case 2: c = written_slices[uint3(at, 3)]; break; // cleared in a part
+  case 3: c = color(to_volume[uint3(at, 0)]); break;
+  case 4: c = color(to_volume[uint3(at, 3)]); break;
+  case 5: c = written_typed[n]; break;
+  case 6: c = to_structured[n]; break;
+  case 7: c = counter.Load(0) / 128.0; break;
+  case 8: c = color(written.Load(n * 4)); break; // a part is as it was cleared
+  case 9: c = color(to_raw.Load(n * 4)); break;
+  case 10: c = from_root[at.y / 4]; break;
+  case 11: c = square_tint; break;
+  case 12: c = more; break;
+  case 13: c = float4(four, three, 8, 16) / 16; break;
+  case 14: written_slices.GetDimensions(c.x, c.y, c.z); c /= 32; break;
+  case 15: c = float4(at, i.xy) / 64; break;
+  }
+  to_picture[i.xy] = c;
+}

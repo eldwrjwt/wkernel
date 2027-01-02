@@ -349,13 +349,20 @@ struct TextureBarrier { // D3D12DDI_TEXTURE_BARRIER_0088
   uint32_t mip_or_index, mips, first_slice, slices, first_plane, planes; // mips 0: mip_or_index is a subresource or all
   uint32_t flags;
 };
+struct BufferBarrier { // D3D12DDI_BUFFER_BARRIER_0088, and D3D12DDI_GLOBAL_BARRIER_0088 without the resource
+  uint32_t sync_before, sync_after, access_before, access_after;
+  Resource *resource;
+};
 struct Barrier { // D3D12DDIARG_BARRIER_0094
-  enum Type : uint32_t { GLOBAL, TEXTURE, BUFFER } type; // as in the API. Observed: TEXTURE
+  enum Type : uint32_t { GLOBAL, TEXTURE, BUFFER } type; // as in the API. Observed
   union {
     TextureBarrier texture;
-    uint64_t largest[10]; // others are not used yet
+    BufferBarrier buffer;
   };
 };
+static_assert(sizeof(Barrier) == 72); // observed where there are more than one
+// Observed: what the older barriers say of writing to buffers includes these of ray tracing.
+constexpr uint32_t SYNC_RAY_TRACING = 0x01804100, ACCESS_RAY_TRACING = 0xC000;
 // D3D12DDI_BARRIER_LAYOUT is the API's, and has more for what comes of the older ResourceBarrier.
 // Observed: these, for its states copy source, copy destination, non pixel shader resource and pixel shader resource.
 constexpr uint32_t FROM_COPY_SOURCE = 0x80000000, FROM_COPY_DEST = 0x80000001, FROM_OTHER_RESOURCE = 0x80000002,
@@ -510,7 +517,11 @@ struct CommandListTable {
   void (*close)(CommandList *);
   void (*reset)(CommandList *, const ResetCommandList *);
   void (*draw)(CommandList *, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance);
-  void *draw_indexed, *dispatch, *clear_unordered_uint, *clear_unordered_float;
+  void *draw_indexed;
+  void (*dispatch)(CommandList *, uint32_t x, uint32_t y, uint32_t z);
+  // The same view in the heap that shaders see, and in another.
+  void (*clear_unordered_uint)(CommandList *, uint64_t seen, size_t descriptor, Resource *, const uint32_t *values, uint32_t count, const Rect *);
+  void (*clear_unordered_float)(CommandList *, uint64_t seen, size_t descriptor, Resource *, const float *values, uint32_t count, const Rect *);
   void (*clear_render_target)(CommandList *, size_t descriptor, const float *color, uint32_t count, const Rect *);
   void *clear_depth_stencil, *discard;
   void (*copy_texture_region)(CommandList *, const Placement *to, const Arrangement *, uint32_t x, uint32_t y, uint32_t z,

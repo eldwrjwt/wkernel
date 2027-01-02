@@ -5,7 +5,7 @@
 #include "ddi.h"
 
 struct Viewed {
-  bool there, multisampled, array; // not there: the view reads zeros, and writes to it are lost
+  bool multisampled, array, cubes; // cubes: more slices than one has
 };
 
 // Each gives false for a kind of resource that it does not know.

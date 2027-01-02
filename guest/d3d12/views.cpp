@@ -44,7 +44,9 @@ bool shader_resource_desc(const CreateShaderResourceView &c, Viewed r, D3D12_SHA
     v.Texture3D = {c.volume.mip, c.volume.mips, c.volume.least_mip};
     return true;
   case CUBE:
-    if (c.cube.first_face || c.cube.cubes != 1) {
+    // Observed: the runtime says the same of a cube and of an array of one. Shaders read such a view as either,
+    // and it is taken to be an array where the image has room for more.
+    if (r.cubes || c.cube.first_face || c.cube.cubes != 1) {
       v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
       v.TextureCubeArray = {c.cube.mip, c.cube.mips, c.cube.first_face, c.cube.cubes, c.cube.least_mip};
     } else {
