@@ -9,6 +9,8 @@ typedef __UINTPTR_TYPE__ P;
 typedef struct { B b[16]; } GUID;
 typedef struct { GUID group; U32 number; } KEY;
 typedef struct { W len, max; char *s; } NAME;
+typedef struct { U32 cb; void *a[3]; U32 b[8]; W c, d; void *e; H std[3]; } START;
+typedef struct { H process, thread; U32 pid, tid; } MADE;
 #define API __declspec(dllimport)
 // KernelBase
 API H GetStdHandle(U32);
@@ -19,6 +21,11 @@ API U32 GetConsoleTitleW(W *, U32);
 API int GetConsoleMode(H, U32 *);
 API P VirtualQuery(void *, void *, P);
 API int CloseHandle(H);
+API H CreateFileW(const W *, U32, U32, void *, U32, U32, H);
+API int DeleteFileW(const W *);
+API int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, START *, MADE *);
+API U32 WaitForSingleObject(H, U32);
+API int GetExitCodeProcess(H, U32 *);
 API long RegCloseKey(H);
 API U32 GetLastError(void);
 API void ExitProcess(U32);
@@ -141,9 +148,17 @@ static void console(void) {
   IS(SetConsoleTitleW(L"libraries"), 1); IS(GetConsoleTitleW(title, 32), 9); IS(same(title, L"libraries"), 1);
 }
 
+// A command file is run by its interpreter.
+static void commands(void) {
+  static W file[] = L"C:\\bits.cmd", line[] = L"C:\\bits.cmd 7"; static START s = {sizeof s}; MADE m = {0}; U32 n = 0, code = 0;
+  H h = CreateFileW(file, 0x40000000, 0, 0, 2, 0, 0); IS(h != (H)-1, 1); IS(WriteFile(h, "@exit %1", 8, &n, 0), 1); CloseHandle(h);
+  IS(CreateProcessW(0, line, 0, 0, 0, 0, 0, 0, &s, &m), 1); IS(WaitForSingleObject(m.process, 10000), 0);
+  IS(GetExitCodeProcess(m.process, &code), 1); IS(code, 7); IS(DeleteFileW(file), 1);
+}
+
 void start(void) {
 #define RUN(f) text(#f "\n"), f()
-  RUN(cryptography); RUN(network); RUN(devices); RUN(security); RUN(console);
+  RUN(cryptography); RUN(network); RUN(devices); RUN(security); RUN(commands); RUN(console);
   if (bad) text("FAILED\n"); else text("all passed\n");
   ExitProcess(bad);
 }
