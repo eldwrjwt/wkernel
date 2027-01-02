@@ -320,6 +320,19 @@ impl Session {
         self.log = Some(log);
     }
 
+    /// From now on the events go to who listens; the file stays as it is then.
+    fn to_real_time(&mut self) -> Result<()> {
+        if self.log.is_none() || self.mode & REAL_TIME != 0 {
+            return Err(NOT_SUPPORTED);
+        }
+        self.pass();
+        if let Some(l) = self.log.take() {
+            l.describe(self);
+        }
+        self.mode = self.mode & !FILES | REAL_TIME;
+        Ok(())
+    }
+
     fn info(&self) -> Vec<u8> {
         let mut b = Blob::default().d(LOGGER as u32).d(0).q(self.id.into()).q(self.began[0]);
         b.0.extend(self.guid);
@@ -692,7 +705,7 @@ pub fn at_boot() {
     }
 }
 
-/// Stops, asks about, changes or flushes a session.
+/// Stops, asks about, changes or flushes a session, or ends its file.
 fn control(code: u32, p: u64) -> Result<Status> {
     let mut t = tables();
     let mut all = state();
@@ -713,6 +726,7 @@ fn control(code: u32, p: u64) -> Result<Status> {
                 l.describe(s);
             }
         }
+        7 => s.to_real_time()?,
         _ => {}
     }
     give(s, p);
@@ -988,7 +1002,7 @@ pub const TABLE: &[(&str, Handler)] = &[
     ("NtTraceEvent", trace_event),
     // wow64.dll marks the calls of 32-bit code, whose structures are the same.
     ("NtTraceControl", |cx| match cx.d(0) & !(1 << 31) {
-        1 | 2 | 3 | 4 | 5 => {
+        1 | 2 | 3 | 4 | 5 | 7 => {
             let (p, out) = (cx.a(1), cx.a(3));
             if (cx.d(2) as usize) < LOGGER || (cx.d(4) as usize) < LOGGER || p == 0 || out == 0 {
                 return Err(INVALID_PARAMETER);
@@ -1131,6 +1145,28 @@ mod tests {
         log.file.read_exact_at(&mut all, 0).unwrap();
         assert_eq!([all[0], all[0x1048], all[0x2048], all[0x1050]], [0, 3, 2, 0xFF]);
         assert!(s.kept.is_empty());
+    }
+
+    #[test]
+    fn a_session_leaves_its_file() {
+        let path = std::env::temp_dir().join(format!("wk-trace-left-{}", std::process::id()));
+        let file = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        let left = file.try_clone().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let mut s = session(CIRCULAR);
+        s.log = Some(Log { file, name: "f".into(), number: 1, limit: 3, at: 1 });
+        s.now = vec![1; BUFFER_HEADER + 8];
+        s.to_real_time().unwrap();
+        assert_eq!((s.mode, s.log.is_none(), s.kept.len()), (REAL_TIME, true, 0));
+        assert_eq!(left.metadata().unwrap().len(), 0x2000);
+        s.now = vec![2; BUFFER_HEADER + 8];
+        s.pass();
+        assert_eq!((s.kept.len(), left.metadata().unwrap().len()), (1, 0x2000));
+        // Neither again, nor from memory, nor if somebody listens already.
+        assert_eq!(s.to_real_time(), Err(NOT_SUPPORTED));
+        assert_eq!(session(IN_MEMORY).to_real_time(), Err(NOT_SUPPORTED));
+        s.log = Some(Log { file: left, name: "f".into(), number: 1, limit: 3, at: 1 });
+        assert_eq!(s.to_real_time(), Err(NOT_SUPPORTED));
     }
 
     #[test]
