@@ -164,7 +164,14 @@ Only two adapters make the copy necessary, and dxgi asks for it, not our code. A
 | Full screen on our adapter, Android | the back buffer is an `AHardwareBuffer`, to the surface | 0 |
 | VNC | read by the processor to be encoded | 1, of what has changed |
 
-## 9. Tests
+## 9. What the driver does not do
+
+- **A stream that is kept and drawn too:** DXVK only keeps it, and nothing is drawn **[M]**. Kept straight from the
+  vertex shader, without a geometry shader, it must be points **[D]**. Both are so with DXVK's own API as well.
+- **Predicates and the least level of an image:** DXVK ignores both **[D]**, so what a predicate would skip is drawn.
+- **Video:** there is no video device. Chrome says so and decodes on the processor **[A]**.
+
+## 10. Tests
 
 - `present_test`, on Linux: pictures, parts of pictures, a picture that the kernel shows, order, refusals of the
   kernel, loss of the device, by import and by fallback. The kernel and dwm are played by the test.

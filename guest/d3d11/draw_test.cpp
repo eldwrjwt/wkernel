@@ -9,13 +9,20 @@ System host;
 
 // --- Through the table of the driver
 
-static void set_error(void *, ddi::Result r) { printf("FAILED: the driver reports %08x\n", unsigned(r)), exit(1); }
+static bool still_drawing; // what the runtime makes of it: an answer, not an error
+static void set_error(void *, ddi::Result r) {
+  if (r == ddi::STILL_DRAWING) return void(still_drawing = true);
+  printf("FAILED: the driver reports %08x\n", unsigned(r)), exit(1);
+}
 
 struct Ddi {
   using Resource = ddi::Resource *;
   using Rtv = ddi::RenderTargetView *;
   using Dsv = ddi::DepthStencilView *;
   using Srv = ddi::ShaderResourceView *;
+  using Uav = ddi::UnorderedAccessView *;
+  using Gs = ddi::Shader *;
+  using Query = ddi::Query *;
   using Vs = ddi::Shader *;
   using Ps = ddi::Shader *;
   using Layout = ddi::ElementLayout *;
@@ -31,7 +38,7 @@ struct Ddi {
 
   Ddi() {
     host.create = [](uint32_t level, ID3D11Device **out) -> ddi::Result { return *out = new_device(level, nullptr), 0; };
-    host.log = [](const char *line) { if (!strncmp(line, "entry", 5)) puts(line); };
+    host.log = [](const char *line) { if (!strncmp(line, "entry", 5) || strstr(line, ": error ")) puts(line); };
     ddi::OpenAdapter o = {};
     o.table = &adapter;
     DO(open_adapter(&o));
@@ -63,8 +70,9 @@ struct Ddi {
   Resource buffer(const D3D11_BUFFER_DESC &b, const void *data = nullptr) {
     D3D11_SUBRESOURCE_DATA s = {data, 0, 0};
     ddi::MipInfo m = {b.ByteWidth, 1, 1, b.ByteWidth, 1, 1};
+    uint32_t bind = (b.BindFlags & ~D3D11_BIND_UNORDERED_ACCESS) | (b.BindFlags & D3D11_BIND_UNORDERED_ACCESS ? ddi::BIND_UNORDERED_ACCESS : 0);
     uint32_t map = (b.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE ? ddi::MAP_WRITE : 0) | (b.CPUAccessFlags & D3D11_CPU_ACCESS_READ ? ddi::MAP_READ : 0);
-    ddi::CreateResource c = {&m, data ? &s : nullptr, ddi::BUFFER, uint32_t(b.Usage), b.BindFlags, map, b.MiscFlags, 0, 1, 0, 1, 1, nullptr, b.StructureByteStride, 0, 0};
+    ddi::CreateResource c = {&m, data ? &s : nullptr, ddi::BUFFER, uint32_t(b.Usage), bind, map, b.MiscFlags, 0, 1, 0, 1, 1, nullptr, b.StructureByteStride, 0, 0};
     return MAKE(resource, &c);
   }
   Resource texture(const Texture &x, const D3D11_SUBRESOURCE_DATA *data = nullptr) {
@@ -73,7 +81,8 @@ struct Ddi {
       uint32_t w = std::max(x.width >> i, 1u), h = x.kind == ddi::TEXTURE1D ? 1 : std::max(x.height >> i, 1u), z = std::max(x.depth >> i, 1u);
       m.push_back({w, h, z, w, h, z});
     }
-    ddi::CreateResource c = {m.data(), data, x.kind, uint32_t(x.usage), x.bind, x.usage == D3D11_USAGE_STAGING ? ddi::MAP_READ : 0,
+    uint32_t bind = (x.bind & ~D3D11_BIND_UNORDERED_ACCESS) | (x.bind & D3D11_BIND_UNORDERED_ACCESS ? ddi::BIND_UNORDERED_ACCESS : 0);
+    ddi::CreateResource c = {m.data(), data, x.kind, uint32_t(x.usage), bind, x.usage == D3D11_USAGE_STAGING ? ddi::MAP_READ : 0,
                              x.generate_mips ? ddi::MISC_GENERATE_MIPS : 0, uint32_t(x.format), x.samples, 0, x.mips, x.array, nullptr, 0, 0, 0};
     return MAKE(resource, &c);
   }
@@ -111,6 +120,46 @@ struct Ddi {
   }
   Vs vertex_shader(const Shader &s) { return shader(s, t.create_vertex_shader); }
   Ps pixel_shader(const Shader &s) { return shader(s, t.create_pixel_shader); }
+  Gs geometry_shader(const Shader &s) { return shader(s, t.create_geometry_shader); }
+  // Any kind of shader that is made from `c` and signatures of its own.
+  template <class C, class S, class Size, class Create> ddi::Shader *shader(const C *c, const S &g, Size *size, Create create) {
+    size_t n = size(d, c, &g);
+    auto *p = static_cast<ddi::Shader *>(memset(malloc(n), 0xCC, n));
+    create(p);
+    all.push_back([=, this] { t.destroy_shader(d, p), free(p); });
+    return p;
+  }
+  ddi::Shader *tessellation(const Shader &s, ddi::CreateTessellationShader *create) {
+    ddi::TessellationSignatures g = {s.signatures(), s.patch.data(), uint32_t(s.patch.size())};
+    return shader(s.tokens.data(), g, t.calc_private_tessellation_shader_size, [&](ddi::Shader *p) { create(d, s.tokens.data(), p, nullptr, &g); });
+  }
+  ddi::Shader *hull_shader(const Shader &s) { return tessellation(s, t.create_hull_shader); }
+  ddi::Shader *domain_shader(const Shader &s) { return tessellation(s, t.create_domain_shader); }
+  ddi::Shader *compute_shader(const Shader &s) {
+    return shader(s.tokens.data(), ddi::Signatures{}, t.calc_private_shader_size, [&](ddi::Shader *p) { t.create_compute_shader(d, s.tokens.data(), p, nullptr); });
+  }
+  Gs stream_shader(const Shader &s, const std::vector<Piece> &pieces, uint32_t stride) {
+    std::vector<ddi::StreamEntry> e;
+    for (auto &p : pieces) e.push_back({0, p.slot, p.name ? p.reg : ddi::NO_REGISTER, uint8_t(((1 << p.count) - 1) << p.first)});
+    // As Windows does it: no code without a geometry shader, and its outputs as the input.
+    bool geometry = s.tokens[0] == GEOMETRY;
+    ddi::StreamOutput o = {geometry ? s.tokens.data() : nullptr, e.data(), uint32_t(e.size()), &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM};
+    auto g = s.signatures();
+    if (!geometry) g = {g.output, g.output_count, nullptr, 0};
+    return shader(&o, g, t.calc_private_geometry_shader_with_stream_output, [&](ddi::Shader *p) { t.create_geometry_shader_with_stream_output(d, &o, p, nullptr, &g); });
+  }
+  Uav write_view(Resource r, const D3D11_UNORDERED_ACCESS_VIEW_DESC &w) {
+    ddi::CreateUnorderedAccessView c = {r, uint32_t(w.Format), ddi::TEXTURE2D, {}};
+    if (w.ViewDimension == D3D11_UAV_DIMENSION_BUFFER) c.dimension = ddi::BUFFER, c.buffer = {w.Buffer.FirstElement, w.Buffer.NumElements, w.Buffer.Flags};
+    else EXPECT(w.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D), c.texture = {w.Texture2D.MipSlice, 0, 1};
+    return MAKE(unordered_access_view, &c);
+  }
+  Query query(D3D11_QUERY kind) {
+    ddi::CreateQuery c = {ddi::QueryKind(kind), 0};
+    if (kind == D3D11_QUERY_PIPELINE_STATISTICS) c.kind = ddi::PIPELINE_11;
+    if (kind == D3D11_QUERY_SO_STATISTICS_STREAM0) c.kind = ddi::STREAM_STATISTICS_0;
+    return MAKE(query, &c);
+  }
   // The elements are in the order of the registers in all shaders here.
   Layout layout(const std::vector<Element> &from, const Shader &) {
     std::vector<ddi::InputElement> e;
@@ -139,6 +188,29 @@ struct Ddi {
   void set_indices(Resource r, DXGI_FORMAT f, uint32_t offset) { t.ia_set_index_buffer(d, r, f, offset); }
   void set_vs(Vs s) { t.vs_set_shader(d, s); }
   void set_ps(Ps s) { t.ps_set_shader(d, s); }
+  void set_gs(ddi::Shader *s) { t.gs_set_shader(d, s); }
+  void set_hs(ddi::Shader *s) { t.hs_set_shader(d, s); }
+  void set_ds(ddi::Shader *s) { t.ds_set_shader(d, s); }
+  void set_cs(ddi::Shader *s) { t.cs_set_shader(d, s); }
+  void set_cs_write_view(Uav v, uint32_t counter = ~0u) { t.cs_set_unordered_access_views(d, 0, 1, &v, &counter); }
+  void set_targets_and_views(Rtv r, Uav v) { uint32_t keep = ~0u; t.set_render_targets(d, &r, 1, 0, nullptr, &v, &keep, 1, 1, 1, 1); }
+  void set_stream_target(Resource r) { uint32_t zero = 0; t.so_set_targets(d, r ? 1 : 0, r ? 0 : 1, &r, &zero); }
+  void clear_uint(Uav v, std::array<uint32_t, 4> x) { t.clear_unordered_access_view_uint(d, v, x.data()); }
+  void clear_float(Uav v, std::array<float, 4> x) { t.clear_unordered_access_view_float(d, v, x.data()); }
+  void clear_part(void *v, std::array<float, 4> x, const D3D11_RECT &r) { t.clear_view(d, 0, v, x.data(), reinterpret_cast<const ddi::Rect *>(&r), 1); }
+  void dispatch(uint32_t x, uint32_t y, uint32_t z) { t.dispatch(d, x, y, z); }
+  void dispatch_indirect(Resource r, uint32_t at) { t.dispatch_indirect(d, r, at); }
+  void draw_auto() { t.draw_auto(d); }
+  void draw_instanced_indirect(Resource r, uint32_t at) { t.draw_instanced_indirect(d, r, at); }
+  void draw_indexed_instanced_indirect(Resource r, uint32_t at) { t.draw_indexed_instanced_indirect(d, r, at); }
+  void copy_count(Resource r, uint32_t at, Uav v) { t.copy_structure_count(d, r, at, v); }
+  void begin(Query q) { t.query_begin(d, q); }
+  void end(Query q) { t.query_end(d, q); }
+  bool answer(Query q, void *data, uint32_t size) {
+    still_drawing = false;
+    t.query_get_data(d, q, data, size, 0);
+    return !still_drawing;
+  }
   void set_vs_constants(Resource r) { t.vs_set_constant_buffers(d, 0, 1, &r, nullptr, nullptr); }
   void set_ps_constants(Resource r, uint32_t first, uint32_t count) { t.ps_set_constant_buffers(d, 0, 1, &r, &first, &count); }
   void set_ps_view(Srv v) { t.ps_set_shader_resources(d, 0, 1, &v); }
@@ -223,6 +295,9 @@ int main(int argc, char **argv) {
   COMPARE(depths);
   COMPARE(blending);
   COMPARE(copies);
+
+  COMPARE(stages);
+  COMPARE(computing);
   long_run();
   puts("ok");
 }

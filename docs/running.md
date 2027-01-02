@@ -114,8 +114,9 @@ of the host's GPU, and programs that ask for "hardware" draw with it:
 
 The second draws several scenes both ways and compares them; `bench` behind it measures. The driver
 presents to windows and shares images between devices and processes ([present.md](present.md)). It lacks
-compute, geometry and tessellation shaders and queries. Those that draw for the desktop it refuses, so that they take
-Windows's own renderer: do not install it for daily use.
+video and shared fences. Those that draw for the desktop it refuses, so that they take Windows's own renderer: do not
+install it for daily use. A program with a page for graphics in Windows's settings, as Chrome, gets it with "high
+performance" there.
 `WKGPU_LOG` in the environment names a file, or a directory with `\` at its end, for what the driver
 is asked and cannot do.
 

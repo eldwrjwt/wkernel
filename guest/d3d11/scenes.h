@@ -16,6 +16,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <thread>
 #include <vector>
 
 #include "shader_test.h"
@@ -41,6 +42,12 @@ struct Target {
   DXGI_FORMAT format = RGBA;
   uint32_t mip = 0, first = 0, count = 1, flags = 0;
 };
+// A piece of a vertex that goes to a buffer. Without a name: a gap.
+struct Piece {
+  const char *name;
+  uint32_t reg; // the register that has it
+  uint8_t first, count, slot;
+};
 struct Element {
   const char *name;
   DXGI_FORMAT format;
@@ -63,6 +70,12 @@ struct Api {
   using Rtv = ID3D11RenderTargetView *;
   using Dsv = ID3D11DepthStencilView *;
   using Srv = ID3D11ShaderResourceView *;
+  using Uav = ID3D11UnorderedAccessView *;
+  using Gs = ID3D11GeometryShader *;
+  using Hs = ID3D11HullShader *;
+  using Ds = ID3D11DomainShader *;
+  using Cs = ID3D11ComputeShader *;
+  using Query = ID3D11Query *;
   using Vs = ID3D11VertexShader *;
   using Ps = ID3D11PixelShader *;
   using Layout = ID3D11InputLayout *;
@@ -149,6 +162,24 @@ struct Api {
     DO(d->CreatePixelShader(s.file.data(), s.file.size() * 4, nullptr, &x));
     return keep(x);
   }
+  Gs geometry_shader(const Shader &s) { Gs x; DO(d->CreateGeometryShader(s.file.data(), s.file.size() * 4, nullptr, &x)); return keep(x); }
+  Hs hull_shader(const Shader &s) { Hs x; DO(d->CreateHullShader(s.file.data(), s.file.size() * 4, nullptr, &x)); return keep(x); }
+  Ds domain_shader(const Shader &s) { Ds x; DO(d->CreateDomainShader(s.file.data(), s.file.size() * 4, nullptr, &x)); return keep(x); }
+  Cs compute_shader(const Shader &s) { Cs x; DO(d->CreateComputeShader(s.file.data(), s.file.size() * 4, nullptr, &x)); return keep(x); }
+  Gs stream_shader(const Shader &s, const std::vector<Piece> &pieces, uint32_t stride) {
+    std::vector<D3D11_SO_DECLARATION_ENTRY> e;
+    for (auto &p : pieces) e.push_back({0, p.name, 0, p.first, p.count, p.slot});
+    Gs x;
+    DO(d->CreateGeometryShaderWithStreamOutput(s.file.data(), s.file.size() * 4, e.data(), UINT(e.size()), &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &x));
+    return keep(x);
+  }
+  Uav write_view(Resource r, const D3D11_UNORDERED_ACCESS_VIEW_DESC &w) { Uav x; DO(d->CreateUnorderedAccessView(r, &w, &x)); return keep(x); }
+  Query query(D3D11_QUERY kind) {
+    D3D11_QUERY_DESC w = {kind, 0};
+    Query x;
+    DO(d->CreateQuery(&w, &x));
+    return keep(x);
+  }
   Layout layout(const std::vector<Element> &from, const Shader &s) {
     std::vector<D3D11_INPUT_ELEMENT_DESC> e;
     for (auto &x : from) e.push_back({x.name, 0, x.format, x.slot, x.offset, D3D11_INPUT_CLASSIFICATION(x.step != 0), x.step});
@@ -174,6 +205,30 @@ struct Api {
   void set_indices(Resource r, DXGI_FORMAT f, uint32_t offset) { c->IASetIndexBuffer(b(r), f, offset); }
   void set_vs(Vs s) { c->VSSetShader(s, nullptr, 0); }
   void set_ps(Ps s) { c->PSSetShader(s, nullptr, 0); }
+  void set_gs(Gs s) { c->GSSetShader(s, nullptr, 0); }
+  void set_hs(Hs s) { c->HSSetShader(s, nullptr, 0); }
+  void set_ds(Ds s) { c->DSSetShader(s, nullptr, 0); }
+  void set_cs(Cs s) { c->CSSetShader(s, nullptr, 0); }
+  void set_cs_write_view(Uav v, uint32_t counter = ~0u) { c->CSSetUnorderedAccessViews(0, 1, &v, &counter); }
+  void set_targets_and_views(Rtv r, Uav v) { c->OMSetRenderTargetsAndUnorderedAccessViews(1, &r, nullptr, 1, 1, &v, nullptr); }
+  void set_stream_target(Resource r) { ID3D11Buffer *x = b(r); UINT zero = 0; c->SOSetTargets(r ? 1 : 0, &x, &zero); }
+  void clear_uint(Uav v, std::array<uint32_t, 4> x) { c->ClearUnorderedAccessViewUint(v, x.data()); }
+  void clear_float(Uav v, std::array<float, 4> x) { c->ClearUnorderedAccessViewFloat(v, x.data()); }
+  void clear_part(Rtv v, std::array<float, 4> x, const D3D11_RECT &r) { c->ClearView(v, x.data(), &r, 1); }
+  void clear_part(Uav v, std::array<float, 4> x, const D3D11_RECT &r) { c->ClearView(v, x.data(), &r, 1); }
+  void dispatch(uint32_t x, uint32_t y, uint32_t z) { c->Dispatch(x, y, z); }
+  void dispatch_indirect(Resource r, uint32_t at) { c->DispatchIndirect(b(r), at); }
+  void draw_auto() { c->DrawAuto(); }
+  void draw_instanced_indirect(Resource r, uint32_t at) { c->DrawInstancedIndirect(b(r), at); }
+  void draw_indexed_instanced_indirect(Resource r, uint32_t at) { c->DrawIndexedInstancedIndirect(b(r), at); }
+  void copy_count(Resource r, uint32_t at, Uav v) { c->CopyStructureCount(b(r), at, v); }
+  void begin(Query q) { c->Begin(q); }
+  void end(Query q) { c->End(q); }
+  bool answer(Query q, void *data, uint32_t size) { // false: not yet
+    HRESULT r = c->GetData(q, data, size, 0);
+    DO(r);
+    return r == S_OK;
+  }
   void set_vs_constants(Resource r) { ID3D11Buffer *x = b(r); c->VSSetConstantBuffers(0, 1, &x); }
   void set_ps_constants(Resource r, uint32_t first, uint32_t count) { ID3D11Buffer *x = b(r); c->PSSetConstantBuffers1(0, 1, &x, &first, &count); }
   void set_ps_view(Srv v) { c->PSSetShaderResources(0, 1, &v); }
@@ -712,6 +767,214 @@ template <class T> Picture copies() {
   PIXEL(0, 208, 40, {10, 20, 30, 40}), PIXEL(0, 232, 40, {50, 60, 70, 81}), PIXEL(0, 220, 52, {0, 0, 255, 255});
   PIXEL(0, 208, 72, {90, 91, 92, 93});
   PIXEL(0, 8, 216, {200, 0, 0, 255}), PIXEL(0, 24, 216, {0, 100, 0, 255}), PIXEL(0, 48, 216, {100, 50, 0, 255});
+  return p;
+}
+
+// Waits for the answer of a query.
+template <class A, class T> static A answer_of(T &t, typename T::Query q) {
+  A a = {};
+  while (!t.answer(q, &a, sizeof a)) std::this_thread::yield();
+  return a;
+}
+
+// Each triangle again, 64 pixels to the right.
+static Shader moving(bool all = true) {
+  const uint32_t value = all ? 2 : 1; // the register it leaves the value in
+  std::vector<Words> b = {ins(DCL_PRIMITIVE | 3 << 11), ins(DCL_INPUT_SIV, {to_each(INPUTS, 3, 0, XYZW), {POSITION}}), ins(DCL_INPUT, {to_each(INPUTS, 3, 1, XY)}),
+                          ins(DCL_INPUT, {to_each(INPUTS, 3, 2, XYZW)}), ins(DCL_STREAM, {whole(STREAM, 0)}), ins(DCL_TOPOLOGY | 5 << 11),
+                          ins(DCL_OUTPUT_SIV, {to(OUTPUTS, 0, XYZW), {POSITION}}), ins(DCL_OUTPUT, {to(OUTPUTS, value, XYZW)})};
+  if (all) b.push_back(ins(DCL_OUTPUT, {to(OUTPUTS, 1, XY)}));
+  b.push_back(ins(DCL_MOST_VERTICES, {{3}}));
+  for (uint32_t i = 0; i < 3; i++) {
+    if (all) b.push_back(ins(MOV, {to(OUTPUTS, 1, XY), from_each(INPUTS, i, 1)}));
+    for (auto &w : {ins(ADD, {to(OUTPUTS, 0, XYZW), from_each(INPUTS, i, 0), number(.5f, 0, 0, 0)}), ins(MOV, {to(OUTPUTS, value, XYZW), from_each(INPUTS, i, 2)}),
+                    ins(EMIT_STREAM, {whole(STREAM, 0)})}) b.push_back(w);
+  }
+  b.push_back(ins(CUT_STREAM, {whole(STREAM, 0)}));
+  return program(GEOMETRY, place_out, all ? place_out : Registers{place_out[0], place_out[2]}, b);
+}
+// A patch of three corners in parts, with what is between the corners pulled to the middle of the picture.
+static const Registers factors = {{"SV_TessFactor", 0, 13, X, F32}, {"SV_TessFactor", 1, 13, X, F32}, {"SV_TessFactor", 2, 13, X, F32}, {"SV_InsideTessFactor", 0, 14, X, F32}};
+static Shader dividing() {
+  std::vector<Words> b = {ins(HS_DECLS), ins(DCL_POINTS_IN | 3 << 11), ins(DCL_POINTS_OUT | 3 << 11), ins(DCL_DOMAIN | 2 << 11), ins(DCL_PARTITIONING | 1 << 11),
+                          ins(DCL_TESS_PRIMITIVE | 3 << 11), ins(HS_FORK)};
+  for (uint32_t i = 0; i < 4; i++) b.push_back(ins(DCL_OUTPUT_SIV, {to(OUTPUTS, i, X), {17 + i}}));
+  for (uint32_t i = 0; i < 4; i++) b.push_back(ins(MOV, {to(OUTPUTS, i, X), number(4)}));
+  return program(HULL, place_out, place_out, b, factors);
+}
+static Shader pulling() {
+  std::vector<Words> b = {ins(DCL_POINTS_IN | 3 << 11), ins(DCL_DOMAIN | 2 << 11), ins(DCL_INPUT, {only_to(DOMAIN_POINT, XYZ)}),
+                          ins(DCL_INPUT, {to_each(CONTROL_POINTS, 3, 0, XYZW)}), ins(DCL_INPUT, {to_each(CONTROL_POINTS, 3, 2, XYZW)}),
+                          ins(DCL_OUTPUT_SIV, {to(OUTPUTS, 0, XYZW), {POSITION}}), ins(DCL_OUTPUT, {to(OUTPUTS, 1, XY)}), ins(DCL_OUTPUT, {to(OUTPUTS, 2, XYZW)}),
+                          ins(DCL_TEMPS, {{2}}), ins(MUL, {to(TEMP, 0, XYZW), from_each(CONTROL_POINTS, 0, 0), only(DOMAIN_POINT, 0)}),
+                          ins(MAD, {to(TEMP, 0, XYZW), from_each(CONTROL_POINTS, 1, 0), only(DOMAIN_POINT, 0x55), r0}),
+                          ins(MAD, {to(TEMP, 0, XYZW), from_each(CONTROL_POINTS, 2, 0), only(DOMAIN_POINT, 0xAA), r0}),
+                          ins(DP3, {to(TEMP, 1, X), only(DOMAIN_POINT), only(DOMAIN_POINT)}), ins(MUL, {to(OUTPUTS, 0, XY), r0, one(TEMP, 1, 0)}),
+                          ins(MOV, {to(OUTPUTS, 0, Z | W), r0}), ins(MOV, {to(OUTPUTS, 1, XY), only(DOMAIN_POINT)}),
+                          ins(MOV, {to(OUTPUTS, 2, XYZW), from_each(CONTROL_POINTS, 0, 2)})};
+  return program(DOMAIN, place_out, place_out, b, factors);
+}
+// Geometry and tessellation shaders, and vertices that go to a buffer and come back.
+template <class T> Picture stages() {
+  Canvas<T> c;
+  T &t = c.t;
+  t.set_ps(t.pixel_shader(value));
+  t.set_gs(t.geometry_shader(moving()));
+  c.draw({Quad::at(0, 0, 32, 32, {250, 100, 50, 200})});
+  t.set_gs(nullptr);
+  c.read();
+
+  t.clear(c.view, {0, 0, 1, 1});
+  t.set_hs(t.hull_shader(dividing())), t.set_ds(t.domain_shader(pulling()));
+  t.set_topology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+  c.draw({Quad::at(8, 8, 240, 240, {10, 200, 90, 200})});
+  t.set_hs(nullptr), t.set_ds(nullptr);
+  c.read();
+
+  // Position, a gap, value: 36 bytes. Triangles come from a geometry shader, and the room is for five of six. Points
+  // come straight from the vertex shader, which for DXVK must be points.
+  const uint32_t room[] = {36 * 15 + 8, 36 * 18};
+  typename T::Resource kept[2];
+  for (int i = 0; i < 2; i++) {
+    kept[i] = c.buffer(nullptr, room[i], D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_STREAM_OUTPUT);
+    const std::vector<Piece> pieces = {{"SV_Position", 0, 0, 4, 0}, {nullptr, 0, 0, 1, 0}, {"VALUE", i ? 2u : 1u, 0, 4, 0}};
+    t.set_gs(t.stream_shader(i ? place : moving(false), pieces, 36));
+    t.set_topology(i ? D3D11_PRIMITIVE_TOPOLOGY_POINTLIST : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    auto all = t.query(D3D11_QUERY_SO_STATISTICS), first = t.query(D3D11_QUERY_SO_STATISTICS_STREAM0), over = t.query(D3D11_QUERY_SO_OVERFLOW_PREDICATE);
+    t.set_stream_target(kept[i]);
+    t.begin(first);
+    c.draw({Quad::at(16, 16, 32, 32, {250, 100, 50, 200}), Quad::at(64, 64, 32, 32, {0, 100, 250, 200})});
+    t.end(first);
+    t.begin(all), t.begin(over);
+    c.draw({Quad::at(128, 128, 32, 32, {100, 250, 0, 200})});
+    t.end(over), t.end(all);
+    t.set_stream_target(nullptr);
+    auto s = answer_of<D3D11_QUERY_DATA_SO_STATISTICS>(t, all), s0 = answer_of<D3D11_QUERY_DATA_SO_STATISTICS>(t, first);
+    EXPECT(s0.NumPrimitivesWritten == (i ? 12 : 4) && s0.PrimitivesStorageNeeded == s0.NumPrimitivesWritten);
+    EXPECT(s.NumPrimitivesWritten == (i ? 6 : 1) && s.PrimitivesStorageNeeded == (i ? 6 : 2));
+    EXPECT(answer_of<BOOL>(t, over) == (i ? FALSE : TRUE));
+  }
+  t.set_gs(nullptr);
+  t.set_topology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  const Registers in = {{"PLACE", 0, NONE, XYZW, F32}, {"VALUE", 0, NONE, XYZW, U32}};
+  const Shader again = shader(VERTEX, in, place_out, {ins(MOV, {to(OUTPUTS, 0, XYZW), from(INPUTS, 0)}), ins(MOV, {to(OUTPUTS, 1, XY), number(0)}), ins(MOV, {to(OUTPUTS, 2, XYZW), from(INPUTS, 1)})});
+  t.set_vs(t.vertex_shader(again));
+  t.set_layout(t.layout({{"PLACE", DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, 0}, {"VALUE", DXGI_FORMAT_R32G32B32A32_UINT, 0, 20, 0}}, again));
+  for (auto r : kept) {
+    t.clear(c.view, {0, 0, 1, 1});
+    t.set_vertices(0, r, 36, 0);
+    t.draw_auto();
+    c.read();
+  }
+
+  auto &p = c.p;
+  PIXEL(0, 10, 10, {0, 0, 255, 255}), PIXEL(0, 70, 10, {250, 100, 50, 201}), PIXEL(0, 90, 30, {250, 100, 50, 201}), PIXEL(0, 100, 10, {0, 0, 255, 255});
+  // Two stars; where their corners are, and the middle of a side.
+  PIXEL(1, 14, 14, {10, 200, 90, 201}), PIXEL(1, 128, 40, {0, 0, 255, 255}), PIXEL(1, 128, 96, {10, 200, 90, 201});
+  PIXEL(2, 84, 20, {250, 100, 50, 201}), PIXEL(2, 158, 94, {0, 100, 250, 202}), PIXEL(2, 196, 132, {100, 250, 0, 201}), PIXEL(2, 220, 156, {0, 0, 255, 255});
+  PIXEL(3, 20, 20, {250, 100, 50, 201}), PIXEL(3, 94, 94, {0, 100, 250, 202}), PIXEL(3, 132, 132, {100, 250, 0, 201}), PIXEL(3, 156, 156, {100, 250, 0, 201});
+  return p;
+}
+
+// Writes where it is into a texture, in groups of 8 by 8.
+static const Words thread = only(THREAD_ID, swizzle(0, 1, 1, 1));
+static const Shader painting = program(COMPUTE, {}, {}, {
+    ins(DCL_UAV_TYPED | OF_2D << 11, {whole(UNORDERED, 0), {0x5555}}), ins(DCL_INPUT, {only_to(THREAD_ID, XY)}), ins(DCL_TEMPS, {{1}}), ins(DCL_GROUP, {{8, 8, 1}}),
+    ins(UTOF, {to(TEMP, 0, XYZW), only(THREAD_ID, swizzle(0, 1, 0, 1))}), ins(MUL, {to(TEMP, 0, XYZW), r0, number(1 / 255.f)}),
+    ins(STORE_TYPED, {to(UNORDERED, 0, XYZW), thread, r0})});
+// Four threads that add a structure each.
+static const Shader adding = program(COMPUTE, {}, {}, {
+    ins(DCL_UAV_STRUCTURED | 1 << 23, {whole(UNORDERED, 0), {16}}), ins(DCL_TEMPS, {{1}}), ins(DCL_GROUP, {{4, 1, 1}}),
+    ins(ALLOC, {to(TEMP, 0, X), whole(UNORDERED, 0)}), ins(STORE_STRUCTURED, {to(UNORDERED, 0, XYZW), one(TEMP, 0, 0), integer(0), number(.25f, .5f, .75f, 1)})});
+// A pixel that also writes another, whose place is in the value.
+static const Shader writing = pixel({ins(DCL_UAV_TYPED | OF_2D << 11, {whole(UNORDERED, 1), {0x5555}}), ins(MOV, {o0, number(0, 1, 0, 1)}),
+                                     ins(STORE_TYPED, {to(UNORDERED, 1, XYZW), from(INPUTS, 2, swizzle(0, 1, 1, 1)), number(1, .2f, 0, 1)})});
+
+// Computing, views for writing, arguments in buffers, clearing of parts, and what queries answer.
+template <class T> Picture computing() {
+  Canvas<T> c;
+  T &t = c.t;
+  auto event = t.query(D3D11_QUERY_EVENT), seen = t.query(D3D11_QUERY_OCCLUSION), any = t.query(D3D11_QUERY_OCCLUSION_PREDICATE), none = t.query(D3D11_QUERY_OCCLUSION_PREDICATE),
+       counts = t.query(D3D11_QUERY_PIPELINE_STATISTICS), clock = t.query(D3D11_QUERY_TIMESTAMP_DISJOINT), start = t.query(D3D11_QUERY_TIMESTAMP), stop = t.query(D3D11_QUERY_TIMESTAMP);
+  t.begin(clock), t.end(start), t.begin(counts);
+  Texture d;
+  d.width = d.height = 64, d.bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+  auto picture = t.texture(d);
+  D3D11_UNORDERED_ACCESS_VIEW_DESC w = {};
+  w.Format = RGBA, w.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+  auto written = t.write_view(picture, w);
+  t.clear_float(written, {1, 1, 0, 1});
+  t.clear_part(written, {0, 1, 1, 1}, {40, 40, 64, 48});
+  t.set_cs(t.compute_shader(painting));
+  t.set_cs_write_view(written);
+  const uint32_t groups[] = {9, 4, 2, 1};
+  t.dispatch_indirect(c.buffer(groups, sizeof groups, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS), 4);
+
+  // How many structures there are becomes how many rectangles.
+  auto list = c.buffer(nullptr, 64 * 16, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16);
+  w = {}, w.ViewDimension = D3D11_UAV_DIMENSION_BUFFER, w.Buffer = {0, 64, D3D11_BUFFER_UAV_FLAG_APPEND};
+  auto added = t.write_view(list, w);
+  t.set_cs(t.compute_shader(adding));
+  t.set_cs_write_view(added, 1);
+  t.dispatch(1, 1, 1);
+  t.set_cs_write_view(nullptr);
+  const uint32_t of_draws[] = {4, 99, 2, 1, 6, 99, 1, 2, 1};
+  auto arguments = c.buffer(of_draws, sizeof of_draws, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS);
+  t.copy_count(arguments, 4, added), t.copy_count(arguments, 20, added);
+  t.set_ps(t.pixel_shader(value));
+  auto row = [](int y) {
+    std::vector<Quad> r;
+    for (int i = 0; i < 7; i++) r.push_back(Quad::at(i * 32, y, 16, 16, {uint8_t(i * 20), 200, 0, 255}));
+    return r;
+  };
+  c.place_at(row(128));
+  t.set_topology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  t.begin(seen), t.begin(any), t.draw_instanced_indirect(arguments, 0), t.end(any), t.end(seen);
+  t.set_topology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  c.place_at(row(160));
+  t.draw_indexed_instanced_indirect(arguments, 16);
+
+  Texture e = d;
+  auto other = t.texture(e);
+  w = {}, w.Format = RGBA, w.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+  auto other_written = t.write_view(other, w);
+  t.clear_float(other_written, {0, 0, 0, 1});
+  t.set_targets_and_views(c.view, other_written);
+  t.set_ps(t.pixel_shader(writing));
+  c.draw({Quad::at(0, 200, 8, 8, {3, 5, 0, 0}), Quad::at(8, 200, 8, 8, {60, 62, 0, 0})});
+  t.set_targets({c.view});
+  t.begin(none), c.draw({Quad::at(300, 200, 8, 8, {0, 0, 0, 0})}), t.end(none);
+
+  t.set_ps_sampler(t.sampler(sampling(NEAREST, CLAMP, CLAMP)));
+  t.set_ps(t.pixel_shader(plain));
+  t.set_ps_view(t.view(picture, view_of(D3D11_SRV_DIMENSION_TEXTURE2D, 0, 1)));
+  c.draw({Quad::at(0, 0, 64, 64, {})});
+  t.set_ps_view(t.view(other, view_of(D3D11_SRV_DIMENSION_TEXTURE2D, 0, 1)));
+  c.draw({Quad::at(64, 0, 64, 64, {})});
+  t.set_ps_view(nullptr);
+  t.set_ps(t.pixel_shader(structured));
+  w = {};
+  D3D11_SHADER_RESOURCE_VIEW_DESC v = {};
+  v.ViewDimension = D3D11_SRV_DIMENSION_BUFFER, v.Buffer.NumElements = 64;
+  t.set_ps_view(t.view(list, v));
+  c.draw({Quad::at(128, 0, 32, 32, {4})});
+  t.clear_part(c.view, {1, 0, 1, 1}, {200, 200, 220, 210});
+  t.end(counts), t.end(stop), t.end(clock), t.end(event);
+  c.read();
+
+  EXPECT(answer_of<BOOL>(t, event) == TRUE && answer_of<BOOL>(t, any) == TRUE && answer_of<BOOL>(t, none) == FALSE);
+  EXPECT(answer_of<uint64_t>(t, seen) == 5 * 16 * 16);
+  auto n = answer_of<D3D11_QUERY_DATA_PIPELINE_STATISTICS>(t, counts);
+  EXPECT(n.IAPrimitives == 32 && n.PSInvocations >= 64 * 64 * 2 && n.VSInvocations >= 64 && n.HSInvocations == 0 && n.DSInvocations == 0 && n.CSInvocations == 2 * 1 * 64 * 4 + 4);
+  auto time = answer_of<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(t, clock);
+  EXPECT(time.Frequency > 1000000 && answer_of<uint64_t>(t, stop) > answer_of<uint64_t>(t, start));
+
+  auto &p = c.p;
+  PIXEL(0, 20, 5, {20, 5, 20, 5}), PIXEL(0, 40, 20, {255, 255, 0, 255}), PIXEL(0, 50, 44, {0, 255, 255, 255});
+  PIXEL(0, 64 + 3, 5, {255, 51, 0, 255}), PIXEL(0, 64 + 60, 62, {255, 51, 0, 255}), PIXEL(0, 64 + 4, 5, {0, 0, 0, 255}), PIXEL(0, 4, 204, {0, 255, 0, 255});
+  PIXEL(0, 130, 10, {64, 128, 191, 255});
+  for (int y : {136, 168}) PIXEL(0, 4 * 32 + 8, y, {80, 200, 0, 255}), PIXEL(0, 5 * 32 + 8, y, {0, 0, 255, 255});
+  PIXEL(0, 210, 205, {255, 0, 255, 255}), PIXEL(0, 221, 205, {0, 0, 255, 255});
   return p;
 }
 

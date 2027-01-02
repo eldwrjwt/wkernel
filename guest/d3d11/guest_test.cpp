@@ -44,6 +44,8 @@ int main(int argc, char **argv) {
   COMPARE(depths);
   COMPARE(blending);
   COMPARE(copies);
+  COMPARE(stages);
+  COMPARE(computing);
   with(windows, [] { return discarding(), 0; });
   puts("ok");
 }

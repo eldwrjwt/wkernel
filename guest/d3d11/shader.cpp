@@ -15,11 +15,13 @@ constexpr uint32_t tag(const char (&t)[5]) { return t[0] | t[1] << 8 | t[2] << 1
 
 constexpr uint32_t VERTEX_ID = 6, INSTANCE_ID = 8;
 // The names of a signature, behind its entries.
-constexpr char NAMES[] = "R\0SV_VertexID\0SV_InstanceID\0";
+constexpr char NAMES[] = "R\0SV_VertexID\0SV_InstanceID\0S\0";
+constexpr uint32_t STREAM_ENTRY_AT = 28;
 constexpr uint32_t name_at(uint32_t system_value) {
   return system_value == VERTEX_ID ? 2 : system_value == INSTANCE_ID ? 14 : 0;
 }
-static_assert(NAMES[0] == REGISTER[0] && NAMES[name_at(VERTEX_ID)] == 'S' && NAMES[name_at(INSTANCE_ID) - 1] == 0);
+static_assert(NAMES[0] == REGISTER[0] && NAMES[name_at(VERTEX_ID)] == 'S' && NAMES[name_at(INSTANCE_ID) - 1] == 0 &&
+              NAMES[STREAM_ENTRY_AT - 1] == 0 && NAMES[STREAM_ENTRY_AT] == STREAM_ENTRY[0]);
 
 struct Writer {
   std::vector<uint32_t> out;
@@ -38,24 +40,34 @@ struct Writer {
     out.resize(out.size() + words);
     return out.data() + out.size() - words;
   }
-  void signature(uint32_t name, const SignatureEntry *e, uint32_t count) {
+  void signature(uint32_t name, const SignatureEntry *e, uint32_t count, const StreamOutput *so = nullptr) {
     constexpr uint32_t ENTRY = 8, HEAD = 2;
-    uint32_t *w = chunk(name, HEAD + count * ENTRY + (sizeof NAMES + 3) / 4);
-    uint32_t names = HEAD + count * ENTRY;
+    uint32_t all = count + (so ? so->count : 0), names = HEAD + all * ENTRY;
+    uint32_t *w = chunk(name, names + (sizeof NAMES + 3) / 4);
     memcpy(w + names, NAMES, sizeof NAMES);
-    *w++ = count;
+    *w++ = all;
     *w++ = HEAD * 4;
-    for (; count--; e++, w += ENTRY) {
-      uint32_t mask = e->mask;
-      w[0] = 0; // stream
-      w[1] = names * 4 + name_at(e->system_value);
-      w[2] = name_at(e->system_value) ? 0 : e->register_id;
-      w[3] = e->system_value;
-      w[4] = e->type;
-      w[5] = e->register_id;
+    auto add = [&](uint32_t stream, uint32_t at, uint32_t index, const SignatureEntry &e) {
+      uint32_t mask = e.mask;
+      w[0] = stream;
+      w[1] = names * 4 + at;
+      w[2] = index;
+      w[3] = e.system_value;
+      w[4] = e.type;
+      w[5] = e.register_id;
       w[6] = mask | mask << 8;
-      w[7] = e->min_precision;
+      w[7] = e.min_precision;
+      w += ENTRY;
+    };
+    for (uint32_t i = 0; i < count; i++) add(0, name_at(e[i].system_value), name_at(e[i].system_value) ? 0 : e[i].register_id, e[i]);
+    for (uint32_t i = count; i < all; i++) {
+      const StreamEntry &p = so->entries[i - count];
+      add(p.stream, STREAM_ENTRY_AT, i - count, {0, p.register_id == NO_REGISTER ? 0 : p.register_id, p.register_id == NO_REGISTER ? uint8_t(0) : p.mask, 0, 0});
     }
+  }
+  void code(const uint32_t *tokens) {
+    uint32_t length = tokens[1];
+    memcpy(chunk(tag("SHEX"), length), tokens, length * 4);
   }
   std::vector<uint32_t> finish() {
     out[6] = uint32_t(out.size() * 4);
@@ -69,8 +81,27 @@ std::vector<uint32_t> container(const uint32_t *tokens, const Signatures &s) {
   Writer w(3);
   w.signature(tag("ISG1"), s.input, s.input_count);
   w.signature(tag("OSG1"), s.output, s.output_count);
-  uint32_t length = tokens[1];
-  memcpy(w.chunk(tag("SHEX"), length), tokens, length * 4);
+  w.code(tokens);
+  return w.finish();
+}
+
+std::vector<uint32_t> container(const uint32_t *tokens, const TessellationSignatures &s) {
+  Writer w(4);
+  w.signature(tag("ISG1"), s.stage.input, s.stage.input_count);
+  w.signature(tag("OSG1"), s.stage.output, s.stage.output_count);
+  w.signature(tag("PSG1"), s.patch, s.patch_count);
+  w.code(tokens);
+  return w.finish();
+}
+
+std::vector<uint32_t> container(const StreamOutput &o, const Signatures &s) {
+  // Without a geometry shader there is no code, and the input is what the stage before it gives.
+  // DXVK wants that stage for it, of which it reads the outputs only.
+  static constexpr uint32_t NOTHING[] = {0x00010050, 3, 0x0100003e}; // vs_5_0, ret
+  Writer w(3);
+  w.signature(tag("ISG1"), s.input, o.tokens ? s.input_count : 0);
+  w.signature(tag("OSG1"), o.tokens ? s.output : s.input, o.tokens ? s.output_count : s.input_count, &o);
+  w.code(o.tokens ? o.tokens : NOTHING);
   return w.finish();
 }
 

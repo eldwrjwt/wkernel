@@ -137,6 +137,22 @@ void draw_indexed_instanced(Device *d, uint32_t count, uint32_t instances, uint3
   d->context->DrawIndexedInstanced(count, instances, first, base, first_instance);
 }
 
+void draw_auto(Device *d) { d->context->DrawAuto(); }
+ID3D11Buffer *buffer(Resource *r) { return static_cast<ID3D11Buffer *>(r->p); }
+void draw_instanced_indirect(Device *d, Resource *r, uint32_t offset) { d->context->DrawInstancedIndirect(buffer(r), offset); }
+void draw_indexed_instanced_indirect(Device *d, Resource *r, uint32_t offset) {
+  d->context->DrawIndexedInstancedIndirect(buffer(r), offset);
+}
+// A program that only computes has nothing else that would end a frame.
+void dispatch(Device *d, uint32_t x, uint32_t y, uint32_t z) {
+  end_long_frame(d);
+  d->context->Dispatch(x, y, z);
+}
+void dispatch_indirect(Device *d, Resource *r, uint32_t offset) {
+  end_long_frame(d);
+  d->context->DispatchIndirect(buffer(r), offset);
+}
+
 void map(Device *d, Resource *r, uint32_t index, uint32_t kind, uint32_t flags, Mapped *out) {
   static_assert(sizeof(Mapped) == sizeof(D3D11_MAPPED_SUBRESOURCE));
   HRESULT h = d->context->Map(r->p, index, D3D11_MAP(kind), flags, reinterpret_cast<D3D11_MAPPED_SUBRESOURCE *>(out));
@@ -190,13 +206,16 @@ void set_index_buffer(Device *d, Resource *r, uint32_t format, uint32_t offset) 
   d->context->IASetIndexBuffer(static_cast<ID3D11Buffer *>(object(r)), DXGI_FORMAT(format), offset);
 }
 
-// DXVK clears the slots behind those that are set, so what was set before is of no interest.
+// DXVK clears the slots behind those that are set, so what was set before is of no interest. The runtime
+// says all that is bound each time; after the targets come the views for reading and writing.
 void set_render_targets(Device *d, RenderTargetView *const *v, uint32_t count, uint32_t, DepthStencilView *depth,
-                        UnorderedAccessView *const *, const uint32_t *, uint32_t, uint32_t uavs, uint32_t, uint32_t) {
+                        UnorderedAccessView *const *uav, const uint32_t *counters, uint32_t first_uav, uint32_t uavs, uint32_t, uint32_t) {
   end_long_frame(d);
   List<ID3D11RenderTargetView, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> l(v, count);
-  d->context->OMSetRenderTargets(count, l.p, object(depth));
-  if (uavs) check(d, "unordered access when drawing", NOT_IMPLEMENTED);
+  if (!uavs) return d->context->OMSetRenderTargets(count, l.p, object(depth));
+  needs_sets(d, 1);
+  List<ID3D11UnorderedAccessView, D3D11_1_UAV_SLOT_COUNT> u(uav, uavs);
+  d->context->OMSetRenderTargetsAndUnorderedAccessViews(count, l.p, object(depth), first_uav, uavs, u.p, counters);
 }
 
 void set_blend_state(Device *d, BlendState *s, const float *factor, uint32_t samples) {
@@ -223,6 +242,17 @@ void clear_render_target_view(Device *d, RenderTargetView *v, const float *color
 
 void clear_depth_stencil_view(Device *d, DepthStencilView *v, uint32_t what, float depth, uint8_t stencil) {
   d->context->ClearDepthStencilView(v->p, what, depth, stencil);
+}
+
+void clear_unordered_access_view_uint(Device *d, UnorderedAccessView *v, const uint32_t *value) {
+  d->context->ClearUnorderedAccessViewUint(v->p, value);
+}
+void clear_unordered_access_view_float(Device *d, UnorderedAccessView *v, const float *value) {
+  d->context->ClearUnorderedAccessViewFloat(v->p, value);
+}
+void clear_view(Device *d, uint32_t, void *v, const float *color, const Rect *r, uint32_t count) {
+  // Whichever it is, it holds one view of DXVK's, which knows its own kind.
+  d->context->ClearView(*static_cast<ID3D11View **>(v), color, reinterpret_cast<const D3D11_RECT *>(r), count);
 }
 
 const D3D11_BOX *box(const Box *b) {
@@ -271,6 +301,29 @@ void set_compute_views(Device *d, uint32_t start, uint32_t count, UnorderedAcces
   d->context->CSSetUnorderedAccessViews(start, count, l.p, counters);
 }
 
+void copy_structure_count(Device *d, Resource *to, uint32_t offset, UnorderedAccessView *from) {
+  d->context->CopyStructureCount(buffer(to), offset, from->p);
+}
+void set_min_lod(Device *d, Resource *r, float lod) { d->context->SetResourceMinLOD(r->p, lod); }
+
+void query_begin(Device *d, Query *q) { d->context->Begin(q->p); }
+void query_end(Device *d, Query *q) { d->context->End(q->p); }
+void query_get_data(Device *d, Query *q, void *data, uint32_t size, uint32_t flags) {
+  // Those of Direct3D 10 want the first part only of what DXVK has.
+  uint64_t all[sizeof(D3D11_QUERY_DATA_PIPELINE_STATISTICS) / 8];
+  uint32_t whole = q->p->GetDataSize();
+  bool part = size && size < whole;
+  HRESULT r = d->context->GetData(q->p, part ? all : data, part ? whole : size, flags);
+  if (r == S_FALSE) return d->callbacks->set_error(d->core_layer, STILL_DRAWING);
+  check(d, "answer of a query", r);
+  if (r == S_OK && part) memcpy(data, all, size);
+}
+int32_t is_staging_busy(Device *d, Resource *r) {
+  D3D11_MAPPED_SUBRESOURCE m;
+  HRESULT h = d->context->Map(r->p, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+  if (h >= 0) d->context->Unmap(r->p, 0);
+  return h == DXGI_ERROR_WAS_STILL_DRAWING;
+}
 void set_predication(Device *d, Query *q, int32_t value) { d->context->SetPredication(object(q), value); }
 
 // DXVK itself knows what is written and then read.
@@ -360,10 +413,17 @@ template <> void destroy(Device *d, Resource *r) {
   if (r->image) d->sharing->close(r->image);
 }
 
+// The bits for binding as Direct3D 11 numbers them. To be presented is nothing special for an image: it is
+// copied from.
+uint32_t binding(uint32_t b) {
+  return (b & ~(BIND_PRESENT | BIND_UNORDERED_ACCESS)) | (b & BIND_UNORDERED_ACCESS ? D3D11_BIND_UNORDERED_ACCESS : 0);
+}
+
 HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource **out) {
   // What is asked of a resource beyond this is not written yet.
   constexpr uint32_t BIND = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_CONSTANT_BUFFER |
-                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | BIND_PRESENT;
+                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL |
+                            BIND_PRESENT | BIND_UNORDERED_ACCESS;
   constexpr uint32_t MISC = MISC_GENERATE_MIPS | MISC_INDIRECT | MISC_RAW | MISC_STRUCTURED | MISC_DISCARD_ON_PRESENT;
   if (c->bind & ~BIND || c->misc & ~MISC || c->primary) {
     log("a resource of kind %u, %ux%u, format %u, bind %x, misc %x, map %x, usage %u%s is not possible yet", c->dimension,
@@ -374,9 +434,7 @@ HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource *
   auto usage = D3D11_USAGE(c->usage);
   auto format = DXGI_FORMAT(c->format);
   uint32_t access = (c->map & MAP_WRITE ? D3D11_CPU_ACCESS_WRITE : 0) | (c->map & MAP_READ ? D3D11_CPU_ACCESS_READ : 0);
-  // To be presented is nothing special for an image: it is copied from. The number of that bit means
-  // something else in Direct3D 11.
-  uint32_t bind = c->bind & ~BIND_PRESENT, misc = c->misc & ~MISC_DISCARD_ON_PRESENT;
+  uint32_t bind = binding(c->bind), misc = c->misc & ~MISC_DISCARD_ON_PRESENT;
   const MipInfo &m = c->mips[0];
   switch (c->dimension) {
   case BUFFER: {
@@ -402,14 +460,14 @@ HRESULT make_resource(ID3D11Device *d, const CreateResource *c, ID3D11Resource *
 }
 
 Result make_image(Device *d, const CreateResource *c, Resource *r, void *runtime) {
-  constexpr uint32_t BIND = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | BIND_PRESENT;
+  constexpr uint32_t BIND = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | BIND_PRESENT | BIND_UNORDERED_ACCESS;
   if (c->dimension != TEXTURE2D || c->bind & ~BIND || c->misc & ~(MISC_SHARED | MISC_GENERATE_MIPS) || c->map || c->usage || c->data || c->primary) {
     log("a shared resource of kind %u, format %u, bind %x, misc %x, map %x, usage %u%s%s is not possible yet", c->dimension, c->format,
         c->bind, c->misc, c->map, c->usage, c->data ? ", with data" : "", c->primary ? ", for a screen" : "");
     return NOT_IMPLEMENTED;
   }
   if (Result e = start_sharing(d); e < 0) return e;
-  SharedImage i = {c->mips->width, c->mips->height, c->format, c->mip_levels, c->array_size, c->samples, c->bind & ~BIND_PRESENT, c->misc & MISC_GENERATE_MIPS};
+  SharedImage i = {c->mips->width, c->mips->height, c->format, c->mip_levels, c->array_size, c->samples, binding(c->bind), c->misc & MISC_GENERATE_MIPS};
   return d->sharing->create_image(d->device, i, runtime, &r->image, &r->p);
 }
 // The runtime destroys nothing that could not be made.
@@ -497,6 +555,38 @@ void create_shader_resource_view(Device *d, const CreateShaderResourceView *c, S
   check(d, "shader resource view", d->device->CreateShaderResourceView(c->resource->p, &w, &v->p));
 }
 
+void create_unordered_access_view(Device *d, const CreateUnorderedAccessView *c, UnorderedAccessView *v, void *) {
+  v->p = nullptr;
+  D3D11_UNORDERED_ACCESS_VIEW_DESC w = {};
+  w.Format = DXGI_FORMAT(c->format);
+  auto &t = c->texture;
+  switch (c->dimension) {
+  case BUFFER:
+  case RAW_BUFFER: w.ViewDimension = D3D11_UAV_DIMENSION_BUFFER, w.Buffer = {c->buffer.first, c->buffer.count, c->buffer.flags}; break;
+  case TEXTURE1D: w.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1DARRAY, w.Texture1DArray = {t.mip, t.first, t.count}; break;
+  case TEXTURE3D: w.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D, w.Texture3D = {t.mip, t.first, t.count}; break;
+  default: w.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY, w.Texture2DArray = {t.mip, t.first, t.count};
+  }
+  check(d, "view for reading and writing", d->device->CreateUnorderedAccessView(c->resource->p, &w, &v->p));
+}
+
+void create_query(Device *d, const CreateQuery *c, Query *q, void *) {
+  static constexpr D3D11_QUERY KINDS[] = {
+      D3D11_QUERY_EVENT, D3D11_QUERY_OCCLUSION, D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_QUERY_PIPELINE_STATISTICS,
+      D3D11_QUERY_OCCLUSION_PREDICATE, D3D11_QUERY_SO_STATISTICS, D3D11_QUERY_SO_OVERFLOW_PREDICATE, D3D11_QUERY_PIPELINE_STATISTICS,
+      D3D11_QUERY_SO_STATISTICS_STREAM0, D3D11_QUERY_SO_STATISTICS_STREAM1, D3D11_QUERY_SO_STATISTICS_STREAM2, D3D11_QUERY_SO_STATISTICS_STREAM3,
+      D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0, D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1, D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2,
+      D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3};
+  static_assert(sizeof KINDS / sizeof KINDS[0] == QUERY_KINDS);
+  q->p = nullptr;
+  if (c->kind >= QUERY_KINDS) return check(d, "query", INVALID);
+  D3D11_QUERY_DESC w = {KINDS[c->kind], c->flags};
+  // DXVK has the same object for a predicate, but makes only one kind of them under that name.
+  ID3D11Query *p = nullptr;
+  check(d, "query", d->device->CreateQuery(&w, &p));
+  q->p = static_cast<ID3D11Predicate *>(p);
+}
+
 void create_blend_state(Device *d, const void *desc, BlendState *s, void *) {
   ID3D11BlendState1 *p = nullptr;
   check(d, "blend state", d->device->CreateBlendState1(static_cast<const D3D11_BLEND_DESC1 *>(desc), &p));
@@ -540,17 +630,37 @@ void create_element_layout(Device *d, const CreateElementLayout *c, ElementLayou
   }));
 }
 
-size_t private_shader_size(Device *, const uint32_t *, const Signatures *) { return sizeof(Shader); }
+template <class... A> size_t private_shader_size(Device *, A...) { return sizeof(Shader); }
 
-template <class T, auto Make> void create_shader(Device *d, const uint32_t *tokens, Shader *s, void *, const Signatures *g) {
+template <class T, class F> void make_shader(Device *d, Shader *s, F f) {
   s->p = nullptr;
   check(d, "shader", guarded([&] {
-    auto code = container(tokens, *g);
     T *t = nullptr;
-    HRESULT r = (d->device->*Make)(code.data(), code.size() * 4, nullptr, &t);
+    HRESULT r = f(&t);
     s->p = t;
     return r;
   }));
+}
+template <class T, auto Make, class S> void create_shader(Device *d, const uint32_t *tokens, Shader *s, void *, const S *g) {
+  make_shader<T>(d, s, [&](T **t) {
+    auto code = container(tokens, *g);
+    return (d->device->*Make)(code.data(), code.size() * 4, nullptr, t);
+  });
+}
+void create_compute_shader(Device *d, const uint32_t *tokens, Shader *s, void *runtime) {
+  static constexpr Signatures none = {};
+  create_shader<ID3D11ComputeShader, &ID3D11Device::CreateComputeShader>(d, tokens, s, runtime, &none);
+}
+void create_stream_shader(Device *d, const StreamOutput *o, Shader *s, void *, const Signatures *g) {
+  make_shader<ID3D11GeometryShader>(d, s, [&](ID3D11GeometryShader **t) {
+    std::vector<D3D11_SO_DECLARATION_ENTRY> e(o->count);
+    for (uint32_t i = 0; i < o->count; i++) {
+      const StreamEntry &from = o->entries[i];
+      e[i] = {from.stream, from.register_id == NO_REGISTER ? nullptr : STREAM_ENTRY, i, 0, uint8_t(__builtin_popcount(from.mask)), uint8_t(from.slot)};
+    }
+    auto code = container(*o, *g);
+    return d->device->CreateGeometryShaderWithStreamOutput(code.data(), code.size() * 4, e.data(), o->count, o->strides, o->stride_count, o->rasterized, nullptr, t);
+  });
 }
 
 HRESULT make_frames(ID3D11Device *d, Frames *f) {
@@ -680,7 +790,21 @@ void fill(DeviceTable *t) {
   t->shader_resource_view_read_after_write_hazard = view_hazard;
   t->so_set_targets = set_stream_targets;
   t->cs_set_unordered_access_views = set_compute_views;
+  t->clear_unordered_access_view_uint = clear_unordered_access_view_uint;
+  t->clear_unordered_access_view_float = clear_unordered_access_view_float;
+  t->clear_view = clear_view;
+  t->copy_structure_count = copy_structure_count;
+  t->draw_auto = draw_auto;
+  t->draw_instanced_indirect = draw_instanced_indirect;
+  t->draw_indexed_instanced_indirect = draw_indexed_instanced_indirect;
+  t->dispatch = dispatch;
+  t->dispatch_indirect = dispatch_indirect;
+  t->set_resource_min_lod = set_min_lod;
+  t->query_begin = query_begin;
+  t->query_end = query_end;
+  t->query_get_data = query_get_data;
   t->set_predication = set_predication;
+  t->resource_is_staging_busy = is_staging_busy;
   t->flush = flush;
   t->discard = discard;
   t->relocate_device_funcs = relocate;
@@ -695,6 +819,8 @@ void fill(DeviceTable *t) {
   OBJECT(render_target_view, RenderTargetView)
   OBJECT(depth_stencil_view, DepthStencilView)
   OBJECT(shader_resource_view, ShaderResourceView)
+  OBJECT(unordered_access_view, UnorderedAccessView)
+  OBJECT(query, Query)
   OBJECT(element_layout, ElementLayout)
   OBJECT(blend_state, BlendState)
   OBJECT(depth_stencil_state, DepthStencilState)
@@ -706,8 +832,15 @@ void fill(DeviceTable *t) {
   t->acquire_resource = acquire_resource;
   t->release_resource = release_resource;
   t->calc_private_shader_size = private_shader_size;
+  t->calc_private_tessellation_shader_size = private_shader_size;
+  t->calc_private_geometry_shader_with_stream_output = private_shader_size;
   t->create_vertex_shader = create_shader<ID3D11VertexShader, &ID3D11Device::CreateVertexShader>;
   t->create_pixel_shader = create_shader<ID3D11PixelShader, &ID3D11Device::CreatePixelShader>;
+  t->create_geometry_shader = create_shader<ID3D11GeometryShader, &ID3D11Device::CreateGeometryShader>;
+  t->create_geometry_shader_with_stream_output = create_stream_shader;
+  t->create_hull_shader = create_shader<ID3D11HullShader, &ID3D11Device::CreateHullShader>;
+  t->create_domain_shader = create_shader<ID3D11DomainShader, &ID3D11Device::CreateDomainShader>;
+  t->create_compute_shader = create_compute_shader;
   t->destroy_shader = destroy<Shader>;
   t->destroy_device = destroy_device;
 }
