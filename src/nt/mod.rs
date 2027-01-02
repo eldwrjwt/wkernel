@@ -10,6 +10,7 @@ pub mod sddl;
 pub mod alpc;
 pub mod apphive;
 pub mod atom;
+pub mod caches;
 pub mod condrv;
 pub mod devquery;
 pub mod driverdb;

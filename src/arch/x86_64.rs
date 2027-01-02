@@ -494,6 +494,12 @@ pub fn processor_level() -> (u16, u16) {
     signature(__cpuid(1).eax)
 }
 
+/// What the tables of a firmware have: leaf 1, its signature and features.
+pub fn processor_id() -> u64 {
+    let one = __cpuid(1);
+    u64::from(one.edx) << 32 | u64::from(one.eax)
+}
+
 /// Programs ask the processor itself.
 pub fn identity() -> Vec<(u16, u64)> {
     vec![]

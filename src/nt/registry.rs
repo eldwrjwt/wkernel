@@ -3,7 +3,7 @@
 //! hive files are never written.
 use super::{
     rights::{self, key as right},
-    Attributes, Blob, Cx, Handler, apphive,
+    Attributes, Blob, Cx, Handler, apphive, firmware,
     keywatch::{self, Transaction, Undo},
     put, security, token,
     unload::{self, How},
@@ -369,7 +369,29 @@ fn hardware(r: &mut Registry) {
     set(r"\REGISTRY\MACHINE\HARDWARE\DESCRIPTION", &[]);
     set(r"\REGISTRY\MACHINE\HARDWARE\DEVICEMAP", &[]);
     set(r"\REGISTRY\MACHINE\HARDWARE\RESOURCEMAP", &[]);
-    set(SYSTEM, &[("Identifier", text("wkernel"))]);
+    let several = |s: &str| (7u32, text(&format!("{s}\0")).1);
+    let version = several(&format!("{} {}", firmware::MAKER, firmware::VERSION));
+    set(SYSTEM, &[("Identifier", text(firmware::MAKER)), ("SystemBiosVersion", version)]);
+    let of_firmware = [
+        ("BiosMajorRelease", number(1)),
+        ("BiosMinorRelease", number(0)),
+        // There is no controller, and the case is of another kind than those that have a number.
+        ("ECFirmwareMajorRelease", number(0xFF)),
+        ("ECFirmwareMinorRelease", number(0xFF)),
+        ("EnclosureType", number(1)),
+        ("BaseBoardManufacturer", text(firmware::MAKER)),
+        ("BaseBoardProduct", text(firmware::PRODUCT)),
+        ("BaseBoardVersion", text(firmware::VERSION)),
+        ("BIOSReleaseDate", text(firmware::DATE)),
+        ("BIOSVendor", text(firmware::MAKER)),
+        ("BIOSVersion", text(firmware::VERSION)),
+        ("SystemFamily", text("")),
+        ("SystemManufacturer", text(firmware::MAKER)),
+        ("SystemProductName", text(firmware::PRODUCT)),
+        ("SystemSKU", text("")),
+        ("SystemVersion", text(firmware::VERSION)),
+    ];
+    set(&format!(r"{SYSTEM}\BIOS"), &of_firmware);
     set(&format!(r"{SYSTEM}\CentralProcessor"), &[]);
     for i in 0..super::sysinfo::processors() {
         let values = [

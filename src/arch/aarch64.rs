@@ -27,6 +27,11 @@ pub fn processor_vendor() -> String {
     "ARM Limited".into()
 }
 
+/// What the tables of a firmware have: the register with maker, part and revision.
+pub fn processor_id() -> u64 {
+    identity().iter().find(|r| r.0 == 0x4000).map_or(0, |r| r.1)
+}
+
 /// The processor's part number and revision.
 pub fn processor_level() -> (u16, u16) {
     let midr = identity().iter().find(|r| r.0 == 0x4000).map_or(0, |r| r.1);

@@ -1,4 +1,4 @@
-use super::{Blob, Handler, firmware, put, registry, reply, usage, zone};
+use super::{Blob, Handler, caches::{self, Cache}, firmware, put, registry, reply, usage, zone};
 use crate::{
     arch,
     status::*,
@@ -80,9 +80,8 @@ fn topology(relation: u32) -> Blob {
         b = b.d(1).d(48).zero(22).w(1).q(all).q(0);
     }
     if wants(2) {
-        // A unified level 2 cache for each processor.
-        for i in 0..n {
-            b = b.d(2).d(56).b(2).b(8).w(64).d(1 << 20).d(0).zero(18).w(1).q(1 << i).q(0);
+        for (c, all) in caches::all().iter().flat_map(|c| caches::groups(c, n).map(move |g| (c, g))) {
+            b = b.d(2).d(56).b(c.level).b(ways(c)).w(c.line as u16).d(c.size).d(c.kind).zero(18).w(1).q(all).q(0);
         }
     }
     // Package, die and module.
@@ -97,6 +96,11 @@ fn topology(relation: u32) -> Blob {
     b
 }
 
+/// CACHE_DESCRIPTOR has a number of its own for a cache where any line can be anywhere.
+fn ways(c: &Cache) -> u8 {
+    if c.ways == 0 { 0xFF } else { c.ways.min(0xFE) as u8 }
+}
+
 /// SYSTEM_CPU_SET_INFORMATION: a set for each processor, as `topology` has them, with its own
 /// core and last cache. None is parked or reserved for a process.
 fn cpu_sets(n: u32) -> Blob {
@@ -106,11 +110,11 @@ fn cpu_sets(n: u32) -> Blob {
 }
 
 /// SYSTEM_LOGICAL_PROCESSOR_INFORMATION records: of the same as `topology`, for one group.
-fn logical_processors(n: u32) -> Blob {
+fn logical_processors(n: u32, known: &[Cache]) -> Blob {
     let all = u64::MAX >> (64 - n);
-    let one = (0..n).fold(Blob::default(), |b, i| {
-        // The core, and its level 2 cache.
-        b.q(1 << i).d(0).d(0).zero(16).q(1 << i).d(2).d(0).b(2).b(8).w(64).d(1 << 20).d(0).zero(4)
+    let cores = (0..n).fold(Blob::default(), |b, i| b.q(1 << i).d(0).d(0).zero(16));
+    let one = known.iter().flat_map(|c| caches::groups(c, n).map(move |g| (c, g))).fold(cores, |b, (c, all)| {
+        b.q(all).d(2).d(0).b(c.level).b(ways(c)).w(c.line as u16).d(c.size).d(c.kind).zero(4)
     });
     // The node and the package.
     one.q(all).d(1).d(0).zero(16).q(all).d(3).d(0).zero(16)
@@ -317,7 +321,7 @@ fn query(class: u32, buf: u64, len: u32, ret: u64) -> Result<Status> {
         // SystemTimeAdjustmentInformation: each tick adds as much as it takes, without adjustment.
         0x1C => b.d(156_250).d(156_250).d(1),
         // SystemLogicalProcessorInformation
-        0x49 => logical_processors(n),
+        0x49 => logical_processors(n, caches::all()),
         // SystemSystemPartitionInformation, SystemFirmwarePartitionInformation
         0x62 | 0xC8 => {
             let name = r"\Device\HarddiskVolume1";
@@ -457,11 +461,10 @@ mod tests {
 
     #[test]
     fn logical_processors() {
-        let b = super::logical_processors(3).0;
-        assert_eq!(b.len(), 32 * 8);
+        let b = super::logical_processors(3, &[super::Cache { level: 2, kind: 0, size: 1 << 20, ways: 8, line: 64, shared: 2 }]).0;
+        assert_eq!(b.len(), 32 * 7);
         // What each record is about, and the processors of the last.
-        assert_eq!([0, 1, 2, 5, 6, 7].map(|i| b[32 * i + 8]), [0, 2, 0, 2, 1, 3]);
-        assert_eq!(b[32 * 7], 7);
+        assert_eq!([0, 2, 3, 4, 5, 6].map(|i| (b[32 * i + 8], b[32 * i])), [(0, 1), (0, 4), (2, 3), (2, 4), (1, 7), (3, 7)]);
     }
 
     #[test]
